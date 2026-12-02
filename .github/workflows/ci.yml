@@ -81,7 +81,7 @@ jobs:
           docker start -ai "$CI_DATASET_CONTAINER" <<'EOF'
           status=0
           bash test/gen-coverage.sh \
-            --scope=cbor --out-dir=tmp/cbor-conformance/coverage --build-dir=build \
+            --scope=cbor --out-dir=tmp/cbor-conformance/conway/coverage --build-dir=build \
             cli -- test-cbor-dataset --results-file=tmp/cbor-results.json /dataset/conway \
             || status=$?
           if [[ -f tmp/cbor-results.json ]]; then
@@ -91,7 +91,7 @@ jobs:
               '{version: "2", generated_at: $generated_at, protocol_version: "11.0",
                 dataset_commit: $dataset_commit, implementation_commit: $implementation_commit,
                 results: .}' \
-              tmp/cbor-results.json > tmp/cbor-conformance/latest.json
+              tmp/cbor-results.json > tmp/cbor-conformance/conway/latest.json
           fi
           exit "$status"
           EOF
@@ -103,16 +103,16 @@ jobs:
           mkdir -p _site
           docker cp "$CI_DATASET_CONTAINER:/home/dev/tada/tmp/cbor-conformance" _site/
           echo "copied=true" >> "$GITHUB_OUTPUT"
-          test -s _site/cbor-conformance/latest.json
-          test -s _site/cbor-conformance/coverage/index.html
+          test -s _site/cbor-conformance/conway/latest.json
+          test -s _site/cbor-conformance/conway/coverage/index.html
           cat > _site/index.html <<'EOF'
           <!doctype html>
           <html lang="en">
           <meta charset="utf-8">
           <title>TurboCardano CI reports</title>
           <h1>Conway CBOR conformance</h1>
-          <p><a href="cbor-conformance/latest.json">Latest JSON report</a></p>
-          <p><a href="cbor-conformance/coverage/index.html">Code coverage</a></p>
+          <p><a href="cbor-conformance/conway/latest.json">Latest JSON report</a></p>
+          <p><a href="cbor-conformance/conway/coverage/index.html">Code coverage</a></p>
           </html>
           EOF
 
