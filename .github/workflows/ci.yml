@@ -40,11 +40,12 @@ jobs:
         run: docker run --name "$CI_CONTAINER" "$CI_TEST_IMAGE"
 
       - name: Copy coverage
+        id: coverage_reports
         if: ${{ always() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
         run: docker cp "$CI_CONTAINER:/home/dev/tada/tmp/coverage" ./coverage-html
 
       - name: Upload coverage HTML
-        if: ${{ always() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        if: ${{ always() && steps.coverage_reports.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: coverage-html
@@ -61,15 +62,23 @@ jobs:
           sparse-checkout: dataset/conway
           persist-credentials: false
 
-      - name: Run CBOR conformance and coverage
-        id: dataset
+      - name: Prepare CBOR conformance container
+        id: dataset_prepare
         if: ${{ !cancelled() && steps.dataset_checkout.outcome == 'success' }}
         run: |
-          docker run -i --name "$CI_DATASET_CONTAINER" \
-            --mount "type=bind,src=$PWD/cbor-dataset/dataset,dst=/dataset,readonly" \
-            -e DATASET_COMMIT="$(git -C cbor-dataset rev-parse HEAD)" \
-            -e IMPLEMENTATION_COMMIT="$(git rev-parse HEAD)" \
-            "$CI_TEST_IMAGE" bash -euo pipefail -s <<'EOF'
+          DATASET_COMMIT="$(git -C cbor-dataset rev-parse HEAD)"
+          IMPLEMENTATION_COMMIT="$(git rev-parse HEAD)"
+          docker create -i --name "$CI_DATASET_CONTAINER" \
+            -e DATASET_COMMIT="$DATASET_COMMIT" \
+            -e IMPLEMENTATION_COMMIT="$IMPLEMENTATION_COMMIT" \
+            "$CI_TEST_IMAGE" bash -euo pipefail -s
+          docker cp cbor-dataset/dataset "$CI_DATASET_CONTAINER:/dataset"
+
+      - name: Run CBOR conformance and coverage
+        id: dataset
+        if: ${{ !cancelled() && steps.dataset_prepare.outcome == 'success' }}
+        run: |
+          docker start -ai "$CI_DATASET_CONTAINER" <<'EOF'
           status=0
           bash test/gen-coverage.sh \
             --scope=cbor --out-dir=tmp/cbor-conformance/coverage --build-dir=build \
@@ -93,6 +102,7 @@ jobs:
         run: |
           mkdir -p _site
           docker cp "$CI_DATASET_CONTAINER:/home/dev/tada/tmp/cbor-conformance" _site/
+          echo "copied=true" >> "$GITHUB_OUTPUT"
           test -s _site/cbor-conformance/latest.json
           test -s _site/cbor-conformance/coverage/index.html
           cat > _site/index.html <<'EOF'
@@ -107,7 +117,7 @@ jobs:
           EOF
 
       - name: Upload CBOR reports
-        if: ${{ always() && (steps.dataset.outcome == 'success' || steps.dataset.outcome == 'failure') }}
+        if: ${{ always() && steps.dataset_reports.outputs.copied == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: cbor-conformance
@@ -124,8 +134,7 @@ jobs:
       - name: Delete the test container and image
         if: always()
         run: |
-          docker rm -f "$CI_CONTAINER" 2>/dev/null || true
-          docker rm -f "$CI_DATASET_CONTAINER" 2>/dev/null || true
+          docker rm -f "$CI_CONTAINER" "$CI_DATASET_CONTAINER" 2>/dev/null || true
           docker image rm "$CI_TEST_IMAGE" 2>/dev/null || true
 
   deploy:
