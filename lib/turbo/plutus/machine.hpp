@@ -11,6 +11,10 @@
 namespace turbo::plutus {
     using optional_budget = std::optional<cardano::ex_units>;
 
+    struct budget_exceeded: error {
+        using error::error;
+    };
+
     struct machine {
         static constexpr uint64_t builtin_case_protocol_major = 11;
 

@@ -26,6 +26,7 @@ jobs:
       CI_TEST_IMAGE: turbocardano:test-${{ github.run_id }}-${{ github.run_attempt }}
       CI_CONTAINER: turbocardano-test-${{ github.run_id }}-${{ github.run_attempt }}
       CI_DATASET_CONTAINER: turbocardano-cbor-${{ github.run_id }}-${{ github.run_attempt }}
+      CI_PLUTUS_CONTAINER: turbocardano-plutus-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -105,16 +106,6 @@ jobs:
           echo "copied=true" >> "$GITHUB_OUTPUT"
           test -s _site/cbor-conformance/conway/latest.json
           test -s _site/cbor-conformance/conway/coverage/index.html
-          cat > _site/index.html <<'EOF'
-          <!doctype html>
-          <html lang="en">
-          <meta charset="utf-8">
-          <title>TurboCardano CI reports</title>
-          <h1>Conway CBOR conformance</h1>
-          <p><a href="cbor-conformance/conway/latest.json">Latest JSON report</a></p>
-          <p><a href="cbor-conformance/conway/coverage/index.html">Code coverage</a></p>
-          </html>
-          EOF
 
       - name: Upload CBOR reports
         if: ${{ always() && steps.dataset_reports.outputs.copied == 'true' }}
@@ -124,17 +115,74 @@ jobs:
           path: ./_site/cbor-conformance
           if-no-files-found: error
 
+      - name: Run Plutus conformance and coverage
+        id: plutus
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          docker run -i --name "$CI_PLUTUS_CONTAINER" "$CI_TEST_IMAGE" bash -euo pipefail -s <<'EOF'
+          mkdir -p tmp/plutus-dataset
+          curl --fail --location --retry 3 \
+            https://pub-2239d82d9a074482b2eb2c886191cb4e.r2.dev/uplc-conformance.tar.zst \
+            -o tmp/uplc-conformance.tar.zst
+          tar --zstd -xf tmp/uplc-conformance.tar.zst -C tmp/plutus-dataset
+          curl --fail --location --retry 3 \
+            https://raw.githubusercontent.com/pragma-org/node-diversity-conformance/main/scenarios/uplc-conformance/expectations.json \
+            -o tmp/plutus-expectations.json
+          bash test/gen-coverage.sh \
+            --scope=plutus --out-dir=tmp/plutus-conformance/coverage --build-dir=build \
+            cli -- test-plutus-dataset \
+            --results-file=tmp/plutus-conformance/latest.json \
+            tmp/plutus-dataset tmp/plutus-expectations.json
+          EOF
+
+      - name: Copy Plutus reports
+        id: plutus_reports
+        if: ${{ always() && (steps.plutus.outcome == 'success' || steps.plutus.outcome == 'failure') }}
+        run: |
+          mkdir -p _site
+          docker cp "$CI_PLUTUS_CONTAINER:/home/dev/tada/tmp/plutus-conformance" _site/
+          echo "copied=true" >> "$GITHUB_OUTPUT"
+          test -s _site/plutus-conformance/latest.json
+          test -s _site/plutus-conformance/coverage/index.html
+
+      - name: Upload Plutus reports
+        if: ${{ always() && steps.plutus_reports.outputs.copied == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: plutus-conformance
+          path: ./_site/plutus-conformance
+          if-no-files-found: error
+
+      - name: Prepare reports index
+        id: reports_index
+        if: ${{ !cancelled() && steps.dataset_reports.outcome == 'success' && steps.plutus_reports.outcome == 'success' }}
+        run: |
+          cat > _site/index.html <<'EOF'
+          <!doctype html>
+          <html lang="en">
+          <meta charset="utf-8">
+          <title>TurboCardano CI reports</title>
+          <h1>TurboCardano CI reports</h1>
+          <h2>Conway CBOR conformance</h2>
+          <p><a href="cbor-conformance/conway/latest.json">Latest JSON report</a></p>
+          <p><a href="cbor-conformance/conway/coverage/index.html">Code coverage</a></p>
+          <h2>Plutus conformance</h2>
+          <p><a href="plutus-conformance/latest.json">Latest JSON report</a></p>
+          <p><a href="plutus-conformance/coverage/index.html">Code coverage</a></p>
+          </html>
+          EOF
+
       - name: Upload Pages reports
         id: pages
-        if: ${{ !cancelled() && steps.dataset_reports.outcome == 'success' && github.repository == 'r2rationality/turbocardano' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+        if: ${{ !cancelled() && steps.reports_index.outcome == 'success' && github.repository == 'r2rationality/turbocardano' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
         uses: actions/upload-pages-artifact@v4
         with:
           path: ./_site
 
-      - name: Delete the test container and image
+      - name: Delete the test containers and image
         if: always()
         run: |
-          docker rm -f "$CI_CONTAINER" "$CI_DATASET_CONTAINER" 2>/dev/null || true
+          docker rm -f "$CI_CONTAINER" "$CI_DATASET_CONTAINER" "$CI_PLUTUS_CONTAINER" 2>/dev/null || true
           docker image rm "$CI_TEST_IMAGE" 2>/dev/null || true
 
   deploy:

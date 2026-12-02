@@ -10,15 +10,16 @@ Usage:
   bash test/gen-coverage.sh [OPTIONS] cli -- TADA_ARGUMENTS...
 
 Options (before test or cli):
-  --scope=all|cbor|ledger        Sources to report (default: all)
-  --out-dir=DIR                Report directory (default: tmp/coverage)
-  --build-dir=DIR              Coverage build directory (default: build-cov)
-  -h, --help                   Show this help
+  --scope=all|cbor|ledger|plutus  Sources to report (default: all)
+  --out-dir=DIR                  Report directory (default: tmp/coverage)
+  --build-dir=DIR                Coverage build directory (default: build-cov)
+  -h, --help                     Show this help
 
 Examples:
   bash test/gen-coverage.sh test
   bash test/gen-coverage.sh cli -- sync --max-slot=100000 tmp/sync-cov
   bash test/gen-coverage.sh --scope=cbor cli -- test-cbor-dataset /path/to/dataset
+  bash test/gen-coverage.sh --scope=plutus cli -- test-plutus-dataset /path/to/dataset /path/to/expectations.json
   bash test/gen-coverage.sh --scope=ledger cli -- sync --max-slot=100000 tmp/sync-cov
   bash test/gen-coverage.sh --out-dir=tmp/coverage-p2p test 'sync::p2p'
 EOF
@@ -55,7 +56,7 @@ while (( $# )); do
 done
 
 case $SCOPE in
-    all|cbor|ledger) ;;
+    all|cbor|ledger|plutus) ;;
     *) fail "unknown scope: $SCOPE" ;;
 esac
 case ${1:-} in
@@ -114,7 +115,7 @@ while IFS= read -r -d '' source; do
     case "$SCOPE:$relative_source" in
         all:*|cbor:lib/turbo/cbor/*|cbor:lib/turbo/*/cbor/*|\
         cbor:lib/turbo/cardano/common/types.hpp|cbor:lib/turbo/cardano/common/types/base.hpp|\
-        ledger:lib/turbo/cardano/ledger/rules/*)
+        ledger:lib/turbo/cardano/ledger/rules/*|plutus:lib/turbo/plutus/*)
             REPORT_SOURCES+=("$source")
             ;;
     esac

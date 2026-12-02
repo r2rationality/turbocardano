@@ -5,7 +5,7 @@ ARG DEBIAN_FRONTEND=noninteractive
 # Install dependencies before copying sources so code changes reuse this layer.
 # Match Dockerfile.test's Boost version while installing only the required components.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential ca-certificates cmake jq ninja-build pkg-config \
+    build-essential ca-certificates cmake curl jq ninja-build pkg-config zstd \
     libboost-json1.83-dev libboost-url1.83-dev libboost-coroutine1.83-dev \
     libboost-thread1.83-dev libboost-stacktrace1.83-dev \
     libbotan-3-dev libfmt-dev libsecp256k1-dev libsodium-dev \
