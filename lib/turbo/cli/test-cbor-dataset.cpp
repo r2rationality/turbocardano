@@ -320,20 +320,24 @@ namespace turbo::cli::test_cbor_dataset {
                 if (!types.empty() && std::find(types.begin(), types.end(), type_name) == types.end())
                     continue;
 
-                auto &result = res[relative_path.string()];
+                auto &result = res[relative_path.generic_string()];
                 const auto codec_it = codecs.find(type_name);
                 if (codec_it == codecs.end()) {
-                    result = fmt::format("unsupported: {}", type_name);
+                    result = fmt::format("decode: unsupported type: {}", type_name);
                     continue;
                 }
+                std::string_view error_category = "decode";
                 try {
                     const auto original = file::read(path);
                     std::optional<uint8_vector> expected{};
-                    if (test_name == "valid")
+                    if (test_name == "valid" || test_name == "manual-valid") {
+                        error_category = "encode";
                         expected = file::read(std::string{path}.replace(path.size() - in_ext.size(), in_ext.size(), exp_ext));
+                    }
+                    error_category = "decode";
                     result = codec_it->second(original, decode_only, expected);
                 } catch (const std::exception &ex) {
-                    result = ex.what();
+                    result = fmt::format("{}: {}", error_category, ex.what());
                 }
             }
             if (res.empty()) [[unlikely]]

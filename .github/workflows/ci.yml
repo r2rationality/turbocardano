@@ -10,21 +10,29 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: self-hosted
+    outputs:
+      pages_ready: ${{ steps.pages.outcome == 'success' }}
     defaults:
       run:
         shell: bash
     env:
       CI_TEST_IMAGE: turbocardano:test-${{ github.run_id }}-${{ github.run_attempt }}
       CI_CONTAINER: turbocardano-test-${{ github.run_id }}-${{ github.run_attempt }}
+      CI_DATASET_CONTAINER: turbocardano-cbor-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
 
       - name: Build docker image
+        id: build
         run: docker build -t "$CI_TEST_IMAGE" -f .github/docker/Dockerfile.ci .
 
       - name: Run unit tests
@@ -43,8 +51,97 @@ jobs:
           path: ./coverage-html
           if-no-files-found: error
 
+      - name: Check out latest Conway dataset
+        id: dataset_checkout
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/checkout@v4
+        with:
+          repository: r2rationality/cardano-cbor-dataset
+          path: cbor-dataset
+          sparse-checkout: dataset/conway
+          persist-credentials: false
+
+      - name: Run CBOR conformance and coverage
+        id: dataset
+        if: ${{ !cancelled() && steps.dataset_checkout.outcome == 'success' }}
+        run: |
+          docker run -i --name "$CI_DATASET_CONTAINER" \
+            --mount "type=bind,src=$PWD/cbor-dataset/dataset,dst=/dataset,readonly" \
+            -e DATASET_COMMIT="$(git -C cbor-dataset rev-parse HEAD)" \
+            -e IMPLEMENTATION_COMMIT="$(git rev-parse HEAD)" \
+            "$CI_TEST_IMAGE" bash -euo pipefail -s <<'EOF'
+          status=0
+          bash test/gen-coverage.sh \
+            --scope=cbor --out-dir=tmp/cbor-conformance/coverage --build-dir=build \
+            cli -- test-cbor-dataset --results-file=tmp/cbor-results.json /dataset/conway \
+            || status=$?
+          if [[ -f tmp/cbor-results.json ]]; then
+            jq --arg dataset_commit "$DATASET_COMMIT" \
+              --arg implementation_commit "$IMPLEMENTATION_COMMIT" \
+              --argjson generated_at "$(date +%s%3N)" \
+              '{version: "2", generated_at: $generated_at, protocol_version: "11.0",
+                dataset_commit: $dataset_commit, implementation_commit: $implementation_commit,
+                results: .}' \
+              tmp/cbor-results.json > tmp/cbor-conformance/latest.json
+          fi
+          exit "$status"
+          EOF
+
+      - name: Copy CBOR reports
+        id: dataset_reports
+        if: ${{ always() && (steps.dataset.outcome == 'success' || steps.dataset.outcome == 'failure') }}
+        run: |
+          mkdir -p _site
+          docker cp "$CI_DATASET_CONTAINER:/home/dev/tada/tmp/cbor-conformance" _site/
+          test -s _site/cbor-conformance/latest.json
+          test -s _site/cbor-conformance/coverage/index.html
+          cat > _site/index.html <<'EOF'
+          <!doctype html>
+          <html lang="en">
+          <meta charset="utf-8">
+          <title>TurboCardano CI reports</title>
+          <h1>Conway CBOR conformance</h1>
+          <p><a href="cbor-conformance/latest.json">Latest JSON report</a></p>
+          <p><a href="cbor-conformance/coverage/index.html">Code coverage</a></p>
+          </html>
+          EOF
+
+      - name: Upload CBOR reports
+        if: ${{ always() && (steps.dataset.outcome == 'success' || steps.dataset.outcome == 'failure') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: cbor-conformance
+          path: ./_site/cbor-conformance
+          if-no-files-found: error
+
+      - name: Upload Pages reports
+        id: pages
+        if: ${{ !cancelled() && steps.dataset_reports.outcome == 'success' && github.repository == 'r2rationality/turbocardano' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: ./_site
+
       - name: Delete the test container and image
         if: always()
         run: |
           docker rm -f "$CI_CONTAINER" 2>/dev/null || true
+          docker rm -f "$CI_DATASET_CONTAINER" 2>/dev/null || true
           docker image rm "$CI_TEST_IMAGE" 2>/dev/null || true
+
+  deploy:
+    needs: test
+    if: ${{ !cancelled() && needs.test.outputs.pages_ready == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    steps:
+      - name: Deploy reports
+        id: deployment
+        uses: actions/deploy-pages@v4
