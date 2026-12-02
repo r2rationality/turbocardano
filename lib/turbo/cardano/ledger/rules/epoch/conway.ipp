@@ -92,6 +92,8 @@
         }
 
         _params_prev = _params;
+        if (!_has_ratified_param_update())
+            _ratify_state.new_state.params = _params;
         _enact_state = _ratify_state.new_state;
         _params = _enact_state.params;
         _transfer_treasury_withdrawals(_enact_state.withdrawals);

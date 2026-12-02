@@ -34,13 +34,14 @@ namespace turbo::cardano::ledger {
         void track_era(uint64_t era, uint64_t slot);
         void process_cert(const cert_t &, const cert_loc_t &);
         void process_updates(updates_t &&);
-        void process_block_updates(block_update_list &&);
+        void process_block_updates(block_update_list &&, bool track_blocks=true);
         void process_timed_update(update_effects_t &, index::timed_update::item &&);
         update_effects_t process_timed_updates(timed_update_list &&);
         void process_utxo_updates(utxo_update_list &&);
         void finish_update_processing(update_effects_t &&, bool run_pulser=true);
         void finish_transaction() { _state->finish_transaction(); }
         void tick(uint64_t slot) { _state->_tick(slot); }
+        void advance_slot(uint64_t slot);
 
         optional_point add_subchain(subchain &&sc)
         {

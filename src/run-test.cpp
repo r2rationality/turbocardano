@@ -26,6 +26,10 @@ int main(const int argc, const char **argv)
 #endif
     using namespace turbo;
     consider_bin_dir(argv[0]);
+    for (const auto &sink: logger::get().sinks()) {
+        if (const auto console = std::dynamic_pointer_cast<spdlog::sinks::stderr_color_sink_mt>(sink))
+            console->set_level(logger::level::err);
+    }
     logger::debug("run-test {}", argv[0]);
     if (argc >= 2) {
         std::cerr << "using test-filter mask: " << argv[1] << '\n';

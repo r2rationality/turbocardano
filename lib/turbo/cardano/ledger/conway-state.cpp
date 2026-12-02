@@ -3,6 +3,7 @@
  * Copyright (c) 2024-2026 R2 Rationality OÜ (info at r2rationality dot com)
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
+#include <algorithm>
 #include <turbo/cardano/ledger/conway.hpp>
 #include <turbo/cardano/ledger/conway/detail.hpp>
 #include <turbo/cardano/ledger/updates.hpp>
@@ -28,7 +29,16 @@ namespace turbo::cardano::ledger::conway {
     protocol_version state::next_protocol_version()
     {
         complete_pulsers();
-        return _ratify_state.new_state.params.protocol_ver;
+        return _has_ratified_param_update() ? _ratify_state.new_state.params.protocol_ver : _params.protocol_ver;
+    }
+
+    bool state::_has_ratified_param_update() const
+    {
+        return std::ranges::any_of(_ratify_state.enacted, [](const auto &entry) {
+            const auto &action = entry.second.proposal.action.val;
+            return std::holds_alternative<gov_action_t::parameter_change_t>(action)
+                || std::holds_alternative<gov_action_t::hard_fork_init_t>(action);
+        });
     }
 
     void state::_initialize_genesis()

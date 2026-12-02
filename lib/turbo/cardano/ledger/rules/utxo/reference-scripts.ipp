@@ -170,7 +170,7 @@
                         block_script_size += block_script_sizes[ti].load(std::memory_order_relaxed);
                         part.ref_script_sizes[ti] = ledger_tx_script_size;
                     }
-                    if (block_script_size > max_ref_script_size_per_block) [[unlikely]] {
+                    if (_cfg.mode == validation_mode::block && block_script_size > max_ref_script_size_per_block) [[unlikely]] {
                         throw error{
                             "slot {} reference scripts have total size {} exceeding the per-block limit {}",
                             block.slot,

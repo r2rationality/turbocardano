@@ -170,12 +170,56 @@ suite txwit_validator_suite = [] {
             expect_equal(st.utxo_balance(), initial_balance + output - fee);
             expect(st.has_stake(stake_ident { key, false }));
             expect(st.has_drep(credential_t { key, false }));
+
+            ledger::state transaction_state { cfg, sched };
+            ledger::utxo_update_list transaction_initial(1);
+            transaction_initial[0].try_emplace(tx_out_ref { {}, 0 }, tx_out_data { .address_raw=address,
+                .coin=output + fee + donation + transaction_state.params().key_deposit
+                    + transaction_state.params().drep_deposit + transaction_state.params().gov_action_deposit });
+            transaction_state.process_utxo_updates(std::move(transaction_initial));
+            const auto initial_checkpoint = (std::filesystem::path { dir.path() } / "transaction-initial.zpp").string();
+            transaction_state.save_zpp(initial_checkpoint);
+            txwit::processor transaction_processor { source, transaction_state };
+            const auto apply_transactions = [&] {
+                transaction_processor.apply_transactions(parsed.blk, 7);
+            };
+            apply_transactions();
+            expect_equal(transaction_state.end_offset(), uint64_t { 0 });
+            expect_equal(transaction_state.utxo_balance(), st.utxo_balance());
+            expect(transaction_state.has_stake(stake_ident { key, false }));
+            expect(transaction_state.has_drep(credential_t { key, false }));
+            expect(transaction_state.pointers().contains(stake_pointer { 0, 7, 0 }));
+            expect(!transaction_state.pointers().contains(stake_pointer { 0, 0, 0 }));
+            const auto checkpoint = (std::filesystem::path { dir.path() } / "checkpoint.zpp").string();
+            transaction_state.save_zpp(checkpoint);
+            ledger::state saved { cfg, sched, ledger::state::init_mode::empty };
+            saved.load_zpp(checkpoint);
+            expect(saved == transaction_state);
+            expect(throws(apply_transactions));
+            transaction_state.load_zpp(initial_checkpoint);
+            apply_transactions();
+            expect(transaction_state == saved);
         };
 
         "body size limits exclude the header and require its declared size"_test = [] {
-            for (const auto [limit, declared]: { std::pair{4U, 4U}, {3U, 4U}, {4U, 5U} }) {
+            struct test_case {
+                unsigned limit;
+                unsigned header_limit;
+                unsigned declared;
+                txwit::validation_mode mode;
+                std::string_view failure;
+            };
+            for (const auto &[limit, header_limit, declared, mode, expected_failure]: {
+                    test_case { 4, 65535, 4, txwit::validation_mode::block, {} },
+                    test_case { 3, 65535, 4, txwit::validation_mode::block, "block body size of 4 exceeded the limit of 3" },
+                    test_case { 4, 65535, 5, txwit::validation_mode::block, "has body size 4 but its header declares 5" },
+                    test_case { 4, 0, 4, txwit::validation_mode::block, "block header size of" },
+                    test_case { 0, 0, 4, txwit::validation_mode::transaction, {} },
+                    test_case { 0, 0, 5, txwit::validation_mode::transaction, "has body size 4 but its header declares 5" }
+                }) {
                 auto genesis = json::load(install_path("etc/mainnet/shelley-genesis.json")).as_object();
                 genesis.at("protocolParams").as_object().at("maxBlockBodySize") = limit;
+                genesis.at("protocolParams").as_object().at("maxBlockHeaderSize") = header_limit;
                 auto chain = sync::gen_chain({ .height=1,
                     .cfg={{"shelley-genesis", config_json{std::move(genesis)}}} });
                 chain.cardano_cfg.set_shelley_start_epoch(0);
@@ -204,21 +248,23 @@ suite txwit_validator_suite = [] {
                         .update={ .protocol_ver=cardano::protocol_version{8, 0} }, .epoch=0 });
                 st.start_epoch(0);
                 expect(fatal(st.params().max_block_body_size == limit));
+                expect(fatal(st.params().max_block_header_size == header_limit));
                 txwit::processor proc{source, st};
                 storage::chunk_cptr_list chunks{&source.chunks().begin()->second};
-                if (limit == 4 && declared == 4) {
-                    expect(nothrow([&] { proc.apply(chunks); }));
-                    expect_equal(st.end_offset(), chain.data.size());
-                } else {
-                    std::string failure;
-                    try {
+                std::string failure;
+                try {
+                    if (mode == txwit::validation_mode::block)
                         proc.apply(chunks);
-                    } catch (const std::exception &ex) {
-                        failure = ex.what();
-                    }
-                    expect(failure.find(limit == 3 ? "block body size of 4 exceeded the limit of 3"
-                        : "has body size 4 but its header declares 5") != std::string::npos) << failure;
+                    else
+                        proc.apply(chunks, {}, {}, txwit::witness_type::all, {}, mode);
+                } catch (const std::exception &ex) {
+                    failure = ex.what();
                 }
+                if (expected_failure.empty()) {
+                    expect(failure.empty()) << failure;
+                    expect_equal(st.end_offset(), mode == txwit::validation_mode::block ? chain.data.size() : size_t { 0 });
+                } else
+                    expect(failure.find(expected_failure) != std::string::npos) << failure;
             }
         };
 

@@ -8,6 +8,7 @@
 
 namespace turbo::txwit {
     enum class witness_type { all, vkey, script, none };
+    enum class validation_mode { block, transaction };
     using error_handler_func = std::function<void(const std::string &)>;
 
     extern witness_type witness_type_from_str(std::string_view);
@@ -19,10 +20,15 @@ namespace turbo::txwit {
         uint64_t end_offset() const;
         void reset();
         void cache(const cardano::block_hash &, buffer);
+        // The block supplies transaction bytes and slots; no block accounting or ticks are applied.
+        void apply_transactions(const cardano::block_container &, uint32_t transaction_index_offset=0);
         // Run before_apply once, after starting preparation (if any); false skips application.
+        // Transaction mode uses the current ledger environment without block accounting or ticks.
+        // transaction_index_offset preserves ledger ordering across separate calls at the same slot.
         void apply(storage::chunk_cptr_list, const cardano::optional_point &from={},
             const cardano::optional_point &to={}, witness_type type=witness_type::all,
-            const std::function<bool()> &before_apply={});
+            const std::function<bool()> &before_apply={}, validation_mode mode=validation_mode::block,
+            uint32_t transaction_index_offset=0);
     private:
         struct impl;
         std::unique_ptr<impl> _impl;

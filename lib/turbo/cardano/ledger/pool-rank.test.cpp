@@ -20,6 +20,13 @@ suite cardano_ledger_pool_rank_suite = [] {
             expect_close(1.7347313e-05, leader_probability(0.05, 0.0033822777078451414, 0.9));
         };
         "likelihoods"_test = [] {
+            "history is combined before normalization"_test = [] {
+                likelihood_list prior(100, 0.0F);
+                prior[24] = 1.0F;
+                const auto lks = likelihoods(0, 1, 1.0, 1.0, 0.0, prior);
+                expect_equal(lks[24], 5.9172797203063965F);
+                expect_equal(lks[99], 0.0F);
+            };
             const double k = 0.05;
             const double d = 0.9;
             const double d_2 = 0.8;

@@ -19,11 +19,17 @@
                 for (auto &&upd: part.block_updates)
                     block_updates.emplace_back(std::move(upd));
                 auto stage_start = diagnostic_clock::now();
-                _st.process_block_updates(std::move(block_updates));
+                _st.process_block_updates(std::move(block_updates), _cfg.mode == validation_mode::block);
                 const auto block_updates_ns = _diagnostic_elapsed_ns(stage_start);
 
                 update_effects_t effects {};
                 stage_start = diagnostic_clock::now();
+                if (_cfg.transaction_index_offset) {
+                    for (auto &upd: part.timed_updates) {
+                        auto &loc = upd.update.loc;
+                        loc.tx_idx = numeric_cast<uint32_t>(uint64_t { loc.tx_idx } + _cfg.transaction_index_offset);
+                    }
+                }
                 cardano::ledger::rules::foreach_transaction(part.timed_updates,
                     [](const auto &upd) { return upd.update.loc; }, [&](auto transaction) {
                         for (auto &upd: transaction) {
@@ -35,7 +41,7 @@
                     });
                 if (part.timed_updates.empty())
                     _st.finish_transaction();
-                if (last_slot)
+                if (last_slot && _cfg.mode == validation_mode::block)
                     _st.tick(*last_slot);
                 const auto timed_updates_ns = _diagnostic_elapsed_ns(stage_start);
                 logger::debug(
@@ -66,7 +72,7 @@
                 _st.add_fees(part.collateral_fees.low);
                 const auto process_utxos_ns = _diagnostic_elapsed_ns(stage_start);
                 stage_start = diagnostic_clock::now();
-                _st.finish_update_processing(std::move(effects), part.finalize_after_batch);
+                _st.finish_update_processing(std::move(effects), part.finalize_after_batch && _cfg.mode == validation_mode::block);
                 const auto finish_updates_ns = _diagnostic_elapsed_ns(stage_start);
                 const auto state_sizes = _st.container_sizes();
                 logger::debug(

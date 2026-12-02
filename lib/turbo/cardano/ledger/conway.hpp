@@ -313,7 +313,7 @@ namespace turbo::cardano::ledger::conway {
         void _stake_pointers_to_cbor(era_encoder &, node_format format) const override;
         void _stake_pointer_stake_to_cbor(era_encoder &) const override;
 
-        void _process_block_updates(block_update_list &&) override;
+        void _process_block_updates(block_update_list &&, bool track_blocks=true) override;
         void _process_timed_update(tx_out_ref_list &, uint64_t &, timed_update_t &&) override;
 
         // governance: Ratify related internal methods
@@ -338,6 +338,7 @@ namespace turbo::cardano::ledger::conway {
         void _gov_remove_proposal(const gov_action_id_t &gid);
         void _gov_remove_with_descendants(const gov_action_id_t &gid);
         void _gov_finalize();
+        bool _has_ratified_param_update() const;
         void _gov_enact();
         void _snapshot_pool_default_votes();
         void _gov_make_pulsing_snapshot(bool pool_defaults_ready=false);

@@ -6,14 +6,16 @@
 // Audit: Ledger.Conway.Specification.BlockBody.
 // Included at namespace scope by lib/turbo/cardano/ledger/shelley.cpp.
 
-    void state::_process_block_updates(block_update_list &&block_updates)
+    void state::_process_block_updates(block_update_list &&block_updates, const bool track_blocks)
     {
         std::map<pool_hash, size_t> pool_blocks {};
         for (const auto &bu: block_updates) {
             add_fees(bu.fees);
-            process_block(bu.end_offset, bu.slot);
-            if (bu.era > 1)
-                ++pool_blocks[bu.issuer_id];
+            if (track_blocks) {
+                process_block(bu.end_offset, bu.slot);
+                if (bu.era > 1)
+                    ++pool_blocks[bu.issuer_id];
+            }
         }
         for (const auto &[pool_id, num_blocks]: pool_blocks)
             add_pool_blocks(pool_id, num_blocks);

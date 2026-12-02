@@ -16,6 +16,12 @@ namespace {
     using namespace cardano;
     using namespace ledger;
 
+    struct snapshot_test_state: ledger::shelley::state {
+        using state::state;
+        using state::_prep_op_stake_dist;
+        using state::_operating_stake_dist;
+    };
+
     struct reward_test_state: ledger::shelley::state {
         using state::_accounts;
         using state::_blocks_before;
@@ -67,6 +73,30 @@ namespace {
 suite cardano_ledger_shelley_suite = [] {
     using boost::ext::ut::v2_1_0::nothrow;
     "cardano::ledger::shelley"_test = [] {
+        "operating pool distribution retains zero-stake delegations"_test = [] {
+            snapshot_test_state state { cardano::config::get(), scheduler::get(), ledger::shelley::state_init_mode::empty };
+            ledger_copy snapshot {};
+            state._prep_op_stake_dist(snapshot);
+            expect(state._operating_stake_dist.empty());
+            expect_equal(state._operating_stake_dist.total_stake, 1);
+
+            pool_hash delegated {}, undelegated {};
+            undelegated.back() = 1;
+            for (const auto &id: { delegated, undelegated }) {
+                snapshot.pool_dist.create(id);
+                snapshot.pool_params.try_emplace(id);
+            }
+            snapshot.delegated_pools.emplace_back(delegated, true);
+            for (const uint64_t stake: { 0, 100 }) {
+                snapshot.pool_dist.add(delegated, stake);
+                state._prep_op_stake_dist(snapshot);
+                expect_equal(state._operating_stake_dist.size(), 1);
+                expect_equal(state._operating_stake_dist.total_stake, stake ? stake : 1);
+                const auto &pool = state._operating_stake_dist.at(delegated);
+                expect_equal(pool.active_stake, stake);
+                expect(pool.rel_stake == rational_u64 { stake ? 1ULL : 0ULL, 1 });
+            }
+        };
         "early rewards are retained across reload and normal completion"_test = [] {
             cardano::config cfg { cardano::config::get() };
             cfg.set_shelley_start_epoch(0);

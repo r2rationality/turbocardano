@@ -283,7 +283,7 @@ namespace turbo::cardano::ledger::shelley {
         virtual void _protocol_state_to_cbor(era_encoder &, node_format format) const;
         virtual void _stake_pointer_stake_to_cbor(era_encoder &) const;
         virtual void _stake_pointers_to_cbor(era_encoder &, node_format format) const;
-        virtual void _process_block_updates(block_update_list &&);
+        virtual void _process_block_updates(block_update_list &&, bool track_blocks=true);
         virtual void _process_timed_update(tx_out_ref_list &, uint64_t &, timed_update_t &&);
         virtual std::pair<tx_out_ref_list, uint64_t> _process_timed_updates(timed_update_list &&);
         virtual void _process_utxo_updates(utxo_update_list &&);

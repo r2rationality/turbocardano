@@ -71,7 +71,6 @@ namespace turbo::cardano::ledger::pool_rank {
             const auto &prior_lks = prior->get();
             if (prior_lks.size() != lks.size()) [[unlikely]]
                 throw error{"prior size {} does not match the sample size: {}!", prior_lks.size(), lks.size()};
-            normalize(lks);
             for (size_t i = 0; i < lks.size(); ++i)
                 lks[i] = static_cast<float>(0.9F * prior_lks[i]) + lks[i];
         }

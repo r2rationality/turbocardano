@@ -31,6 +31,30 @@ namespace {
 
 suite plutus_costs_suite = [] {
     "plutus::costs"_test = [] {
+        "explicit zero CEK costs survive ingestion"_test = [] {
+            const std::vector<std::string> names {
+                "cekStartupCost-exBudgetCPU", "cekStartupCost-exBudgetMemory",
+                "cekConstCost-exBudgetCPU", "cekConstCost-exBudgetMemory"
+            };
+            for (const auto cost: { cardano::ex_units { 0, 0 }, cardano::ex_units { 0, 7 }, cardano::ex_units { 5, 0 } }) {
+                cardano::plutus_cost_models overrides {};
+                for (const auto language: { 0U, 1U, 2U })
+                    overrides.items.emplace(language, cardano::plutus_cost_model {
+                        { static_cast<int64_t>(cost.steps), static_cast<int64_t>(cost.mem),
+                            static_cast<int64_t>(cost.steps), static_cast<int64_t>(cost.mem) }, names
+                    });
+                const auto models = ingest(overrides);
+                for (const auto &[language, semantics]: {
+                    std::pair { cardano::script_type::plutus_v1, builtin_semantics::a },
+                    std::pair { cardano::script_type::plutus_v2, builtin_semantics::b },
+                    std::pair { cardano::script_type::plutus_v3, builtin_semantics::c }
+                }) {
+                    const auto &model = models.for_script(language, semantics);
+                    expect_equal(model.startup_op, cost);
+                    expect_equal(model.constant_op, cost);
+                }
+            }
+        };
         "runtime models contain only prepared formulas"_test = [] {
             static_assert(std::is_trivially_copyable_v<runtime_cost>);
             static_assert(std::is_trivially_copyable_v<builtin_cost>);

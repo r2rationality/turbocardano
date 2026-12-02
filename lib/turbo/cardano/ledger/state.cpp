@@ -21,6 +21,29 @@
 #endif
 
 namespace turbo::cardano::ledger {
+    void state::advance_slot(const uint64_t target)
+    {
+        if (_state->_params.protocol_ver.major < 2 || target < last_slot())
+            throw error { "cannot advance ledger slot from {} to {}", last_slot(), target };
+        const auto tick_at = [&](const uint64_t epoch_slot) {
+            _state->_epoch_slot = epoch_slot;
+            _state->_tick(slot::from_epoch(_state->_epoch, epoch_slot, _cfg));
+            _state->run_pulser_if_ready();
+        };
+        for (;;) {
+            const uint64_t epoch_start = slot::from_epoch(_state->_epoch, _cfg);
+            const auto epoch_slot = std::min(target - epoch_start, _cfg.shelley_epoch_length - 1);
+            for (const auto checkpoint: {_cfg.shelley_randomness_stabilization_window + 1, _cfg.shelley_rewards_ready_slot}) {
+                if (_state->_epoch_slot < checkpoint && checkpoint < epoch_slot)
+                    tick_at(checkpoint);
+            }
+            tick_at(epoch_slot);
+            if (target - epoch_start < _cfg.shelley_epoch_length)
+                return;
+            start_epoch(_state->_epoch + 1);
+        }
+    }
+
     uint64_t state::drep_deposit(const credential_t &id) const
     {
         const auto *conway_state = dynamic_cast<const conway::state *>(_state.get());
@@ -300,11 +323,12 @@ namespace turbo::cardano::ledger {
         _state->process_cert(cert, loc);
     }
 
-    void state::process_block_updates(block_update_list &&updates)
+    void state::process_block_updates(block_update_list &&updates, const bool track_blocks)
     {
-        for (const auto &u: updates)
-            track_era(u.era, u.slot);
-        _state->_process_block_updates(std::move(updates));
+        if (track_blocks)
+            for (const auto &u: updates)
+                track_era(u.era, u.slot);
+        _state->_process_block_updates(std::move(updates), track_blocks);
     }
 
     void state::process_timed_update(update_effects_t &effects, index::timed_update::item &&upd)

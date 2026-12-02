@@ -48,6 +48,11 @@ namespace {
             this->_enact_state.prev_params = this->_params;
             this->_ratify_state.new_state = this->_enact_state;
             this->_ratify_state.new_state.params.protocol_ver = { next_major, 0 };
+            if (next_major != major) {
+                ledger::conway::gov_action_state_t action {};
+                action.proposal.action.val = gov_action_t::hard_fork_init_t { {}, { next_major, 0 } };
+                this->_ratify_state.enacted.emplace_back(gov_action_id_t {}, std::move(action));
+            }
             this->_ratify_state.new_state.withdrawals.add(stake_ident {}, 100);
             this->_ratify_ready = true;
             this->_treasury = 100;
@@ -192,6 +197,9 @@ suite cardano_ledger_dijkstra_suite = [] {
             update.plutus_cost_models->items.emplace(3, plutus_cost_model { { 5, -7, 9 } });
             const gov_action_t action { gov_action_t::parameter_change_t { {}, update, {} } };
             state._enact_proposal(state._ratify_state.new_state, {}, action);
+            ledger::conway::gov_action_state_t ratified {};
+            ratified.proposal.action = action;
+            state._ratify_state.enacted.emplace_back(gov_action_id_t {}, std::move(ratified));
             state._gov_enact();
             expect_equal(state.params().leios_committee_size, 1234);
             expect_equal(state._params_prev.leios_committee_size, cfg.dijkstra_genesis->leios_committee_size);

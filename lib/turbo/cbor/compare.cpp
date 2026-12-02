@@ -74,7 +74,7 @@ namespace turbo::cbor {
         return diffs;
     }
 
-    static diff_list compare(value &v1, value &v2, path_t &path, bool first);
+    static diff_list compare(value &v1, value &v2, path_t &path, bool first, bool compare_simple_payloads);
 
     template<typename T>
     struct value_stream {
@@ -101,7 +101,7 @@ namespace turbo::cbor {
         }
     };
 
-    static diff_list compare_array(value &v1, value &v2, path_t &path, const bool first)
+    static diff_list compare_array(value &v1, value &v2, path_t &path, const bool first, const bool compare_simple_payloads)
     {
 
         value_stream s1 { "missing", v1.array() };
@@ -110,7 +110,7 @@ namespace turbo::cbor {
         size_t i = 0;
         while (!s1.done() && !s2.done()) {
             path.push(i);
-            if (auto diff = compare(s1->read(), s2->read(), path, first); !diff.empty()) [[unlikely]] {
+            if (auto diff = compare(s1->read(), s2->read(), path, first, compare_simple_payloads); !diff.empty()) [[unlikely]] {
                 if (first) return diff;
                 for (auto &&d: diff)
                     diffs.add(std::move(d));
@@ -135,7 +135,7 @@ namespace turbo::cbor {
         return diffs;
     }
 
-    static diff_list compare_map(value &v1, value &v2, path_t &path, const bool first)
+    static diff_list compare_map(value &v1, value &v2, path_t &path, const bool first, const bool compare_simple_payloads)
     {
         diff_list diffs {};
         value_stream s1 { "missing", v1.map() };
@@ -145,14 +145,14 @@ namespace turbo::cbor {
             auto &k1 = s1->read_key();
             auto &k2 = s2->read_key();
             path.push(i);
-            if (auto diff = compare(k1, k2, path, first); !diff.empty()) [[unlikely]] {
+            if (auto diff = compare(k1, k2, path, first, compare_simple_payloads); !diff.empty()) [[unlikely]] {
                 if (first) return diff;
                 for (auto &&d: diff)
                     diffs.add(std::move(d));
             }
             auto &v1 = s1->read_val(std::move(k1));
             auto &v2 = s2->read_val(std::move(k2));
-            if (auto diff = compare(v1, v2, path, first); !diff.empty()) [[unlikely]] {
+            if (auto diff = compare(v1, v2, path, first, compare_simple_payloads); !diff.empty()) [[unlikely]] {
                 if (first) return diff;
                 for (auto &&d: diff)
                     diffs.add(std::move(d));
@@ -178,7 +178,7 @@ namespace turbo::cbor {
         return diffs;
     }
 
-    static diff_list compare_tag(value &v1, value &v2, path_t &path, const bool first)
+    static diff_list compare_tag(value &v1, value &v2, path_t &path, const bool first, const bool compare_simple_payloads)
     {
         diff_list diffs {};
         auto &t1 = v1.tag();
@@ -188,24 +188,24 @@ namespace turbo::cbor {
         if (first && !diffs.empty()) return diffs;
         auto &c1 = t1.read();
         auto &c2 = t2.read();
-        if (auto diff = compare(c1, c2, path, first); !diff.empty()) [[unlikely]] {
+        if (auto diff = compare(c1, c2, path, first, compare_simple_payloads); !diff.empty()) [[unlikely]] {
             for (auto &&d: diff)
                 diffs.add(std::move(d));
         }
         return diffs;
     }
 
-    static diff_list compare_simple(value &v1, value &v2, path_t &path)
+    static diff_list compare_simple(value &v1, value &v2, path_t &path, const bool compare_simple_payloads)
     {
-        // Deliberately tolerate float payload differences: the non-myopic pool
-        // ranking calculations do not reproduce Haskell's floating-point results.
         if (v1.special() != v2.special()) [[unlikely]]
             return diff_list { diff_t { path, "expected simple: {} actual simple: {}",
                                                     static_cast<int>(v1.special()), static_cast<int>(v2.special()) } };
+        if (compare_simple_payloads && v1.data_raw() != v2.data_raw()) [[unlikely]]
+            return diff_list { diff_t { path, "expected simple CBOR: {} actual simple CBOR: {}", v1.data_raw(), v2.data_raw() } };
         return {};
     }
 
-    static diff_list compare(value &v1, value &v2, path_t &path, const bool first)
+    static diff_list compare(value &v1, value &v2, path_t &path, const bool first, const bool compare_simple_payloads)
     {
         if (v1.type() != v2.type()) [[unlikely]] {
             return diff_list { diff_t { path, "types do not match: expected: {} actual: {}", v1.type(), v2.type() } };
@@ -215,15 +215,15 @@ namespace turbo::cbor {
             case major_type::nint: return compare_nint(v1.nint(), v2.nint(), path);
             case major_type::text: return compare_text(v1, v2, path);
             case major_type::bytes: return compare_bytes(v1, v2, path);
-            case major_type::array: return compare_array(v1, v2, path, first);
-            case major_type::map: return compare_map(v1, v2, path, first);
-            case major_type::tag: return compare_tag(v1, v2, path, first);
-            case major_type::simple: return compare_simple(v1, v2, path);
+            case major_type::array: return compare_array(v1, v2, path, first, compare_simple_payloads);
+            case major_type::map: return compare_map(v1, v2, path, first, compare_simple_payloads);
+            case major_type::tag: return compare_tag(v1, v2, path, first, compare_simple_payloads);
+            case major_type::simple: return compare_simple(v1, v2, path, compare_simple_payloads);
             [[unlikely]] default: throw error{"can't compare cbor type: {}", typ};
         }
     }
 
-    diff_list compare(const buffer &expected, const buffer &actual, const bool first_difference)
+    diff_list compare(const buffer &expected, const buffer &actual, const bool first_difference, const bool compare_simple_payloads)
     {
         diff_list diffs {};
         path_t path {};
@@ -232,7 +232,7 @@ namespace turbo::cbor {
         size_t i = 0;
         while (!it1.done() && !it2.done()) {
             path.push(i);
-            if (auto diff = compare(it1.read(), it2.read(), path, first_difference); !diff.empty()) [[unlikely]] {
+            if (auto diff = compare(it1.read(), it2.read(), path, first_difference, compare_simple_payloads); !diff.empty()) [[unlikely]] {
                 if (first_difference) return diff;
                 for (auto &&d: diff)
                     diffs.add(std::move(d));

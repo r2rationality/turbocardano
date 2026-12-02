@@ -9,10 +9,12 @@
             void _validate_max_stats(const batch_info &part) const
             {
                 const auto &max = part.max_stats;
-                if (max.max_block_body_size && *max.max_block_body_size > _st.params().max_block_body_size) [[unlikely]]
-                    throw error{"block body size of {} exceeded the limit of {}", *max.max_block_body_size, _st.params().max_block_body_size};
-                if (max.max_block_header_size && *max.max_block_header_size > _st.params().max_block_header_size) [[unlikely]]
-                    throw error{"block header size of {} exceeded the limit of {}", *max.max_block_header_size, _st.params().max_block_header_size};
+                if (_cfg.mode == validation_mode::block) {
+                    if (max.max_block_body_size && *max.max_block_body_size > _st.params().max_block_body_size) [[unlikely]]
+                        throw error{"block body size of {} exceeded the limit of {}", *max.max_block_body_size, _st.params().max_block_body_size};
+                    if (max.max_block_header_size && *max.max_block_header_size > _st.params().max_block_header_size) [[unlikely]]
+                        throw error{"block header size of {} exceeded the limit of {}", *max.max_block_header_size, _st.params().max_block_header_size};
+                }
                 if (max.max_tx_size && *max.max_tx_size > _st.params().max_transaction_size) [[unlikely]]
                     throw error{"tx size of {} exceeded the limit of {}", *max.max_tx_size, _st.params().max_transaction_size};
             }

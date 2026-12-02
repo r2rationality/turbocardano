@@ -69,7 +69,7 @@ namespace turbo::cbor {
         }
     };
 
-    extern diff_list compare(const buffer &buf1, const buffer &buf2, bool first_difference=false);
+    extern diff_list compare(const buffer &buf1, const buffer &buf2, bool first_difference=false, bool compare_simple_payloads=true);
 }
 
 namespace fmt {

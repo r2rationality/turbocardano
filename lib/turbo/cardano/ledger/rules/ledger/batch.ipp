@@ -8,7 +8,8 @@
 
             void apply_batch(batch_info &&part)
             {
-                _apply_epoch_update(part);
+                if (_cfg.mode == validation_mode::block)
+                    _apply_epoch_update(part);
                 _validate_signatures(part);
                 auto update_effects = _apply_ledger_updates_before_witnesses(part);
                 _cnts += _validate_witnesses_and_invariants(part);

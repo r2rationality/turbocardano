@@ -567,7 +567,7 @@ namespace turbo::plutus::costs {
                 throw error{"unsupported cost argument category: {}", k};
             }
         }
-        if (!c.steps || !c.mem) [[unlikely]]
+        if (!args.contains("exBudgetCPU") || !args.contains("exBudgetMemory")) [[unlikely]]
             throw error{"partially initialized constant cost {}", args};
         return c;
     }

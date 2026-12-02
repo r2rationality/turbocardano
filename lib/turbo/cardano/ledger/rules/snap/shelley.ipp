@@ -90,11 +90,11 @@
     void state::_prep_op_stake_dist(const ledger_copy &snapshot)
     {
         _operating_stake_dist.clear();
-        _operating_stake_dist.total_stake = snapshot.pool_dist.total_stake();
+        _operating_stake_dist.total_stake = std::max(uint64_t { 1 }, snapshot.pool_dist.total_stake());
         for (const auto &[pool_id, coin]: snapshot.pool_dist) {
-            if (coin && snapshot.delegated_pools.contains(pool_id)) {
+            if (snapshot.delegated_pools.contains(pool_id)) {
                 const auto &params = snapshot.pool_params.at(pool_id).params;
-                rational_u64 rel_stake { coin, snapshot.pool_dist.total_stake() };
+                rational_u64 rel_stake { coin, _operating_stake_dist.total_stake };
                 rel_stake.normalize();
                 _operating_stake_dist.try_emplace(pool_id, std::move(rel_stake), coin, params.vrf_vkey);
             }

@@ -87,6 +87,33 @@ namespace {
 suite cardano_ledger_state_suite = [] {
     using boost::ext::ut::v2_1_0::nothrow;
     "cardano::ledger::state"_test = [] {
+        "slot replay retires pools without producing blocks"_test = [] {
+            cardano::config cfg { cardano::config::get() };
+            cfg.set_shelley_start_epoch(0);
+            node_layout_fixture replay { cfg, 10 }, stepped { cfg, 10 };
+            for (auto *fixture: { &replay, &stepped }) {
+                fixture->st.process_cert(cardano::cert_t { cardano::pool_retire_cert { fixture->pool_id, 1 } }, { 1, 3, 0 });
+                fixture->st.finish_transaction();
+            }
+            const auto deposit = replay.st.params().pool_deposit;
+            stepped.st.advance_slot(cfg.shelley_epoch_length - 1);
+            expect(stepped.st.has_pool(stepped.pool_id));
+            expect_equal(stepped.st.epoch(), 0);
+            stepped.st.advance_slot(cfg.shelley_epoch_length);
+            expect(!stepped.st.has_pool(stepped.pool_id));
+            expect_equal(stepped.st.epoch(), 1);
+            expect_equal(stepped.st.unspent_reward(stepped.delegated), cardano::amount { deposit });
+            const auto target = 3 * cfg.shelley_epoch_length + 1;
+            stepped.st.advance_slot(target);
+            replay.st.advance_slot(target);
+            expect(replay.st == stepped.st);
+            expect_equal(replay.st.epoch(), 3);
+            expect_equal(static_cast<uint64_t>(replay.st.last_slot()), target);
+            expect_equal(replay.st.end_offset(), 0);
+            expect_equal(replay.st.valid_end_offset(), 0);
+            expect(throws([&] { replay.st.advance_slot(target - 1); }));
+            expect(replay.st == stepped.st);
+        };
         "DijkstraNet and MusashiNet initialize funds and stake before epoch zero"_test = [] {
             for (const auto name: { "dijkstra", "musashi" }) {
                 const configs_dir files { configs_dir::network_path(name) };
@@ -146,7 +173,12 @@ suite cardano_ledger_state_suite = [] {
             const cardano::config cfg { configs_mock { std::move(files) } };
             state st { cfg };
             expect_equal(st.pool_params().size(), 1ULL);
-            expect(st.pool_stake_dist().empty());
+            const auto &dist = st.pool_stake_dist();
+            expect_equal(dist.size(), 1ULL);
+            expect_equal(dist.total_stake, 1ULL);
+            const auto &pool = dist.at(cfg.shelley_initial_state.pools.begin()->first);
+            expect_equal(pool.active_stake, 0ULL);
+            expect(pool.rel_stake == rational_u64 { 0, 1 });
             expect_equal(st.reserves(), cfg.shelley_max_lovelace_supply);
         };
         "Preview starts in Alonzo and survives reset and reload"_test = [] {

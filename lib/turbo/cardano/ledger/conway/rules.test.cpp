@@ -79,6 +79,37 @@ namespace {
 }
 
 suite cardano_ledger_conway_rules_suite = [] {
+    "EPOCH retains current parameters without a ratified parameter update"_test = [] {
+        gap_test_state st {};
+        st._params.protocol_ver = { 10, 0 };
+        st._params.min_fee_a = 44;
+        st._ratify_state.new_state = st._enact_state;
+        st._ratify_state.new_state.params.protocol_ver = { 9, 0 };
+        st._ratify_state.new_state.params.min_fee_a = 75;
+        st._ratify_ready = true;
+        expect_equal(st.next_protocol_version().major, 10);
+        st._gov_enact();
+        expect_equal(st.params().protocol_ver.major, 10);
+        expect_equal(st.params().min_fee_a, 44);
+        expect(st._params_prev == st._params);
+    };
+
+    "EPOCH applies ratified parameters"_test = [] {
+        gap_test_state st {};
+        st._params.min_fee_a = 44;
+        st._ratify_state.new_state = st._enact_state;
+        st._ratify_state.new_state.params = st._params;
+        st._ratify_state.new_state.params.min_fee_a = 75;
+        gov_action_state_t action {};
+        gov_action_t::parameter_change_t change {};
+        change.update.min_fee_a = 75;
+        action.proposal.action.val = change;
+        st._ratify_state.enacted.emplace_back(gov_action_id_t {}, std::move(action));
+        st._gov_enact();
+        expect_equal(st.params().min_fee_a, 75);
+        expect_equal(st._params_prev.min_fee_a, 44);
+    };
+
     "LEDGERS allows same-transaction registration of governance return accounts"_test = [] {
         // Return credential of mainnet info proposal BD488931...#0, epoch 556:
         // certificate tag 7 registers this script credential in the same transaction.

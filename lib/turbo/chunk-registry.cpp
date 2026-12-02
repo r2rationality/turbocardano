@@ -390,7 +390,7 @@ namespace turbo {
         for (auto &&[last_byte_offset, chunk]: chunks) {
             _add(std::move(chunk), false);
         }
-        logger::info("chunk_registry has data up to offset {}", num_bytes());
+        logger::debug("chunk_registry has data up to offset {}", num_bytes());
         _state_needs_save |= _chunks.size() != chunks.size();
         if (_mode != mode::validate && (_chunks.size() != chunks.size() || !_unmerged_chunks.empty())) [[unlikely]] {
             throw error("inconsistent registry metadata: open the registry in validation mode first");

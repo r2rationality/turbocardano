@@ -169,13 +169,7 @@ namespace turbo::cardano::ledger::conway {
         _params_to_cbor(enc, _params_prev, format);
         // Node records a future update when a parameter or hard-fork action was
         // ratified, even if it leaves the parameter values unchanged.
-        const bool has_param_update = std::any_of(
-            _ratify_state.enacted.begin(), _ratify_state.enacted.end(), [](const auto &entry) {
-                const auto &action = entry.second.proposal.action.val;
-                return std::holds_alternative<gov_action_t::parameter_change_t>(action)
-                    || std::holds_alternative<gov_action_t::hard_fork_init_t>(action);
-            });
-        if (has_param_update) {
+        if (_has_ratified_param_update()) {
             enc.array(2);
             enc.uint(1);
             _params_to_cbor(enc, _ratify_state.new_state.params, format);

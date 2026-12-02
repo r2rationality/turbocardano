@@ -299,12 +299,17 @@ namespace turbo::txwit {
         }
 
         void apply(storage::chunk_cptr_list chunks, const optional_point &from,
-            const optional_point &to, const witness_type type, const std::function<bool()> &before_apply)
+            const optional_point &to, const witness_type type, const std::function<bool()> &before_apply,
+            const validation_mode mode, const uint32_t transaction_index_offset)
         {
+            if (mode != validation_mode::transaction && transaction_index_offset)
+                throw error { "transaction index offset requires transaction validation mode" };
             _cfg.intersection = from;
             _cfg.to = to;
             _cfg.typ = type;
-            _cfg.replay_offset = _st.end_offset();
+            _cfg.mode = mode;
+            _cfg.transaction_index_offset = transaction_index_offset;
+            _cfg.replay_offset = mode == validation_mode::block ? _st.end_offset() : 0;
             const auto ready_to_apply = [&] {
                 if (before_apply && !before_apply())
                     return false;
@@ -392,6 +397,32 @@ namespace turbo::txwit {
                 progress::get().update_inform("txwit", next - pending.size(), batches.size());
                 replenish();
             }
+        }
+        void apply_transactions(const block_container &block, const uint32_t transaction_index_offset)
+        {
+            const auto epoch = _cr.make_slot(block->slot()).epoch();
+            if (epoch != _st.epoch())
+                throw error { "transaction epoch {} differs from ledger epoch {}", epoch, _st.epoch() };
+            _cfg.intersection.reset();
+            _cfg.to.reset();
+            _cfg.typ = witness_type::all;
+            _cfg.mode = validation_mode::transaction;
+            _cfg.transaction_index_offset = transaction_index_offset;
+            _cfg.replay_offset = 0;
+            if (!_direct)
+                _direct = std::make_unique<batch_info>();
+            _direct->reset();
+            auto &part = *_direct;
+            part.part_id = 0;
+            part.epoch = epoch;
+            part.finalize_after_batch = false;
+            _cfg.pre_aggregate_data(part, block);
+            for (const auto *tx: block->txs())
+                if (!tx->invalid() || block->era() == 7)
+                    part.signature_checks.emplace_back(&block, tx);
+            _sort_updates(part);
+            _processor.refresh();
+            _apply(part);
         }
     private:
         // Batch maxima checked against the enacted protocol parameters.
@@ -618,6 +649,8 @@ namespace turbo::txwit {
             witness_type typ;
             const error_handler_func error_handler;
             uint64_t replay_offset = 0;
+            validation_mode mode = validation_mode::block;
+            uint32_t transaction_index_offset = 0;
 
             template<typename T>
             static timed_update_info_t make_timed_update(const cert_loc_t &loc, T &&update,
@@ -1027,12 +1060,7 @@ namespace turbo::txwit {
             }
             diag.rss_after_parse_mb = memory::my_usage_mb();
             const auto sort_start = diagnostic_clock::now();
-            std::sort(part.block_updates.begin(), part.block_updates.end());
-            std::sort(part.timed_updates.begin(), part.timed_updates.end());
-            for (auto &ref_part: part.ref_script_parts) {
-                std::sort(ref_part.produced.begin(), ref_part.produced.end());
-                std::sort(ref_part.consumed.begin(), ref_part.consumed.end());
-            }
+            _sort_updates(part);
             diag.sort_ns = _diagnostic_elapsed_ns(sort_start);
             diag.plutus_txs = part.stats.num_plutus_txs;
             diag.invalid_txs = part.stats.num_invalid_txs;
@@ -1059,6 +1087,16 @@ namespace turbo::txwit {
             }
             diag.rss_after_tx_frames_mb = memory::my_usage_mb();
             diag.complete = true;
+        }
+
+        static void _sort_updates(batch_info &part)
+        {
+            std::sort(part.block_updates.begin(), part.block_updates.end());
+            std::sort(part.timed_updates.begin(), part.timed_updates.end());
+            for (auto &ref_part: part.ref_script_parts) {
+                std::sort(ref_part.produced.begin(), ref_part.produced.end());
+                std::sort(ref_part.consumed.begin(), ref_part.consumed.end());
+            }
         }
 
         static void _del_utxo(batch_info &part, const txo_map::iterator it, bool created)
@@ -1100,10 +1138,16 @@ namespace turbo::txwit {
 
     void processor::cache(const block_hash &hash, const buffer bytes) { _impl->cache(hash, bytes); }
 
-    void processor::apply(storage::chunk_cptr_list chunks, const optional_point &from,
-        const optional_point &to, const witness_type type, const std::function<bool()> &before_apply)
+    void processor::apply_transactions(const block_container &block, const uint32_t transaction_index_offset)
     {
-        _impl->apply(std::move(chunks), from, to, type, before_apply);
+        _impl->apply_transactions(block, transaction_index_offset);
+    }
+
+    void processor::apply(storage::chunk_cptr_list chunks, const optional_point &from,
+        const optional_point &to, const witness_type type, const std::function<bool()> &before_apply,
+        const validation_mode mode, const uint32_t transaction_index_offset)
+    {
+        _impl->apply(std::move(chunks), from, to, type, before_apply, mode, transaction_index_offset);
     }
 
     optional_point validate(const chunk_registry &cr, const optional_point &intersection, const optional_point &to,

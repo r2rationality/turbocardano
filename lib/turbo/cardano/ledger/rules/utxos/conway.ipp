@@ -6,9 +6,9 @@
 // Audit: Ledger.Conway.Specification.Utxo.
 // Included at namespace scope by lib/turbo/cardano/ledger/conway-state.cpp.
 
-    void state::_process_block_updates(block_update_list &&block_updates)
+    void state::_process_block_updates(block_update_list &&block_updates, const bool track_blocks)
     {
         for (const auto &bu: block_updates)
             _donations += bu.donations;
-        babbage::state::_process_block_updates(std::move(block_updates));
+        babbage::state::_process_block_updates(std::move(block_updates), track_blocks);
     }
