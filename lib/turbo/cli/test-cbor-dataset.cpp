@@ -66,6 +66,54 @@ namespace turbo::cli::test_cbor_dataset {
         }
     };
 
+    template<uint64_t FIELD>
+    struct conway_witness_codec: cbor_codec<cardano::era_t::conway, cardano::conway::transaction_witness_set_t> {
+        static uint8_vector prepare(buffer source) {
+            cbor::encoder enc {};
+            enc.map(1).uint(FIELD).tag(258).array(1).raw_cbor(source);
+            return std::move(enc.cbor());
+        }
+        static buffer extract(buffer encoded) {
+            cbor::zero2::decoder dec { encoded };
+            auto &it = dec.read().map();
+            auto &key = it.read_key();
+            return it.read_val(std::move(key)).tag().read().array().read().data_raw();
+        }
+    };
+
+    struct conway_multiasset_codec: cbor_codec<cardano::era_t::conway, cardano::conway::value_t> {
+        static uint8_vector prepare(buffer source) {
+            cbor::encoder enc {};
+            enc.array(2).uint(0).raw_cbor(source);
+            return std::move(enc.cbor());
+        }
+        static uint8_vector encode(const cardano::conway::value_t &value) {
+            cardano::era_encoder enc { cardano::era_t::conway };
+            value.value.assets.to_cbor(enc);
+            return std::move(enc.cbor());
+        }
+    };
+
+    struct conway_auxiliary_data_array_codec: cbor_codec<cardano::era_t::conway, cardano::conway::auxiliary_data_t> {
+        static cardano::conway::auxiliary_data_t decode(cbor::zero2::value &value) {
+            return { cardano::conway::auxiliary_data_array_t::from_cbor(value) };
+        }
+    };
+
+    struct conway_auxiliary_scripts_codec: conway_auxiliary_data_array_codec {
+        static uint8_vector prepare(buffer source) {
+            cbor::encoder enc {};
+            enc.array(2).map(0).raw_cbor(source);
+            return std::move(enc.cbor());
+        }
+        static buffer extract(buffer encoded) {
+            cbor::zero2::decoder dec { encoded };
+            auto &it = dec.read().array();
+            static_cast<void>(it.read().data_raw());
+            return it.read().data_raw();
+        }
+    };
+
     struct dijkstra_proposal_codec: cbor_codec<cardano::era_t::dijkstra, cardano::dijkstra::proposal_procedures_t> {
         static uint8_vector prepare(buffer source) {
             cbor::encoder enc {};
@@ -243,10 +291,15 @@ namespace turbo::cli::test_cbor_dataset {
     const codec_map &codecs_for(const fs::path &sample_dir) {
         static const codec_map conway_codecs = with_common_codecs<cardano::era_t::conway>({
             {"%constr<plutus_data>", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::plutus_data_t>>},
+            {"%multiasset<positive_coin>", check_sample<conway_multiasset_codec>},
             {"anchor", check_sample<cbor_codec<cardano::era_t::conway, cardano::anchor_t>>},
             {"auxiliary_data", check_sample<cbor_codec<cardano::era_t::conway, cardano::decoded_cbor_t<cardano::conway::auxiliary_data_t>>, true>},
+            {"auxiliary_data_array", check_sample<conway_auxiliary_data_array_codec>},
+            {"auxiliary_data_map", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::auxiliary_data_map_t>>},
+            {"auxiliary_scripts", check_sample<conway_auxiliary_scripts_codec>},
             {"babbage_transaction_output", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::transaction_output_t>>},
             {"block", check_sample<block_codec<cardano::era_t::conway, cardano::conway::block>>},
+            {"bootstrap_witness", check_sample<conway_witness_codec<2>>},
             {"certificate", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::certificate_t>>},
             {"certificates", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::certificates_t>>},
             {"constitution", check_sample<cbor_codec<cardano::era_t::conway, cardano::constitution_t>>},
@@ -260,7 +313,11 @@ namespace turbo::cli::test_cbor_dataset {
             {"header_body", check_sample<header_body_codec<cardano::era_t::conway, cardano::conway::block_header>>},
             {"mint", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::mint_t>>},
             {"native_script", check_sample<cbor_codec<cardano::era_t::conway, cardano::decoded_cbor_t<cardano::allegra::native_script_t>>, true>},
+            {"nonnegative_interval", check_sample<cbor_codec<cardano::era_t::conway, rational_u64>>},
             {"plutus_data", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::plutus_data_t>, true>},
+            {"plutus_v1_script", check_sample<conway_witness_codec<3>>},
+            {"plutus_v2_script", check_sample<conway_witness_codec<6>>},
+            {"plutus_v3_script", check_sample<conway_witness_codec<7>>},
             {"proposal_procedure", check_sample<cbor_codec<cardano::era_t::conway, cardano::proposal_procedure_t>>},
             {"proposal_procedures", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::proposal_procedures_t>>},
             {"protocol_param_update", check_sample<cbor_codec<cardano::era_t::conway, cardano::param_update_t>>},
@@ -275,6 +332,7 @@ namespace turbo::cli::test_cbor_dataset {
             {"transaction_output", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::transaction_output_t>>},
             {"transaction_witness_set", check_sample<cbor_codec<cardano::era_t::conway, cardano::decoded_cbor_t<cardano::conway::transaction_witness_set_t>>, true>},
             {"value", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::value_t>>},
+            {"vkeywitness", check_sample<conway_witness_codec<0>>},
             {"voting_procedure", check_sample<cbor_codec<cardano::era_t::conway, cardano::voting_procedure_t>>},
             {"voting_procedures", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::voting_procedures_t>>}
         });
