@@ -24,8 +24,8 @@ jobs:
         shell: bash
     env:
       CI_TEST_IMAGE: turbocardano:test-${{ github.run_id }}-${{ github.run_attempt }}
-      CI_CONTAINER: turbocardano-test-${{ github.run_id }}-${{ github.run_attempt }}
-      CI_DATASET_CONTAINER: turbocardano-cbor-${{ github.run_id }}-${{ github.run_attempt }}
+      CI_UNITTEST_CONTAINER: turbocardano-test-${{ github.run_id }}-${{ github.run_attempt }}
+      CI_CBOR_CONTAINER: turbocardano-cbor-${{ github.run_id }}-${{ github.run_attempt }}
       CI_PLUTUS_CONTAINER: turbocardano-plutus-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v4
@@ -38,12 +38,12 @@ jobs:
 
       - name: Run unit tests
         id: tests
-        run: docker run --name "$CI_CONTAINER" "$CI_TEST_IMAGE"
+        run: docker run --name "$CI_UNITTEST_CONTAINER" "$CI_TEST_IMAGE"
 
       - name: Copy coverage
         id: coverage_reports
         if: ${{ always() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
-        run: docker cp "$CI_CONTAINER:/home/dev/tada/tmp/coverage" ./coverage-html
+        run: docker cp "$CI_UNITTEST_CONTAINER:/home/dev/tada/tmp/coverage" ./coverage-html
 
       - name: Upload coverage HTML
         if: ${{ always() && steps.coverage_reports.outcome == 'success' }}
@@ -69,17 +69,17 @@ jobs:
         run: |
           DATASET_COMMIT="$(git -C cbor-dataset rev-parse HEAD)"
           IMPLEMENTATION_COMMIT="$(git rev-parse HEAD)"
-          docker create -i --name "$CI_DATASET_CONTAINER" \
+          docker create -i --name "$CI_CBOR_CONTAINER" \
             -e DATASET_COMMIT="$DATASET_COMMIT" \
             -e IMPLEMENTATION_COMMIT="$IMPLEMENTATION_COMMIT" \
             "$CI_TEST_IMAGE" bash -euo pipefail -s
-          docker cp cbor-dataset/dataset "$CI_DATASET_CONTAINER:/dataset"
+          docker cp cbor-dataset/dataset "$CI_CBOR_CONTAINER:/dataset"
 
       - name: Run CBOR conformance and coverage
         id: dataset
         if: ${{ !cancelled() && steps.dataset_prepare.outcome == 'success' }}
         run: |
-          docker start -ai "$CI_DATASET_CONTAINER" <<'EOF'
+          docker start -ai "$CI_CBOR_CONTAINER" <<'EOF'
           status=0
           bash test/gen-coverage.sh \
             --scope=cbor --out-dir=tmp/cbor-conformance/conway/coverage --build-dir=build \
@@ -102,7 +102,7 @@ jobs:
         if: ${{ always() && (steps.dataset.outcome == 'success' || steps.dataset.outcome == 'failure') }}
         run: |
           mkdir -p _site
-          docker cp "$CI_DATASET_CONTAINER:/home/dev/tada/tmp/cbor-conformance" _site/
+          docker cp "$CI_CBOR_CONTAINER:/home/dev/tada/tmp/cbor-conformance" _site/
           echo "copied=true" >> "$GITHUB_OUTPUT"
           test -s _site/cbor-conformance/conway/latest.json
           test -s _site/cbor-conformance/conway/coverage/index.html
@@ -182,7 +182,7 @@ jobs:
       - name: Delete the test containers and image
         if: always()
         run: |
-          docker rm -f "$CI_CONTAINER" "$CI_DATASET_CONTAINER" "$CI_PLUTUS_CONTAINER" 2>/dev/null || true
+          docker rm -f "$CI_UNITTEST_CONTAINER" "$CI_CBOR_CONTAINER" "$CI_PLUTUS_CONTAINER" 2>/dev/null || true
           docker image rm "$CI_TEST_IMAGE" 2>/dev/null || true
 
   deploy:
