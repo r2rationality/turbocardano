@@ -4,6 +4,7 @@
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
 #include <turbo/cardano/babbage/block.hpp>
+#include <turbo/cardano/common/cbor/encode/operational-cert.hpp>
 
 namespace turbo::cardano::babbage {
     void block_header::to_cbor(era_encoder &enc) const
@@ -16,11 +17,7 @@ namespace turbo::cardano::babbage {
         enc.bytes(_body.issuer_vkey).bytes(_body.vrf_vkey);
         enc.array(2).bytes(_body.nonce_vrf.result).bytes(_body.nonce_vrf.proof);
         enc.uint(_body.body_size).bytes(_body.body_hash);
-        enc.array(4)
-            .bytes(_body.op_cert.hot_key)
-            .uint(_body.op_cert.seq_no)
-            .uint(_body.op_cert.period)
-            .bytes(_body.op_cert.sig);
+        value_to_cbor(enc, _body.op_cert);
         _body.node_ver.to_cbor(enc);
         enc.bytes(_sig);
     }

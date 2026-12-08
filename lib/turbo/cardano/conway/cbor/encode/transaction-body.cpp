@@ -4,6 +4,7 @@
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
 #include <turbo/cardano/conway/cbor/decode/full/transaction-body.hpp>
+#include <turbo/cardano/conway/cbor/encode/voter.hpp>
 #include <turbo/cardano/conway/transaction.hpp>
 
 namespace turbo::cardano::conway {
@@ -171,7 +172,7 @@ namespace turbo::cardano::conway {
         enc.map_compact(groups.size(), [&] {
             for (auto [it, voter_end]: groups) {
                 const auto &voter = it->voter;
-                enc.array(2).uint(static_cast<uint8_t>(voter.type)).bytes(voter.hash);
+                value_to_cbor(enc, voter);
                 enc.map_compact(std::distance(it, voter_end), [&] {
                     for (; it != voter_end; ++it) {
                         it->action_id.to_cbor(enc);

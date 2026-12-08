@@ -3,30 +3,28 @@
  * Copyright (c) 2024-2026 R2 Rationality OÜ (info at r2rationality dot com)
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
-#include <turbo/cardano/conway/transaction.hpp>
+#include <turbo/cardano/conway/cbor/decode/transaction-output.hpp>
 #include <turbo/cardano/babbage/cbor/decode/transaction-output.hpp>
 
 namespace turbo::cardano::conway {
-    namespace {
-        transaction_output_t from_array(cbor::zero2::value &v)
-        {
-            auto &it = v.array();
-            auto address = it.read().bytes();
-            auto value = value_t::from_cbor(it.read()).value;
-            std::optional<datum_option_t> datum {};
-            if (!it.done())
-                datum.emplace(datum_hash { it.read().bytes() });
-            if (!it.done()) [[unlikely]]
-                throw error("unexpected trailing transaction_output elements");
-            return {{ std::move(address), value.coin, std::move(value.assets), std::move(datum) }};
-        }
+    tx_out_data transaction_output_array_from_cbor(cbor::zero2::value &v)
+    {
+        auto &it = v.array();
+        auto address = it.read().bytes();
+        auto value = value_t::from_cbor(it.read()).value;
+        std::optional<datum_option_t> datum {};
+        if (!it.done())
+            datum.emplace(datum_hash { it.read().bytes() });
+        if (!it.done()) [[unlikely]]
+            throw error("unexpected trailing transaction_output elements");
+        return { std::move(address), value.coin, std::move(value.assets), std::move(datum) };
     }
 
     transaction_output_t transaction_output_t::from_cbor(cbor::zero2::value &v)
     {
         transaction_output_t result {};
         if (v.type() == cbor::major_type::array) {
-            result = from_array(v);
+            result.value = transaction_output_array_from_cbor(v);
         } else {
             result.value = babbage::detail::transaction_output_map_from_cbor(
                 v,

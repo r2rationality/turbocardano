@@ -4,22 +4,26 @@
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
 #include <turbo/cardano/conway/transaction.hpp>
+#include <turbo/cardano/conway/cbor/language.hpp>
 #include <turbo/plutus/costs-config.hpp>
 
 namespace turbo::cardano::conway {
     namespace {
-        const std::vector<std::string> &cost_model_names(const uint64_t language)
+        const std::vector<std::string> &cost_model_names(const cost_model_key key)
         {
             static const std::vector<std::string> empty {};
-            switch (language) {
-                case 0: return plutus::costs::cost_arg_names_v1();
-                case 1: return plutus::costs::cost_arg_names_v2();
-                case 2: return plutus::costs::cost_arg_names_v3();
-                [[unlikely]] default: return empty;
+            if (const auto language = key.known_language()) {
+                switch (language->script) {
+                    case script_type::plutus_v1: return plutus::costs::cost_arg_names_v1();
+                    case script_type::plutus_v2: return plutus::costs::cost_arg_names_v2();
+                    case script_type::plutus_v3: return plutus::costs::cost_arg_names_v3();
+                    default: std::unreachable();
+                }
             }
+            return empty;
         }
 
-        plutus_cost_model cost_model_from_cbor(const uint64_t language, cbor::zero2::value &v)
+        plutus_cost_model cost_model_from_cbor(const cost_model_key language, cbor::zero2::value &v)
         {
             plutus_cost_model::raw_value_type values {};
             if (!v.indefinite()) [[likely]]
@@ -53,14 +57,12 @@ namespace turbo::cardano::conway {
         auto &it = v.map();
         while (!it.done()) {
             auto &key_v = it.read_key();
-            const auto key = key_v.uint();
-            if (key > 255) [[unlikely]]
-                throw error{"unsupported Conway language: {}", key};
+            const auto key = cost_model_key::from_cbor(key_v);
             auto &value_v = it.read_val(std::move(key_v));
             const auto before = res.value.items.size();
-            res.value.items.emplace_hint(res.value.items.end(), key, cost_model_from_cbor(key, value_v));
+            res.value.items.emplace_hint(res.value.items.end(), key.id, cost_model_from_cbor(key, value_v));
             if (res.value.items.size() == before) [[unlikely]]
-                throw error{"duplicate cost model language: {}", key};
+                throw error{"duplicate cost model language: {}", key.id};
         }
         return res;
     }

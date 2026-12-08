@@ -9,15 +9,20 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <turbo/cardano/common/cbor/encode/operational-cert.hpp>
 #include <turbo/cardano/common/cert.hpp>
 #include <turbo/cardano/common/types.hpp>
 #include <turbo/cardano/allegra/block.hpp>
 #include <turbo/cardano/conway/block.hpp>
+#include <turbo/cardano/conway/cbor/decode/transaction-output.hpp>
+#include <turbo/cardano/conway/cbor/encode/voter.hpp>
+#include <turbo/cardano/conway/cbor/language.hpp>
 #include <turbo/cardano/dijkstra/block.hpp>
 #include <turbo/cbor/encoder.hpp>
 #include <turbo/cbor/normalize.hpp>
 #include <turbo/cli/common.hpp>
 #include <turbo/json.hpp>
+#include <turbo/plutus/types-core.hpp>
 
 namespace turbo::cli::test_cbor_dataset {
     namespace fs = std::filesystem;
@@ -63,6 +68,107 @@ namespace turbo::cli::test_cbor_dataset {
         static buffer extract(buffer encoded) {
             cbor::zero2::decoder dec { encoded };
             return dec.read().array().read().data_raw();
+        }
+    };
+
+    template<typename T>
+    using conway_codec = cbor_codec<cardano::era_t::conway, T>;
+
+    struct conway_language_codec: conway_codec<cardano::plutus_language> {
+        static auto decode(cbor::zero2::value &v) {
+            return cardano::conway::cost_model_key::from_cbor(v).known_language().value();
+        }
+    };
+
+    struct conway_alonzo_output_codec: conway_codec<cardano::tx_out_data> {
+        static auto decode(cbor::zero2::value &v) {
+            return cardano::conway::transaction_output_array_from_cbor(v);
+        }
+    };
+
+    template<typename Alternative>
+    struct conway_plutus_codec: conway_codec<plutus::data> {
+        plutus::allocator alloc {};
+
+        plutus::data decode(cbor::zero2::value &v) {
+            auto data = plutus::data::from_cbor(alloc, v.data_raw());
+            static_cast<void>(std::get<Alternative>(*data));
+            return data;
+        }
+    };
+
+    // Supply the other field of a ledger record, then extract the tested field
+    // from the production encoder's output.
+    template<typename T>
+    struct conway_first_field_codec: conway_codec<T> {
+        static buffer extract(buffer encoded) {
+            cbor::zero2::decoder dec { encoded };
+            return dec.read().array().read().data_raw();
+        }
+    };
+
+    struct conway_vote_codec: conway_first_field_codec<cardano::voting_procedure_t> {
+        static uint8_vector prepare(buffer source) {
+            cbor::encoder enc {};
+            enc.array(2).raw_cbor(source).s_null();
+            return std::move(enc.cbor());
+        }
+    };
+
+    struct conway_major_version_codec: conway_first_field_codec<cardano::conway::protocol_version_t> {
+        static uint8_vector prepare(buffer source) {
+            cbor::encoder enc {};
+            enc.array(2).raw_cbor(source).uint(0);
+            return std::move(enc.cbor());
+        }
+    };
+
+    struct conway_url_codec: conway_first_field_codec<cardano::anchor_t> {
+        static uint8_vector prepare(buffer source) {
+            cbor::encoder enc {};
+            enc.array(2).raw_cbor(source).bytes(cardano::hash_32 {});
+            return std::move(enc.cbor());
+        }
+    };
+
+    struct conway_unit_interval_codec: conway_first_field_codec<cardano::pool_voting_thresholds_t> {
+        static uint8_vector prepare(buffer source) {
+            cbor::encoder enc {};
+            enc.array(5).raw_cbor(source);
+            for (size_t i = 1; i < 5; ++i)
+                rational_u64 {}.to_cbor(enc);
+            return std::move(enc.cbor());
+        }
+    };
+
+    template<typename T, uint64_t DISCRIMINANT>
+    struct conway_tagged_pair_codec: conway_codec<T> {
+        static uint8_vector prepare(buffer source) {
+            cbor::encoder enc {};
+            enc.array(2).uint(DISCRIMINANT).raw_cbor(source);
+            return std::move(enc.cbor());
+        }
+        static buffer extract(buffer encoded) {
+            cbor::zero2::decoder dec { encoded };
+            auto &it = dec.read().array();
+            it.read().uint();
+            return it.read().data_raw();
+        }
+    };
+
+    struct conway_mint_amount_codec: conway_codec<cardano::conway::mint_t> {
+        static uint8_vector prepare(buffer source) {
+            cbor::encoder enc {};
+            enc.map(1).bytes(cardano::script_hash {}).map(1).bytes(buffer {}).raw_cbor(source);
+            return std::move(enc.cbor());
+        }
+        static buffer extract(buffer encoded) {
+            cbor::zero2::decoder dec { encoded };
+            auto &policies = dec.read().map();
+            auto &policy = policies.read_key();
+            auto &assets = policies.read_val(std::move(policy)).map();
+            auto &name = assets.read_key();
+            return assets.read_val(std::move(name)).data_raw();
         }
     };
 
@@ -126,8 +232,8 @@ namespace turbo::cli::test_cbor_dataset {
         }
     };
 
-    template<uint64_t FIELD>
-    struct dijkstra_body_field_codec: cbor_codec<cardano::era_t::dijkstra, cardano::dijkstra::transaction_body_t> {
+    template<typename BodyCodec, uint64_t FIELD>
+    struct body_field_codec: BodyCodec {
         static uint8_vector prepare(buffer source) {
             cbor::encoder enc {};
             enc.map(4)
@@ -147,9 +253,15 @@ namespace turbo::cli::test_cbor_dataset {
                 if (field == FIELD)
                     return value.data_raw();
             }
-            throw error{"reserialized Dijkstra transaction body omitted field {}", FIELD};
+            throw error{"reserialized transaction body omitted field {}", FIELD};
         }
     };
+
+    template<uint64_t FIELD>
+    using conway_body_field_codec = body_field_codec<conway_codec<cardano::conway::transaction_body_t>, FIELD>;
+
+    template<uint64_t FIELD>
+    using dijkstra_body_field_codec = body_field_codec<cbor_codec<cardano::era_t::dijkstra, cardano::dijkstra::transaction_body_t>, FIELD>;
 
     void encode_dijkstra_test_header(cbor::encoder &enc, const bool contains_leios_certificate) {
         enc.array(2).array(12)
@@ -174,10 +286,15 @@ namespace turbo::cli::test_cbor_dataset {
 
     struct dijkstra_block_body_codec: block_codec<cardano::era_t::dijkstra, cardano::dijkstra::block> {
         static uint8_vector prepare(buffer source) {
-            cbor::zero2::decoder dec { source };
-            auto &body = dec.read().array();
-            static_cast<void>(body.read().data_raw());
-            const bool contains_leios_certificate = !body.read().is_null();
+            bool contains_leios_certificate = false;
+            try {
+                cbor::zero2::decoder dec { source };
+                auto &body = dec.read().array();
+                static_cast<void>(body.read().data_raw());
+                contains_leios_certificate = !body.read().is_null();
+            } catch (const error &) {
+                // A malformed body still goes through the production block decoder.
+            }
             cbor::encoder enc {};
             enc.array(2);
             encode_dijkstra_test_header(enc, contains_leios_certificate);
@@ -210,9 +327,9 @@ namespace turbo::cli::test_cbor_dataset {
     // original encoding; other rules compare the normalized enclosing structure.
     template<typename CODEC, bool BYTE_EXACT = false>
     std::string check_sample(buffer source, bool decode_only, const std::optional<uint8_vector> &expected) {
+        CODEC codec{};
+        const auto prepared = codec.prepare(source);
         try {
-            CODEC codec{};
-            const auto prepared = codec.prepare(source);
             cbor::zero2::decoder dec {
                 prepared,
                 CODEC::era == cardano::era_t::dijkstra ? cbor::zero2::decoder::create_chunk_storage() : nullptr
@@ -248,41 +365,41 @@ namespace turbo::cli::test_cbor_dataset {
     template<cardano::era_t ERA>
     codec_map with_common_codecs(codec_map codecs) {
         codecs.insert({
-            {"addr_keyhash", check_sample<cbor_codec<ERA, cardano::key_hash>>},
-            {"asset_name", check_sample<cbor_codec<ERA, cardano::asset_name_t>>},
-            {"auxiliary_data_hash", check_sample<cbor_codec<ERA, cardano::hash_32>>},
-            {"block_number", check_sample<cbor_codec<ERA, uint64_t>>},
+            {"addr-keyhash", check_sample<cbor_codec<ERA, cardano::key_hash>>},
+            {"asset-name", check_sample<cbor_codec<ERA, cardano::asset_name_t>>},
+            {"auxiliary-data-hash", check_sample<cbor_codec<ERA, cardano::hash_32>>},
+            {"block-number", check_sample<cbor_codec<ERA, uint64_t>>},
             {"coin", check_sample<cbor_codec<ERA, uint64_t>>},
-            {"committee_cold_credential", check_sample<cbor_codec<ERA, cardano::credential_t>>},
-            {"committee_hot_credential", check_sample<cbor_codec<ERA, cardano::credential_t>>},
-            {"drep_credential", check_sample<cbor_codec<ERA, cardano::credential_t>>},
-            {"drep_voting_thresholds", check_sample<cbor_codec<ERA, cardano::drep_voting_thresholds_t>>},
+            {"committee-cold-credential", check_sample<cbor_codec<ERA, cardano::credential_t>>},
+            {"committee-hot-credential", check_sample<cbor_codec<ERA, cardano::credential_t>>},
+            {"drep-credential", check_sample<cbor_codec<ERA, cardano::credential_t>>},
+            {"drep-voting-thresholds", check_sample<cbor_codec<ERA, cardano::drep_voting_thresholds_t>>},
             {"epoch", check_sample<cbor_codec<ERA, uint64_t>>},
-            {"ex_unit_prices", check_sample<cbor_codec<ERA, cardano::ex_unit_prices>>},
-            {"ex_units", check_sample<cbor_codec<ERA, cardano::ex_units>>},
-            {"guardrails_script_hash", check_sample<cbor_codec<ERA, cardano::script_hash>>},
+            {"ex-unit-prices", check_sample<cbor_codec<ERA, cardano::ex_unit_prices>>},
+            {"ex-units", check_sample<cbor_codec<ERA, cardano::ex_units>>},
+            {"guardrails-script-hash", check_sample<cbor_codec<ERA, cardano::script_hash>>},
             {"hash28", check_sample<cbor_codec<ERA, cardano::key_hash>>},
             {"hash32", check_sample<cbor_codec<ERA, cardano::hash_32>>},
             {"ipv4", check_sample<cbor_codec<ERA, cardano::ipv4_addr>>},
             {"ipv6", check_sample<cbor_codec<ERA, cardano::ipv6_addr>>},
-            {"kes_period", check_sample<cbor_codec<ERA, uint64_t>>},
-            {"kes_vkey", check_sample<cbor_codec<ERA, cardano::kes_vkey>>},
+            {"kes-period", check_sample<cbor_codec<ERA, uint64_t>>},
+            {"kes-vkey", check_sample<cbor_codec<ERA, cardano::kes_vkey>>},
             {"metadata", check_sample<cbor_codec<ERA, cardano::shelley::metadata_t>>},
             {"metadatum", check_sample<cbor_codec<ERA, cardano::shelley::metadatum_t>>},
-            {"policy_id", check_sample<cbor_codec<ERA, cardano::script_hash>>},
-            {"pool_keyhash", check_sample<cbor_codec<ERA, cardano::pool_hash>>},
-            {"pool_metadata", check_sample<cbor_codec<ERA, cardano::pool_metadata>>},
-            {"pool_voting_thresholds", check_sample<cbor_codec<ERA, cardano::pool_voting_thresholds_t>>},
-            {"reward_account", check_sample<cbor_codec<ERA, cardano::reward_id_t>>},
-            {"script_data_hash", check_sample<cbor_codec<ERA, cardano::hash_32>>},
-            {"script_hash", check_sample<cbor_codec<ERA, cardano::script_hash>>},
+            {"policy-id", check_sample<cbor_codec<ERA, cardano::script_hash>>},
+            {"pool-keyhash", check_sample<cbor_codec<ERA, cardano::pool_hash>>},
+            {"pool-metadata", check_sample<cbor_codec<ERA, cardano::pool_metadata>>},
+            {"pool-voting-thresholds", check_sample<cbor_codec<ERA, cardano::pool_voting_thresholds_t>>},
+            {"reward-account", check_sample<cbor_codec<ERA, cardano::reward_id_t>>},
+            {"script-data-hash", check_sample<cbor_codec<ERA, cardano::hash_32>>},
+            {"script-hash", check_sample<cbor_codec<ERA, cardano::script_hash>>},
             {"signature", check_sample<cbor_codec<ERA, cardano::signature>>},
             {"slot", check_sample<cbor_codec<ERA, uint64_t>>},
-            {"stake_credential", check_sample<cbor_codec<ERA, cardano::credential_t>>},
-            {"transaction_id", check_sample<cbor_codec<ERA, cardano::tx_hash>>},
+            {"stake-credential", check_sample<cbor_codec<ERA, cardano::credential_t>>},
+            {"transaction-id", check_sample<cbor_codec<ERA, cardano::tx_hash>>},
             {"vkey", check_sample<cbor_codec<ERA, cardano::vkey>>},
-            {"vrf_keyhash", check_sample<cbor_codec<ERA, cardano::hash_32>>},
-            {"vrf_vkey", check_sample<cbor_codec<ERA, cardano::vrf_vkey>>},
+            {"vrf-keyhash", check_sample<cbor_codec<ERA, cardano::hash_32>>},
+            {"vrf-vkey", check_sample<cbor_codec<ERA, cardano::vrf_vkey>>},
             {"withdrawals", check_sample<cbor_codec<ERA, cardano::shelley::withdrawals_t>>}
         });
         return codecs;
@@ -290,51 +407,67 @@ namespace turbo::cli::test_cbor_dataset {
 
     const codec_map &codecs_for(const fs::path &sample_dir) {
         static const codec_map conway_codecs = with_common_codecs<cardano::era_t::conway>({
-            {"%constr<plutus_data>", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::plutus_data_t>>},
-            {"%multiasset<positive_coin>", check_sample<conway_multiasset_codec>},
+            {"constr-plutus-data", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::plutus_data_t>>},
+            {"multiasset-positive-coin", check_sample<conway_multiasset_codec>},
+            {"address", check_sample<conway_codec<cardano::address>>},
+            {"alonzo-transaction-output", check_sample<conway_alonzo_output_codec>},
             {"anchor", check_sample<cbor_codec<cardano::era_t::conway, cardano::anchor_t>>},
-            {"auxiliary_data", check_sample<cbor_codec<cardano::era_t::conway, cardano::decoded_cbor_t<cardano::conway::auxiliary_data_t>>, true>},
-            {"auxiliary_data_array", check_sample<conway_auxiliary_data_array_codec>},
-            {"auxiliary_data_map", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::auxiliary_data_map_t>>},
-            {"auxiliary_scripts", check_sample<conway_auxiliary_scripts_codec>},
-            {"babbage_transaction_output", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::transaction_output_t>>},
+            {"auxiliary-data", check_sample<cbor_codec<cardano::era_t::conway, cardano::decoded_cbor_t<cardano::conway::auxiliary_data_t>>, true>},
+            {"auxiliary-data-array", check_sample<conway_auxiliary_data_array_codec>},
+            {"auxiliary-data-map", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::auxiliary_data_map_t>>},
+            {"auxiliary-scripts", check_sample<conway_auxiliary_scripts_codec>},
+            {"babbage-transaction-output", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::transaction_output_t>>},
+            {"big-int", check_sample<conway_plutus_codec<plutus::data::int_type>>},
             {"block", check_sample<block_codec<cardano::era_t::conway, cardano::conway::block>>},
-            {"bootstrap_witness", check_sample<conway_witness_codec<2>>},
+            {"bootstrap-witness", check_sample<conway_witness_codec<2>>},
+            {"bounded-bytes", check_sample<conway_plutus_codec<plutus::data::bstr_type>>},
             {"certificate", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::certificate_t>>},
             {"certificates", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::certificates_t>>},
             {"constitution", check_sample<cbor_codec<cardano::era_t::conway, cardano::constitution_t>>},
             {"cost_models", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::cost_models_t>>},
             {"credential", check_sample<cbor_codec<cardano::era_t::conway, cardano::credential_t>>},
-            {"datum_option", check_sample<cbor_codec<cardano::era_t::conway, cardano::datum_option_t>>},
+            {"data", check_sample<conway_tagged_pair_codec<cardano::datum_option_t, 1>>},
+            {"datum-option", check_sample<cbor_codec<cardano::era_t::conway, cardano::datum_option_t>>},
+            {"dns-name", check_sample<conway_tagged_pair_codec<cardano::relay_info, 2>>},
             {"drep", check_sample<cbor_codec<cardano::era_t::conway, cardano::drep_t>>},
-            {"gov_action", check_sample<cbor_codec<cardano::era_t::conway, cardano::gov_action_t>>},
-            {"gov_action_id", check_sample<cbor_codec<cardano::era_t::conway, cardano::gov_action_id_t>>},
+            {"gov-action", check_sample<cbor_codec<cardano::era_t::conway, cardano::gov_action_t>>},
+            {"gov-action-id", check_sample<cbor_codec<cardano::era_t::conway, cardano::gov_action_id_t>>},
             {"header", check_sample<header_codec<cardano::era_t::conway, cardano::conway::block_header>, true>},
-            {"header_body", check_sample<header_body_codec<cardano::era_t::conway, cardano::conway::block_header>>},
+            {"header-body", check_sample<header_body_codec<cardano::era_t::conway, cardano::conway::block_header>>},
+            {"language", check_sample<conway_language_codec>},
+            {"major-protocol-version", check_sample<conway_major_version_codec>},
             {"mint", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::mint_t>>},
-            {"native_script", check_sample<cbor_codec<cardano::era_t::conway, cardano::decoded_cbor_t<cardano::allegra::native_script_t>>, true>},
-            {"nonnegative_interval", check_sample<cbor_codec<cardano::era_t::conway, rational_u64>>},
-            {"plutus_data", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::plutus_data_t>, true>},
-            {"plutus_v1_script", check_sample<conway_witness_codec<3>>},
-            {"plutus_v2_script", check_sample<conway_witness_codec<6>>},
-            {"plutus_v3_script", check_sample<conway_witness_codec<7>>},
-            {"proposal_procedure", check_sample<cbor_codec<cardano::era_t::conway, cardano::proposal_procedure_t>>},
-            {"proposal_procedures", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::proposal_procedures_t>>},
-            {"protocol_param_update", check_sample<cbor_codec<cardano::era_t::conway, cardano::param_update_t>>},
-            {"protocol_version", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::protocol_version_t>>},
+            {"native-script", check_sample<cbor_codec<cardano::era_t::conway, cardano::decoded_cbor_t<cardano::allegra::native_script_t>>, true>},
+            {"network-id", check_sample<conway_body_field_codec<15>>},
+            {"nonnegative-interval", check_sample<cbor_codec<cardano::era_t::conway, rational_u64>>},
+            {"nonzero-int64", check_sample<conway_mint_amount_codec>},
+            {"operational-cert", check_sample<conway_codec<cardano::operational_cert>>},
+            {"plutus-data", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::plutus_data_t>, true>},
+            {"plutus-v1-script", check_sample<conway_witness_codec<3>>},
+            {"plutus-v2-script", check_sample<conway_witness_codec<6>>},
+            {"plutus-v3-script", check_sample<conway_witness_codec<7>>},
+            {"positive-coin", check_sample<conway_body_field_codec<22>>},
+            {"proposal-procedure", check_sample<cbor_codec<cardano::era_t::conway, cardano::proposal_procedure_t>>},
+            {"proposal-procedures", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::proposal_procedures_t>>},
+            {"protocol-param-update", check_sample<cbor_codec<cardano::era_t::conway, cardano::param_update_t>>},
+            {"protocol-version", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::protocol_version_t>>},
             {"redeemer", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::redeemer_t>>},
             {"redeemers", check_sample<cbor_codec<cardano::era_t::conway, cardano::decoded_cbor_t<cardano::conway::redeemers_t>>, true>},
             {"relay", check_sample<cbor_codec<cardano::era_t::conway, cardano::relay_info>>},
             {"script", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::script_t>>},
             {"transaction", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::transaction_t>>},
-            {"transaction_body", check_sample<cbor_codec<cardano::era_t::conway, cardano::decoded_cbor_t<cardano::conway::transaction_body_t>>, true>},
-            {"transaction_input", check_sample<cbor_codec<cardano::era_t::conway, cardano::shelley::transaction_input_t>>},
-            {"transaction_output", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::transaction_output_t>>},
-            {"transaction_witness_set", check_sample<cbor_codec<cardano::era_t::conway, cardano::decoded_cbor_t<cardano::conway::transaction_witness_set_t>>, true>},
+            {"transaction-body", check_sample<cbor_codec<cardano::era_t::conway, cardano::decoded_cbor_t<cardano::conway::transaction_body_t>>, true>},
+            {"transaction-input", check_sample<cbor_codec<cardano::era_t::conway, cardano::shelley::transaction_input_t>>},
+            {"transaction-output", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::transaction_output_t>>},
+            {"transaction-witness-set", check_sample<cbor_codec<cardano::era_t::conway, cardano::decoded_cbor_t<cardano::conway::transaction_witness_set_t>>, true>},
+            {"unit-interval", check_sample<conway_unit_interval_codec>},
+            {"url", check_sample<conway_url_codec>},
             {"value", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::value_t>>},
             {"vkeywitness", check_sample<conway_witness_codec<0>>},
-            {"voting_procedure", check_sample<cbor_codec<cardano::era_t::conway, cardano::voting_procedure_t>>},
-            {"voting_procedures", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::voting_procedures_t>>}
+            {"vote", check_sample<conway_vote_codec>},
+            {"voter", check_sample<conway_codec<cardano::voter_t>>},
+            {"voting-procedure", check_sample<cbor_codec<cardano::era_t::conway, cardano::voting_procedure_t>>},
+            {"voting-procedures", check_sample<cbor_codec<cardano::era_t::conway, cardano::conway::voting_procedures_t>>}
         });
         static const codec_map dijkstra_codecs = with_common_codecs<cardano::era_t::dijkstra>({
             {"%constr<plutus_data>", check_sample<cbor_codec<cardano::era_t::dijkstra, cardano::dijkstra::plutus_data_t>>},

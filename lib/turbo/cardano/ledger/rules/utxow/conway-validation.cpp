@@ -1,6 +1,7 @@
 /* Copyright (c) 2026 R2 Rationality OÜ. License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 #include "conway-validation.hpp"
 #include <algorithm>
+#include <turbo/cardano/conway/cbor/language.hpp>
 #include <turbo/crypto/blake2b.hpp>
 
 namespace turbo::cardano::ledger::rules {
@@ -95,8 +96,8 @@ namespace turbo::cardano::ledger::rules {
         encoded.map(languages.size());
         // CBOR short-lex map order: integer V2/V3 tags precede V1's historical bytestring tag.
         const auto append = [&](script_type language) {
-            const auto id = static_cast<uint64_t>(language) - 1;
-            const auto &values = models.at(id).raw_values();
+            const plutus_language lang { language };
+            const auto &values = models.at(lang.id()).raw_values();
             cbor::encoder model {};
             if (language == script_type::plutus_v1)
                 model.array();
@@ -111,10 +112,11 @@ namespace turbo::cardano::ledger::rules {
             if (language == script_type::plutus_v1) {
                 model.s_break();
                 cbor::encoder tag {};
-                tag.uint(id);
+                lang.to_cbor(tag);
                 encoded.bytes(tag.cbor()).bytes(model.cbor());
             } else {
-                encoded.uint(id).raw_cbor(model.cbor());
+                lang.to_cbor(encoded);
+                encoded.raw_cbor(model.cbor());
             }
         };
         for (const auto language: languages)
