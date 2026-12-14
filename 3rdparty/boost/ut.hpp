@@ -1496,6 +1496,9 @@ class printer {
 template <class TPrinter = printer>
 class reporter {
  public:
+  inline static void (*test_started)(std::string_view, std::size_t, std::size_t){};
+  inline static void (*test_finished)(std::size_t, std::size_t){};
+
   constexpr auto operator=(TPrinter printer) {
     printer_ = static_cast<TPrinter&&>(printer);
   }
@@ -1505,10 +1508,16 @@ class reporter {
   auto on(events::test_begin test_begin) -> void {
     printer_ << "Running \"" << test_begin.name << "\"...";
     fails_ = asserts_.fail;
+    if (test_started) test_started(test_begin.name, asserts_.pass, asserts_.fail);
   }
 
   auto on(events::test_run test_run) -> void {
     printer_ << "\n \"" << test_run.name << "\"...";
+    if (test_started) test_started(test_run.name, asserts_.pass, asserts_.fail);
+  }
+
+  auto on(events::test_finish) -> void {
+    if (test_finished) test_finished(asserts_.pass, asserts_.fail);
   }
 
   auto on(events::test_skip test_skip) -> void {
@@ -1517,6 +1526,7 @@ class reporter {
   }
 
   auto on(events::test_end) -> void {
+    on(events::test_finish{});
     if (asserts_.fail > fails_) {
       ++tests_.fail;
       printer_ << '\n'

@@ -15,6 +15,9 @@ Options (before test or cli):
   --build-dir=DIR                Coverage build directory (default: build-cov)
   -h, --help                     Show this help
 
+The report includes stage times in run.txt. Test runs also write test-timings.tsv
+with inclusive group totals and individual test durations in milliseconds.
+
 Examples:
   bash test/gen-coverage.sh test
   bash test/gen-coverage.sh cli -- sync --max-slot=100000 tmp/sync-cov
@@ -29,6 +32,16 @@ fail()
 {
     echo "error: $*" >&2
     exit 2
+}
+
+time_stage()
+{
+    local TIMEFORMAT="${1}_seconds: %3R" status=0
+    shift
+    # Keep command diagnostics on stderr and only append Bash's elapsed time to the report.
+    { time "$@" 2>&3; } 3>&2 2>> "$OUT_DIR/run.txt" || status=$?
+    tail -n 1 "$OUT_DIR/run.txt" >&2
+    return "$status"
 }
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -67,6 +80,7 @@ case ${1:-} in
         [[ ${1:-} != -* ]] || fail "options must precede test"
         BIN_NAME=tada-test
         RUN_ARGS=("${1:-*}")
+        export TURBO_TEST_TIMINGS_FILE="$OUT_DIR/test-timings.tsv"
         ;;
     cli)
         shift
@@ -106,7 +120,7 @@ PROFILE_PATTERN="$PROFILE_DIR/%p-%m.profraw"
 find "$SOURCE_DIR/lib/turbo" "$SOURCE_DIR/src" -type f \
     \( -name '*.cpp' -o -name '*.hpp' -o -name '*.ipp' \) \
     ! -name '*.test.cpp' ! -name '*.bench.cpp' ! -name '*.fuzz.cpp' \
-    ! -name 'run-test.cpp' -print0 |
+    ! -name 'run-test.cpp' ! -name 'run-bench.cpp' ! -name 'test-runner.*' -print0 |
     LC_ALL=C sort -z > "$PROFILE_DIR/source-candidates.nul"
 
 REPORT_SOURCES=()
@@ -126,7 +140,11 @@ printf '%s\n' "${REPORT_SOURCES[@]}" > "$OUT_DIR/sources.txt"
 {
     printf 'working_directory: %q\nscope: %s\nbinary: %q\n' "$SOURCE_DIR" "$SCOPE" "$BIN_PATH"
     printf 'profile_data: %q\nllvm_profdata: %q\nllvm_cov: %q\n' "$PROFILE_DATA" "$LLVM_PROFDATA" "$LLVM_COV"
-    printf 'command: LLVM_PROFILE_FILE=%q' "$PROFILE_PATTERN"
+    printf 'command:'
+    if [[ $BIN_NAME == tada-test ]]; then
+        printf ' TURBO_TEST_TIMINGS_FILE=%q' "$TURBO_TEST_TIMINGS_FILE"
+    fi
+    printf ' LLVM_PROFILE_FILE=%q' "$PROFILE_PATTERN"
     printf ' %q' "$BIN_PATH" "${RUN_ARGS[@]}"
     printf '\n'
 } > "$OUT_DIR/run.txt"
@@ -135,7 +153,7 @@ printf 'Running:'
 printf ' %q' "$BIN_PATH" "${RUN_ARGS[@]}"
 printf '\n'
 WORKLOAD_STATUS=0
-LLVM_PROFILE_FILE="$PROFILE_PATTERN" "$BIN_PATH" "${RUN_ARGS[@]}" || WORKLOAD_STATUS=$?
+LLVM_PROFILE_FILE="$PROFILE_PATTERN" time_stage workload "$BIN_PATH" "${RUN_ARGS[@]}" || WORKLOAD_STATUS=$?
 printf 'workload_exit_status: %s\n' "$WORKLOAD_STATUS" >> "$OUT_DIR/run.txt"
 
 shopt -s nullglob
@@ -149,14 +167,14 @@ if (( WORKLOAD_STATUS != 0 )); then
 fi
 
 echo "Indexing ${#RAW_PROFILES[@]} raw profile(s) into $PROFILE_DATA"
-"$LLVM_PROFDATA" merge -sparse "${RAW_PROFILES[@]}" -o "$PROFILE_DATA"
+time_stage profile_merge "$LLVM_PROFDATA" merge -sparse "${RAW_PROFILES[@]}" -o "$PROFILE_DATA"
 
 REPORT_ARGS=("$BIN_PATH" "-instr-profile=$PROFILE_DATA" "${REPORT_SOURCES[@]}")
 echo "Generating $SCOPE coverage report into $OUT_DIR"
-"$LLVM_COV" show "${REPORT_ARGS[@]}" -show-branches=percent -format=html "-output-dir=$OUT_DIR"
-"$LLVM_COV" export "${REPORT_ARGS[@]}" -format=text > "$OUT_DIR/coverage.json"
-"$LLVM_COV" export "${REPORT_ARGS[@]}" -format=lcov > "$OUT_DIR/coverage.lcov"
-"$LLVM_COV" report "${REPORT_ARGS[@]}" > "$OUT_DIR/summary.txt"
+time_stage html "$LLVM_COV" show "${REPORT_ARGS[@]}" -show-branches=percent -format=html "-output-dir=$OUT_DIR"
+time_stage json "$LLVM_COV" export "${REPORT_ARGS[@]}" -format=text > "$OUT_DIR/coverage.json"
+time_stage lcov "$LLVM_COV" export "${REPORT_ARGS[@]}" -format=lcov > "$OUT_DIR/coverage.lcov"
+time_stage summary "$LLVM_COV" report "${REPORT_ARGS[@]}" > "$OUT_DIR/summary.txt"
 echo "Coverage report: $OUT_DIR/index.html"
 echo "Raw and indexed profiles: $PROFILE_DIR"
 exit "$WORKLOAD_STATUS"

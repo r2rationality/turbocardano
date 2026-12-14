@@ -4,38 +4,100 @@
  * This code is distributed under the license specified in:
  * https://github.com/sierkov/daedalus-turbo/blob/main/LICENSE */
 
-#ifdef MI_OVERRIDE
-#   include <mimalloc-new-delete.h>
-#endif
-
-#ifdef DT_BENCHMARK
-#   pragma message "NANONBECH imeplementation is compiled in " __FILE__
-#   define ANKERL_NANOBENCH_IMPLEMENT
-#   include <nanobench.h>
-#endif
-
-#include <iostream>
-#include <turbo/common/logger.hpp>
+#include "test-runner.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 #include <turbo/common/test.hpp>
-#include <turbo/config.hpp>
+
+namespace {
+    using test_clock = std::chrono::steady_clock;
+
+    struct active_test {
+        std::string name;
+        size_t assertions;
+        size_t failures;
+        test_clock::time_point start;
+        bool group = false;
+    };
+
+    struct test_result {
+        std::string name;
+        double ms;
+        size_t assertions;
+        bool failed;
+        bool group;
+    };
+
+    std::vector<active_test> active;
+    std::vector<test_result> results;
+
+    void start_test(std::string_view name, size_t passed, size_t failed)
+    {
+        std::string path;
+        if (!active.empty()) {
+            active.back().group = true;
+            path = active.back().name + ".";
+        }
+        path += name;
+        active.push_back({ std::move(path), passed + failed, failed, test_clock::now() });
+    }
+
+    void finish_test(size_t passed, size_t failed)
+    {
+        auto &test = active.back();
+        const std::chrono::duration<double, std::milli> elapsed = test_clock::now() - test.start;
+        const auto assertions = passed + failed - test.assertions;
+        if (test.group)
+            fmt::print(stderr, "\n {} total", test.name);
+        fmt::print(stderr, " [{:.3f} ms, {} asserts] ", elapsed.count(), assertions);
+        results.push_back({ std::move(test.name), elapsed.count(), assertions, failed != test.failures, test.group });
+        active.pop_back();
+    }
+
+    void report_timings()
+    {
+        std::ranges::sort(results, std::greater {}, &test_result::ms);
+        std::ofstream report;
+        const auto *path = std::getenv("TURBO_TEST_TIMINGS_FILE");
+        if (path) {
+            report.open(path);
+            report << "elapsed_ms\tassertions\tstatus\tkind\ttest\n";
+        }
+        size_t shown = 0;
+        for (const auto &result: results) {
+            const auto *status = result.failed ? "FAIL" : "PASS";
+            if (path)
+                report << fmt::format("{:.3f}\t{}\t{}\t{}\t{}\n", result.ms, result.assertions, status,
+                    result.group ? "group" : "test", result.name);
+            if (!result.group && shown < 20) {
+                if (!shown)
+                    fmt::print(stderr, "\nSlowest tests (excluding groups)\n");
+                fmt::print(stderr, "{:10.3f} ms  {:6} asserts  {}  {}\n", result.ms, result.assertions, status, result.name);
+                ++shown;
+            }
+        }
+        if (path) {
+            report.close();
+            if (!report)
+                fmt::print(stderr, "Failed to write test timings to {}\n", path);
+        }
+    }
+}
 
 int main(const int argc, const char **argv)
 {
-#ifdef MI_OVERRIDE
-    std::cerr << "DT_INIT: mimalloc " << mi_version() << '\n';
-#endif
-    using namespace turbo;
-    consider_bin_dir(argv[0]);
-    for (const auto &sink: logger::get().sinks()) {
-        if (const auto console = std::dynamic_pointer_cast<spdlog::sinks::stderr_color_sink_mt>(sink))
-            console->set_level(logger::level::err);
-    }
-    logger::debug("run-test {}", argv[0]);
-    if (argc >= 2) {
-        std::cerr << "using test-filter mask: " << argv[1] << '\n';
-        boost::ut::cfg<boost::ut::override> = { .filter = argv[1] };
-    }
-    const bool res = boost::ut::cfg<boost::ut::override>.run();
-    logger::info("run-test finished with {}", res ? "failures" : "success");
-    return res ? 1 : 0;
+    using reporter = boost::ut::reporter<turbo::test_printer>;
+    reporter::test_started = start_test;
+    reporter::test_finished = finish_test;
+    const auto status = turbo::run_tests(argc, argv);
+    report_timings();
+    return status;
 }
