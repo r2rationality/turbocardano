@@ -205,11 +205,13 @@ suite cardano_vrf_suite = [] {
 
         "vrf leader-eligibility rejects invalid inputs"_test = [] {
             const vrf_nonce value {};
+            rational_u64 invalid {};
+            invalid.denominator = 0;
             expect(throws<error>([] { vrf_leader_is_eligible(byte_array<31> {}, { 1, 20 }, { 1, 3 }); }));
-            expect(throws<error>([&] { vrf_leader_is_eligible(value, { 1, 0 }, { 1, 3 }); }));
+            expect(throws<error>([&] { vrf_leader_is_eligible(value, invalid, { 1, 3 }); }));
             expect(throws<error>([&] { vrf_leader_is_eligible(value, { 0, 1 }, { 1, 3 }); }));
             expect(throws<error>([&] { vrf_leader_is_eligible(value, { 2, 1 }, { 1, 3 }); }));
-            expect(throws<error>([&] { vrf_leader_is_eligible(value, { 1, 1 }, { 0, 0 }); }));
+            expect(throws<error>([&] { vrf_leader_is_eligible(value, { 1, 1 }, invalid); }));
             expect(throws<error>([&] { vrf_leader_is_eligible(value, { 1, 20 }, { 2, 1 }); }));
         };
 

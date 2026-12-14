@@ -3,6 +3,7 @@
  * Copyright (c) 2024-2026 R2 Rationality OÜ (info at r2rationality dot com)
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
+#include <array>
 #include <turbo/common/test.hpp>
 #include "big-int.hpp"
 #include "rational.hpp"
@@ -176,8 +177,7 @@ suite rational_suite = [] {
                 rational_u64 r {};
                 expect(r.numerator == 0);
                 expect(r.denominator == 1);
-                r.numerator = 33;
-                r.denominator = 66;
+                r = { 33, 66 };
                 r.normalize();
                 expect(r.numerator == 1);
                 expect(r.denominator == 2);
@@ -185,6 +185,28 @@ suite rational_suite = [] {
         };
         "r64 zero compare"_test = [] {
             expect_equal(true, rational_u64 { 0, 2 } >= rational_u64 { 0, 1 });
+        };
+        "r64 ordering widens both cross products"_test = [] {
+            const rational_u64 half { 1, 2 };
+            const rational_u64 unreduced { UINT64_MAX / 2, UINT64_MAX - 1 };
+            const rational_u64 above { UINT64_MAX / 2 + 1, UINT64_MAX };
+            static_assert(noexcept(half >= unreduced));
+            expect((unreduced <=> half) == std::weak_ordering::equivalent);
+            expect(above > unreduced);
+            expect(!(unreduced >= above));
+        };
+        "r64 construction rejects zero denominators"_test = [] {
+            expect(throws<error>([] { return rational_u64 { 1, 0 }; }));
+        };
+        "r64 snapshot decoding validates before assignment"_test = [] {
+            const auto encoded = turbo::zpp::serialize(std::array<uint64_t, 2> { 2, 4 });
+            auto value = turbo::zpp::deserialize<rational_u64>(encoded);
+            expect(value == rational_u64 { 2, 4 });
+            const auto truncated = turbo::zpp::serialize(uint64_t { 1 });
+            expect(throws([&] { turbo::zpp::deserialize(value, truncated); }));
+            const auto invalid = turbo::zpp::serialize(std::array<uint64_t, 2> { 0, 0 });
+            expect(throws<error>([&] { turbo::zpp::deserialize(value, invalid); }));
+            expect(value == rational_u64 { 2, 4 });
         };
     };
 };

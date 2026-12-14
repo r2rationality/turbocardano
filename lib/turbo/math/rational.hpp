@@ -4,10 +4,12 @@
  * Copyright (c) 2024-2026 R2 Rationality OÜ (info at r2rationality dot com)
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
+#include <compare>
 #include <cstddef>
 #include <turbo/cbor/fwd.hpp>
 #include <turbo/common/format.hpp>
 #include <turbo/json-fwd.hpp>
+#include <turbo/zpp.hpp>
 
 namespace turbo {
     struct alignas(std::max_align_t) cpp_rational_storage: byte_array<64> {
@@ -18,9 +20,28 @@ namespace turbo {
         uint64_t numerator = 0;
         uint64_t denominator = 1;
 
-        static constexpr auto serialize(auto &archive, auto &self)
+        constexpr rational_u64() =default;
+
+        constexpr rational_u64(const uint64_t num, const uint64_t den):
+            numerator{num},
+            denominator{den}
         {
-            return archive(self.numerator, self.denominator);
+            if (!den) [[unlikely]]
+                throw error("rational denominator must be nonzero");
+        }
+
+        template<typename Archive>
+        static constexpr auto serialize(Archive &archive, auto &self)
+        {
+            if constexpr (Archive::kind() == ::zpp::bits::kind::in) {
+                uint64_t num{}, den{};
+                const auto result = archive(num, den);
+                if (::zpp::bits::success(result))
+                    self = rational_u64{num, den};
+                return result;
+            } else {
+                return archive(self.numerator, self.denominator);
+            }
         }
 
         static rational_u64 from_cbor(cbor::zero2::array_reader &);
@@ -33,6 +54,9 @@ namespace turbo {
         {
             return numerator == b.numerator && denominator == b.denominator;
         }
+
+        // Ordering compares values, while equality preserves the stored representation.
+        std::weak_ordering operator<=>(const rational_u64 &other) const noexcept;
 
         operator double() const
         {

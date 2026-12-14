@@ -6,16 +6,24 @@
 #include <numeric>
 #include <turbo/cbor/zero2.hpp>
 #include <turbo/json.hpp>
+#include <turbo/math/big-int.hpp>
 #include "rational.hpp"
 
 namespace turbo {
+    std::weak_ordering rational_u64::operator<=>(const rational_u64 &other) const noexcept
+    {
+        using boost::multiprecision::uint128_t;
+        const uint128_t left = uint128_t { numerator } * other.denominator;
+        const uint128_t right = uint128_t { other.numerator } * denominator;
+        return left.compare(right) <=> 0;
+    }
+
     void rational_u64::normalize()
     {
         if (denominator == 1)
             return;
         if (numerator == 0) {
-            if (denominator != 0)
-                denominator = 1;
+            denominator = 1;
             return;
         }
         if (numerator == denominator) {
@@ -47,11 +55,7 @@ namespace turbo {
 
     rational_u64 rational_u64::from_cbor(cbor::zero2::array_reader &it)
     {
-        const auto num = it.read().uint();
-        const auto denom = it.read().uint();
-        if (denom == 0) [[unlikely]]
-            throw error{"rational values cannot have 0 as the denominator!"};
-        rational_u64 res{num, denom};
+        rational_u64 res { it.read().uint(), it.read().uint() };
         res.normalize();
         return res;
     }
