@@ -8,7 +8,9 @@
 #include <turbo/cardano/ledger/conway.hpp>
 #include <turbo/common/test.hpp>
 #include <concepts>
+#include <initializer_list>
 #include <type_traits>
+#include <utility>
 
 using namespace turbo;
 using namespace turbo::cardano;
@@ -41,6 +43,23 @@ namespace {
         files.at("config") = config_json { std::move(node) };
     }
 
+    void edit_genesis(configs_mock::map_type &files, const std::string &name, const std::string &hash_key,
+            std::initializer_list<std::pair<std::string_view, std::string_view>> replacements)
+    {
+        auto &file = files.at(name);
+        std::string text { static_cast<std::string_view>(file.bytes()) };
+        for (const auto &[from, to]: replacements) {
+            const auto pos = text.find(from);
+            if (pos == std::string::npos) [[unlikely]]
+                throw error{"missing genesis fixture text: {}", from};
+            text.replace(pos, from.size(), to);
+        }
+        file = config_json { std::string_view { text } };
+        auto node = files.at("config").json();
+        node.at(hash_key) = fmt::format("{}", crypto::blake2b::digest<block_hash>(file.bytes()));
+        files.at("config") = config_json { std::move(node) };
+    }
+
     cardano::config window_config(const rational_u64 &f, const uint64_t k, const uint64_t epoch_length = 1'000)
     {
         auto files = dijkstra_config_files();
@@ -59,6 +78,133 @@ suite cardano_config_suite = [] {
         static_assert(std::is_nothrow_move_assignable_v<cardano::config>);
         static_assert(std::movable<cardano::config>);
         const cardano::config cfg {};
+        "genesis decimal conversion is explicit and independent of field names"_test = [] {
+            constexpr std::string_view text = R"({
+                "activeSlotsCoeff":0.050,
+                "slotLength":0.1,
+                "array":[0.125,true,null,"0.5",-3,{"futureField":0.5000000000000000001},[1e-7],2.0,0.25],
+                "notes":"\"activeSlotsCoeff\":0.125",
+                "protocolParams":{"rho":1e-7,"tau":"0.57","a0":2},
+                "staking":{"pools":{"id":{"margin":0.57}}},
+                "committee":{"threshold":0.5}
+            })";
+            const config_json file { text };
+            const auto doc = genesis_with_rationals(file);
+            const auto &f = doc.at("activeSlotsCoeff");
+            expect(f.is_object());
+            expect(rational_u64::from_json(f) == rational_u64 { 1, 20 });
+            expect(file.at("activeSlotsCoeff").is_double());
+            expect(static_cast<std::string_view>(file.bytes()) == text);
+            expect(doc.at("notes") == file.at("notes"));
+            expect(rational_u64::from_json(doc.at("slotLength")) == rational_u64 { 1, 10 });
+            const auto &array = doc.at("array").as_array();
+            const auto &original = file.at("array").as_array();
+            expect(original.at(0).is_double());
+            expect(rational_u64::from_json(array.at(0)) == rational_u64 { 1, 8 });
+            for (size_t i = 1; i <= 4; ++i)
+                expect(array.at(i) == original.at(i));
+            expect(rational_u64::from_json(array.at(5).at("futureField"))
+                == rational_u64 { 5'000'000'000'000'000'001ULL, 10'000'000'000'000'000'000ULL });
+            expect(rational_u64::from_json(array.at(6).as_array().at(0)) == rational_u64 { 1, 10'000'000 });
+            expect(rational_u64::from_json(array.at(7)) == rational_u64 { 2, 1 });
+            expect(rational_u64::from_json(array.at(8)) == rational_u64 { 1, 4 });
+            const auto &params = doc.at("protocolParams");
+            expect(rational_u64::from_json(params.at("rho")) == rational_u64 { 1, 10'000'000 });
+            expect(throws<error>([&] { rational_u64::from_json(params.at("tau")); }));
+            expect(params.at("a0") == file.at("protocolParams").at("a0"));
+            const auto &pool = doc.at("staking").at("pools").at("id");
+            expect(rational_u64::from_json(pool.at("margin")) == rational_u64 { 57, 100 });
+            expect(rational_u64::from_json(doc.at("committee").at("threshold")) == rational_u64 { 1, 2 });
+            expect(throws([&] {
+                const config_json duplicate { R"({"protocolParams":{"rho":0.1,"r\u0068o":0.2}})" };
+                genesis_with_rationals(duplicate);
+            }));
+        };
+        "active slot coefficient retains the decimal in the hashed file"_test = [] {
+            const auto with_coefficient = [](std::string_view token) {
+                auto files = dijkstra_config_files();
+                const auto field = fmt::format(R"("activeSlotsCoeff": {})", token);
+                edit_genesis(files, "shelley-genesis", "ShelleyGenesisHash", {
+                    { R"("activeSlotsCoeff": 0.050)", field },
+                    { R"("epochLength": 86400)", R"("epochLength": 21600000000)" }
+                });
+                return cardano::config { configs_mock { std::move(files) } };
+            };
+            struct example {
+                std::string_view token;
+                rational_u64 expected;
+            };
+            for (const auto &[token, expected]: {
+                    example { "0.050000001", { 50'000'001, 1'000'000'000 } },
+                    example { "0.0000001", { 1, 10'000'000 } },
+                    example { "1e-19", { 1, 10'000'000'000'000'000'000ULL } },
+                    example { "1e-7", { 1, 10'000'000 } },
+                    example { "0.57", { 57, 100 } },
+                    example { "0.5700000000000000000000", { 57, 100 } },
+                    example { "0.1234567891", { 1'234'567'891, 10'000'000'000ULL } },
+                    example { "0.1234567890123456789", { 1'234'567'890'123'456'789ULL, 10'000'000'000'000'000'000ULL } },
+                    example { "1.0", { 1, 1 } },
+                    example { R"({"numerator":2,"denominator":4})", { 2, 4 } },
+                    example { R"({"numerator":2.0,"denominator":4e0})", { 2, 4 } } }) {
+                const auto network = with_coefficient(token);
+                expect(network.shelley_active_slots_coeff == expected) << token;
+            }
+            const auto near_one = with_coefficient("0.9999999999999999999");
+            expect(near_one.shelley_active_slots_coeff == rational_u64 { 9'999'999'999'999'999'999ULL, 10'000'000'000'000'000'000ULL });
+            expect_equal(near_one.shelley_epoch_blocks, near_one.shelley_epoch_length - 1);
+            for (const auto token: { "0", "-0.5", "1.0000000000000000001", "1e-20", R"("0.57")",
+                    R"({"numerator":1,"denominator":0})", R"({"numerator":1,"denominator":10000000000000000001})",
+                    R"({"numerator":1.0000000000000000001,"denominator":2})" })
+                expect(throws([&] { with_coefficient(token); })) << token;
+        };
+        "genesis readers use original numeric tokens across eras"_test = [] {
+            auto files = dijkstra_config_files();
+            edit_genesis(files, "shelley-genesis", "ShelleyGenesisHash", {
+                { R"("rho": 0.0030)", R"("r\u0068o": 1e-7)" },
+                { R"("tau": 0.2)", R"("tau": 0.57)" },
+                { R"("a0": 0.3)", R"("a0": 1844674407370955161.6)" },
+                { R"("decentralisationParam": 1)", R"("decentralisationParam": 0.050000001)" },
+                { R"("margin": 0)", R"("margin": 0.57)" }
+            });
+            edit_genesis(files, "alonzo-genesis", "AlonzoGenesisHash", {
+                { R"("priceSteps": 0.0000721)", R"("priceSteps": 1e-19)" }
+            });
+            edit_genesis(files, "conway-genesis", "ConwayGenesisHash", {
+                { R"("committeeNormal": 0.67)", R"("committeeNormal": 0.5000000000000000001)" },
+                { R"("committeeNormal": 0.51)", R"("committeeNormal": 0.5)" },
+                { R"("minFeeRefScriptCostPerByte": 15)", R"("minFeeRefScriptCostPerByte": 15.57)" }
+            });
+            edit_genesis(files, "dijkstra-genesis", "DijkstraGenesisHash", {
+                { R"("minPoolMargin": 0.015)", R"("minPoolMargin": 0.5000000000000000001)" }
+            });
+            const cardano::config network { configs_mock { std::move(files) } };
+            const auto &p = network.shelley_protocol_params;
+            expect(p.expansion_rate == rational_u64 { 1, 10'000'000 });
+            expect(p.treasury_growth_rate == rational_u64 { 57, 100 });
+            expect(p.pool_pledge_influence == rational_u64 { 9'223'372'036'854'775'808ULL, 5 });
+            expect(p.decentralization == rational_u64 { 50'000'001, 1'000'000'000 });
+            const auto &pools = network.shelley_initial_state.pools;
+            expect(!pools.empty() && pools.begin()->second.margin == rational_u64 { 57, 100 });
+            constexpr uint64_t scale = 10'000'000'000'000'000'000ULL;
+            constexpr rational_u64 above_half { scale / 2 + 1, scale };
+            expect(network.alonzo_protocol_params.ex_unit_prices.steps == rational_u64 { 1, scale });
+            expect(network.conway_drep_voting_thresholds.committee_normal == above_half);
+            expect(network.conway_pool_voting_thresholds.committee_normal == rational_u64 { 1, 2 });
+            expect(network.conway_protocol_params.min_fee_ref_script_cost_per_byte == rational_u64 { 1557, 100 });
+            expect(network.conway_committee_threshold == rational_u64 { 2, 3 });
+            expect(network.dijkstra_genesis.has_value());
+            if (network.dijkstra_genesis) {
+                expect(network.dijkstra_genesis->min_pool_margin == above_half);
+                expect(network.dijkstra_genesis->parameters.at("minPoolMargin").is_double());
+            }
+        };
+        "DRep voting thresholds reject values above one before rounding"_test = [] {
+            auto files = dijkstra_config_files();
+            edit_genesis(files, "conway-genesis", "ConwayGenesisHash", {
+                { R"("committeeNormal": 0.67)", R"("committeeNormal": 1.0000000000000000001)" }
+            });
+            expect(throws<error>([&] { const cardano::config invalid { configs_mock { std::move(files) } }; }));
+        };
         "consensus windows use exact rational ceilings"_test = [&] {
             const auto check = [](const cardano::config &network, const uint64_t rewards_window,
                     const uint64_t stability, const uint64_t randomness) {

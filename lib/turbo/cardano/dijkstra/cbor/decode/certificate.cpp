@@ -6,14 +6,6 @@
 
 namespace turbo::cardano::dijkstra {
     namespace {
-        rational_u64 unit_interval_from_cbor(cbor::zero2::value &v)
-        {
-            auto res = rational_u64::from_cbor(v);
-            if (!res.denominator || res.numerator > res.denominator) [[unlikely]]
-                throw error("invalid unit interval");
-            return res;
-        }
-
         bls_key_t bls_key_from_cbor(cbor::zero2::value &v)
         {
             auto &it = v.array();
@@ -63,7 +55,7 @@ namespace turbo::cardano::dijkstra {
             }
 
             params.cost = it.read().uint();
-            params.margin = unit_interval_from_cbor(it.read());
+            params.margin = decltype(params.margin)::from_cbor(it.read());
             params.reward_id = reward_id_t { it.read().bytes() };
             params.owners = pool_owners_from_cbor(it.read());
             params.relays = decltype(params.relays)::from_cbor(it.read());

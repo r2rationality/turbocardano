@@ -48,7 +48,7 @@ namespace turbo::cardano::ledger::alonzo {
         params.e_max = it.read().uint();
         params.n_opt = it.read().uint();
         params.pool_pledge_influence = decltype(params.pool_pledge_influence)::from_cbor(it.read());
-        params.expansion_rate = decltype(params.pool_pledge_influence)::from_cbor(it.read());
+        params.expansion_rate = decltype(params.expansion_rate)::from_cbor(it.read());
         params.treasury_growth_rate = decltype(params.treasury_growth_rate)::from_cbor(it.read());
         params.decentralization = decltype(params.decentralization)::from_cbor(it.read());
         params.extra_entropy = decltype(params.extra_entropy)::from_cbor(it.read());

@@ -78,7 +78,7 @@ namespace turbo::cardano::ledger::conway {
         using member_key_map = flat_map<credential_t, hot_key_t>;
 
         member_map members {};
-        rational_u64 threshold { 2, 3 };
+        unit_interval threshold { 2, 3 };
 
         static constexpr auto serialize(auto &archive, auto &self)
         {

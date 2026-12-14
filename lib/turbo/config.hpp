@@ -45,6 +45,10 @@ namespace turbo {
             : _json { std::move(json) }, _bytes { json::serialize_pretty(_json) }
         {
         }
+        explicit config_json(std::string_view text)
+            : _json { json::parse(buffer { text }).as_object() }, _bytes { buffer { text } }
+        {
+        }
         explicit config_json(const config &c): _json { c.json() }, _bytes { c.bytes() }
         {
         }

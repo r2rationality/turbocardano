@@ -166,8 +166,8 @@ namespace turbo::cardano {
         std::optional<uint32_t> e_max {}; // 7
         std::optional<uint64_t> n_opt {}; // 8
         std::optional<rational_u64> pool_pledge_influence {}; // 9
-        std::optional<rational_u64> expansion_rate {}; // 10
-        std::optional<rational_u64> treasury_growth_rate {}; // 11
+        std::optional<unit_interval> expansion_rate {}; // 10
+        std::optional<unit_interval> treasury_growth_rate {}; // 11
         std::optional<uint64_t> min_pool_cost {}; // 16
         std::optional<uint64_t> lovelace_per_utxo_byte {}; // 17
         std::optional<cardano::plutus_cost_models> plutus_cost_models {}; // 18
@@ -191,12 +191,12 @@ namespace turbo::cardano {
         std::optional<uint32_t> ref_script_cost_stride {}; // 36
         std::optional<rational_u64> ref_script_cost_multiplier {}; // 37
         std::optional<nil_optional_t<rational_u64>> max_pledge_leverage {}; // 38
-        std::optional<rational_u64> min_pool_margin {}; // 39
+        std::optional<unit_interval> min_pool_margin {}; // 39
         std::optional<uint32_t> leios_announcement_period_length {}; // 40
         std::optional<uint32_t> leios_vote_period_length {}; // 41
         std::optional<uint32_t> leios_diffusion_period_length {}; // 42
         std::optional<uint16_t> leios_committee_size {}; // 43
-        std::optional<rational_u64> leios_quorum_stake_threshold {}; // 44
+        std::optional<unit_interval> leios_quorum_stake_threshold {}; // 44
         std::optional<uint32_t> max_endorser_block_references_size {}; // 45
         std::optional<uint32_t> max_endorser_block_txs_size {}; // 46
         std::optional<ex_units> max_endorser_block_ex_units {}; // 47
@@ -206,7 +206,7 @@ namespace turbo::cardano {
         std::optional<uint16_t> peras_cert_boost {}; // 51
         std::optional<uint16_t> peras_target_committee_size {}; // 52
         std::optional<nil_optional_t<uint32_t>> peras_bootstrap_round {}; // 53
-        std::optional<rational_u64> peras_quorum_threshold_safety_margin {}; // 54
+        std::optional<unit_interval> peras_quorum_threshold_safety_margin {}; // 54
         std::optional<uint64_t> ref_inputs_cost_per_multi_asset_policy {}; // 55
         std::optional<uint64_t> ref_inputs_cost_per_datum_byte {}; // 56
 
@@ -395,7 +395,7 @@ namespace turbo::cardano {
             optional_gov_action_id_t prev_action_id {};
             set_t<credential_t> members_to_remove {};
             map_t<credential_t, uint64_t> members_to_add {};
-            rational_u64 new_threshold {};
+            unit_interval new_threshold {};
 
             static constexpr auto serialize(auto &archive, auto &self)
             {

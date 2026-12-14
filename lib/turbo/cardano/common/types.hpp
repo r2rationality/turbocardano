@@ -1697,11 +1697,11 @@ namespace turbo::cardano {
     };
 
     struct pool_voting_thresholds_t {
-        turbo::rational_u64 motion_of_no_confidence { 51, 100 };
-        turbo::rational_u64 committee_normal { 51, 100 };
-        turbo::rational_u64 committee_no_confidence { 51, 100 };
-        turbo::rational_u64 hard_fork_initiation { 51, 100 };
-        turbo::rational_u64 security_voting_threshold { 51, 100 };
+        unit_interval motion_of_no_confidence { 51, 100 };
+        unit_interval committee_normal { 51, 100 };
+        unit_interval committee_no_confidence { 51, 100 };
+        unit_interval hard_fork_initiation { 51, 100 };
+        unit_interval security_voting_threshold { 51, 100 };
 
         static constexpr auto serialize(auto &archive, auto &self)
         {
@@ -1717,16 +1717,16 @@ namespace turbo::cardano {
     };
 
     struct drep_voting_thresholds_t {
-        turbo::rational_u64 motion_no_confidence { 67, 100 };
-        turbo::rational_u64 committee_normal { 67, 100 };
-        turbo::rational_u64 committee_no_confidence { 67, 100 };
-        turbo::rational_u64 update_constitution { 75, 100 };
-        turbo::rational_u64 hard_fork_initiation { 67, 100 };
-        turbo::rational_u64 pp_network_group { 67, 100 };
-        turbo::rational_u64 pp_economic_group { 67, 100 };
-        turbo::rational_u64 pp_technical_group { 67, 100 };
-        turbo::rational_u64 pp_governance_group { 75, 100 };
-        turbo::rational_u64 treasury_withdrawal { 67, 100 };
+        unit_interval motion_no_confidence { 67, 100 };
+        unit_interval committee_normal { 67, 100 };
+        unit_interval committee_no_confidence { 67, 100 };
+        unit_interval update_constitution { 75, 100 };
+        unit_interval hard_fork_initiation { 67, 100 };
+        unit_interval pp_network_group { 67, 100 };
+        unit_interval pp_economic_group { 67, 100 };
+        unit_interval pp_technical_group { 67, 100 };
+        unit_interval pp_governance_group { 75, 100 };
+        unit_interval treasury_withdrawal { 67, 100 };
 
         static const drep_voting_thresholds_t &zero()
         {
@@ -1765,9 +1765,9 @@ namespace turbo::cardano {
         optional_t<uint32_t> e_max {};
         optional_t<uint64_t> n_opt {};
         optional_t<rational_u64> pool_pledge_influence {};
-        optional_t<rational_u64> expansion_rate {};
-        optional_t<rational_u64> treasury_growth_rate {};
-        optional_t<rational_u64> decentralization {};
+        optional_t<unit_interval> expansion_rate {};
+        optional_t<unit_interval> treasury_growth_rate {};
+        optional_t<unit_interval> decentralization {};
         optional_t<nonce> extra_entropy {};
         optional_t<protocol_version> protocol_ver {};
         optional_t<uint64_t> min_utxo_value {};
@@ -1830,10 +1830,10 @@ namespace turbo::cardano {
         uint32_t e_max = 0;
         uint64_t n_opt = 150;
         rational_u64 pool_pledge_influence { 3, 10 };
-        rational_u64 expansion_rate { 3, 1000 };
-        rational_u64 treasury_growth_rate { 1, 5 };
-        rational_u64 decentralization { 1, 1 };
-        rational_u64 decentralizationThreshold { 4, 5 };
+        unit_interval expansion_rate { 3, 1000 };
+        unit_interval treasury_growth_rate { 1, 5 };
+        unit_interval decentralization { 1, 1 };
+        unit_interval decentralizationThreshold { 4, 5 };
         nonce extra_entropy {};
         protocol_version protocol_ver {};
         uint64_t min_utxo_value = 0;
@@ -1860,12 +1860,12 @@ namespace turbo::cardano {
         uint32_t ref_script_cost_stride = 1;
         rational_u64 ref_script_cost_multiplier { 1, 1 };
         nil_optional_t<rational_u64> max_pledge_leverage {};
-        rational_u64 min_pool_margin { 0, 1 };
+        unit_interval min_pool_margin { 0, 1 };
         uint32_t leios_announcement_period_length = 0;
         uint32_t leios_vote_period_length = 0;
         uint32_t leios_diffusion_period_length = 0;
         uint16_t leios_committee_size = 0;
-        rational_u64 leios_quorum_stake_threshold { 0, 1 };
+        unit_interval leios_quorum_stake_threshold { 0, 1 };
         uint32_t max_endorser_block_references_size = 0;
         uint32_t max_endorser_block_txs_size = 0;
         ex_units max_endorser_block_ex_units {};
@@ -1875,7 +1875,7 @@ namespace turbo::cardano {
         uint16_t peras_cert_boost = 0;
         uint16_t peras_target_committee_size = 0;
         nil_optional_t<uint32_t> peras_bootstrap_round {};
-        rational_u64 peras_quorum_threshold_safety_margin { 0, 1 };
+        unit_interval peras_quorum_threshold_safety_margin { 0, 1 };
         uint64_t ref_inputs_cost_per_multi_asset_policy = 0;
         uint64_t ref_inputs_cost_per_datum_byte = 0;
 
@@ -2285,7 +2285,7 @@ namespace turbo::cardano {
         nil_optional_t<bls_key_t> bls_key {};
         uint64_t pledge = 0;
         uint64_t cost = 0;
-        rational_u64 margin {};
+        unit_interval margin {};
         reward_id_t reward_id {};
         set_t<stake_keyhash_t> owners {};
         relay_list relays {};

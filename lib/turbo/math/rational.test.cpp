@@ -4,7 +4,10 @@
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
 #include <array>
+#include <turbo/cbor/encoder.hpp>
+#include <turbo/cbor/zero2.hpp>
 #include <turbo/common/test.hpp>
+#include <turbo/json.hpp>
 #include "big-int.hpp"
 #include "rational.hpp"
 
@@ -147,22 +150,51 @@ suite rational_suite = [] {
             expect(v >= cpp_rational { 8, 10 });
             expect(!(v < cpp_rational { 8, 10 }));
         };
-        "from_double"_test = [] {
-            {
-                const auto r = rational_u64::from_double(0.003);
-                expect(r.numerator == 3) << r.numerator;
-                expect(r.denominator == 1000) << r.denominator;
-            }
-            {
-                const auto r = rational_u64::from_double(1.0);
-                expect(r.numerator == 1) << r.numerator;
-                expect(r.denominator == 1) << r.denominator;
-            }
-            {
-                const auto r = rational_u64::from_double(7.21e-5);
-                expect(r.numerator == 721) << r.numerator;
-                expect(r.denominator == 10'000'000) << r.denominator;
-            }
+        "exact decimal rationals"_test = [] {
+            const auto parse = rational_u64::from_decimal;
+            expect(parse("0.003") == rational_u64 { 3, 1000 });
+            expect(parse("1.0") == rational_u64 { 1, 1 });
+            expect(parse("-0.000e-99") == rational_u64 { 0, 1 });
+            expect(parse("7.21e-5") == rational_u64 { 721, 10'000'000 });
+            expect(parse("0.000000000000000000010E+1") == rational_u64 { 1, 10'000'000'000'000'000'000ULL });
+            expect(parse("1e19") == rational_u64 { 10'000'000'000'000'000'000ULL, 1 });
+            expect(parse("1000000000000000000000000000000e-30") == rational_u64 { 1, 1 });
+            expect(parse("18446744073709551615.0") == rational_u64 { UINT64_MAX, 1 });
+            expect(parse("1844674407370955161.6") == rational_u64 { 9'223'372'036'854'775'808ULL, 5 });
+            for (const auto token: { "", "-1", "01", ".1", "1.", "1e", "1e+-1", "1e-20", "1e20",
+                    "1e9223372036854775808", "1e-9223372036854775808", "18446744073709551616",
+                    "2e19", "0.10000000000000000008", "999999999999999999999999999999999999999e-19" })
+                expect(throws<error>([&] { parse(token); })) << token;
+        };
+        "JSON rationals require exact integers"_test = [] {
+            expect(rational_u64::from_json(json::value(UINT64_MAX)) == rational_u64 { UINT64_MAX, 1 });
+            expect(throws<error>([] { rational_u64::from_json(json::value(0.57)); }));
+            expect(throws<error>([] { rational_u64::from_json(json::value(-1)); }));
+            expect(throws<error>([] {
+                rational_u64::from_json(json::object { { "numerator", 1.0 }, { "denominator", 2 } });
+            }));
+        };
+        "unit intervals validate every input format"_test = [] {
+            const json::value above_one = json::object { { "numerator", 3 }, { "denominator", 2 } };
+            expect(rational_u64::from_json(above_one) == rational_u64 { 3, 2 });
+            expect(unit_interval::from_json(json::value(0)) == rational_u64 { 0, 1 });
+            expect(unit_interval::from_json(json::value(1)) == rational_u64 { 1, 1 });
+            expect(throws<error>([&] { unit_interval::from_json(above_one); }));
+            expect(throws<error>([] { unit_interval::from_decimal("1.0000000000000000001"); }));
+            expect(throws<error>([] { return unit_interval { 1, 0 }; }));
+
+            cbor::encoder enc {};
+            rational_u64 { 3, 2 }.to_cbor(enc);
+            auto parsed = cbor::zero2::parse(enc.cbor());
+            expect(throws<error>([&] { unit_interval::from_cbor(parsed.get()); }));
+
+            unit_interval value { 2, 4 };
+            const auto bytes = turbo::zpp::serialize(rational_u64 { 2, 4 });
+            expect(turbo::zpp::serialize(value) == bytes);
+            expect(turbo::zpp::deserialize<unit_interval>(bytes) == value);
+            const auto invalid = turbo::zpp::serialize(rational_u64 { 3, 2 });
+            expect(throws<error>([&] { turbo::zpp::deserialize(value, invalid); }));
+            expect(value == rational_u64 { 2, 4 });
         };
         "r64 normalize"_test = [] {
             {

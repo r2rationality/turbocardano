@@ -28,7 +28,10 @@ namespace {
         using state::_epoch_slot;
         using state::_go;
         using state::_nonmyopic_next;
+        using state::_params_prev;
         using state::_potential_rewards;
+        using state::_reserves;
+        using state::_reward_pot;
         using state::_reward_pulsing_snapshot;
         using state::_rewards_ready;
         using state::_ensure_reward_pulsing_snapshot;
@@ -96,6 +99,20 @@ suite cardano_ledger_shelley_suite = [] {
                 expect_equal(pool.active_stake, stake);
                 expect(pool.rel_stake == rational_u64 { stake ? 1ULL : 0ULL, 1 });
             }
+        };
+        "reward expansion floors expected blocks after decentralization"_test = [] {
+            const cardano::config cfg { configs_dir { configs_dir::network_path("preprod") } };
+            cfg.set_shelley_start_epoch(0);
+            const auto check = [&](const unit_interval &d, const uint64_t expected_blocks) {
+                reward_test_state st { cfg, 2 };
+                st._params_prev.decentralization = d;
+                st._params_prev.expansion_rate = { 1, 1 };
+                st._params_prev.treasury_growth_rate = { 0, 1 };
+                st._compute_rewards();
+                expect_equal(st._reward_pot, st._reserves / expected_blocks);
+            };
+            check({ 0, 1 }, 21'600);
+            check({ 1, 43'200 }, 21'599);
         };
         "early rewards are retained across reload and normal completion"_test = [] {
             cardano::config cfg { cardano::config::get() };

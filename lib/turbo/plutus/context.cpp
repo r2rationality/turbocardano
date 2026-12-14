@@ -3,6 +3,7 @@
  * Copyright (c) 2024-2026 R2 Rationality OÜ (info at r2rationality dot com)
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
+#include <concepts>
 #include <turbo/cbor/zero2.hpp>
 #include <turbo/cardano/ledger/rules/utxow/creds-needed.hpp>
 #include <turbo/history.hpp>
@@ -569,7 +570,7 @@ namespace turbo::plutus {
         }
 
         // Ledger ToPlutusData uses lists here, unlike the Plutus API's constructor-encoded rationals.
-        data encode_parameter(const rational_u64 &v)
+        data encode_parameter(const std::derived_from<rational_u64> auto &v)
         {
             return data::list(_alloc, { encode(v.numerator), encode(v.denominator) });
         }

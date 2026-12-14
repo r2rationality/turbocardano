@@ -4,6 +4,7 @@
  * Copyright (c) 2024-2026 R2 Rationality OÜ (info at r2rationality dot com)
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
+#include <concepts>
 #include <turbo/cardano/common/cert.hpp>
 #include <turbo/cardano/common/common.hpp>
 #include <turbo/cardano/ledger/types.hpp>
@@ -259,7 +260,8 @@ namespace turbo::cardano::ledger::shelley {
         static size_t _param_to_cbor(era_encoder &, size_t, const std::optional<T> &);
 
         static uint8_vector _parse_address(buffer buf);
-        static size_t _param_to_cbor(era_encoder &enc, size_t idx, const std::optional<rational_u64> &val);
+        template<std::derived_from<rational_u64> T>
+        static size_t _param_to_cbor(era_encoder &, size_t, const std::optional<T> &);
         static size_t _param_update_common_to_cbor(era_encoder &enc, const param_update &upd);
 
         // previously public methods

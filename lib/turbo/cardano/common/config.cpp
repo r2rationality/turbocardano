@@ -18,7 +18,7 @@ namespace turbo::cardano {
         return c;
     }
 
-    shelley_delegate_map config::_shelley_prep_delegates(const turbo::config &shelley_genesis)
+    shelley_delegate_map config::_shelley_prep_delegates(const json::object &shelley_genesis)
     {
         shelley_delegate_map delegs {};
         const auto &genesis_delegs = shelley_genesis.at("genDelegs").as_object();
@@ -142,7 +142,7 @@ namespace turbo::cardano {
         return _make_plutus_default_cost_model(plutus::costs::cost_arg_names_v3(), plutus::costs::default_cost_args_c(), 251, "v3");
     }
 
-    plutus_cost_models config::_prep_plutus_cost_models(const turbo::config &genesis)
+    plutus_cost_models config::_prep_plutus_cost_models(const json::object &genesis)
     {
         static plutus_cost_model v1_defaults = _make_plutus_v1_default_cost_model();
         static plutus_cost_model v2_defaults = _make_plutus_v2_default_cost_model();
@@ -159,7 +159,9 @@ namespace turbo::cardano {
         return res;
     }
 
-    static protocol_params _prep_shelley_protocol_params(const turbo::config &genesis)
+    static constexpr rational_u64 min_positive_interval { 1, 10'000'000'000'000'000'000ULL };
+
+    static protocol_params _prep_shelley_protocol_params(const json::object &genesis)
     {
         const auto &params = genesis.at("protocolParams").as_object();
         protocol_params p {};
@@ -172,17 +174,17 @@ namespace turbo::cardano {
         p.pool_deposit = json::value_to<uint64_t>(params.at("poolDeposit"));
         p.e_max = json::value_to<uint64_t>(params.at("eMax"));
         p.n_opt = json::value_to<uint64_t>(params.at("nOpt"));
-        p.expansion_rate = rational_u64::from_double(json::value_to<double>(params.at("rho")));
-        p.treasury_growth_rate = rational_u64::from_double(json::value_to<double>(params.at("tau")));
-        p.pool_pledge_influence = rational_u64::from_double(json::value_to<double>(params.at("a0")));
-        p.decentralization = rational_u64::from_double(json::value_to<double>(params.at("decentralisationParam")));
+        p.expansion_rate = decltype(p.expansion_rate)::from_json(params.at("rho"));
+        p.treasury_growth_rate = decltype(p.treasury_growth_rate)::from_json(params.at("tau"));
+        p.pool_pledge_influence = decltype(p.pool_pledge_influence)::from_json(params.at("a0"));
+        p.decentralization = decltype(p.decentralization)::from_json(params.at("decentralisationParam"));
         p.min_utxo_value = json::value_to<uint64_t>(params.at("minUTxOValue"));
         p.min_pool_cost = json::value_to<uint64_t>(params.at("minPoolCost"));
         return p;
     }
 
     static protocol_params _prep_alonzo_protocol_params(
-            const turbo::config &genesis,
+            const json::object &genesis,
             const plutus_cost_models &all_cost_models)
     {
         protocol_params p {};
@@ -199,7 +201,7 @@ namespace turbo::cardano {
     }
 
     static protocol_params _prep_conway_protocol_params(
-            const turbo::config &genesis,
+            const json::object &genesis,
             const plutus_cost_models &all_cost_models)
     {
         protocol_params p {};
@@ -222,43 +224,35 @@ namespace turbo::cardano {
                 plutus_cost_model::from_json(v3_defaults, v3_json));
         }
         p.pool_voting_thresholds = decltype(p.pool_voting_thresholds)::from_json(
-            genesis.at("poolVotingThresholds").as_object());
+            genesis.at("poolVotingThresholds"));
         p.drep_voting_thresholds = decltype(p.drep_voting_thresholds)::from_json(
-            genesis.at("dRepVotingThresholds").as_object());
+            genesis.at("dRepVotingThresholds"));
         p.committee_min_size = json::value_to<uint64_t>(genesis.at("committeeMinSize"));
         p.committee_max_term_length = json::value_to<uint64_t>(genesis.at("committeeMaxTermLength"));
         p.gov_action_lifetime = json::value_to<uint64_t>(genesis.at("govActionLifetime"));
         p.gov_action_deposit = json::value_to<uint64_t>(genesis.at("govActionDeposit"));
         p.drep_deposit = json::value_to<uint64_t>(genesis.at("dRepDeposit"));
         p.drep_activity = json::value_to<uint64_t>(genesis.at("dRepActivity"));
-        p.min_fee_ref_script_cost_per_byte = decltype(p.min_fee_ref_script_cost_per_byte)::from_json(
-            json::value_to<double>(genesis.at("minFeeRefScriptCostPerByte")));
+        p.min_fee_ref_script_cost_per_byte =
+            decltype(p.min_fee_ref_script_cost_per_byte)::from_json(genesis.at("minFeeRefScriptCostPerByte"));
         return p;
     }
 
-    static dijkstra_genesis_t _prep_dijkstra_genesis(const turbo::config &genesis, const block_hash &hash)
+    static dijkstra_genesis_t _prep_dijkstra_genesis(const turbo::config &file, const block_hash &hash)
     {
         dijkstra_genesis_t p {};
         p.hash = hash;
-        p.parameters = genesis.json();
-        const auto rational = [&](const std::string_view name, const bool unit_interval=false) {
-            const auto &value = genesis.at(name);
-            if (!value.is_object()) {
-                const auto number = json::value_to<double>(value);
-                if (!std::isfinite(number) || number < 0
-                        || number >= static_cast<double>(std::numeric_limits<uint64_t>::max())) [[unlikely]]
-                    throw error{"invalid Dijkstra genesis rational: {}", name};
-            }
-            auto result = rational_u64::from_json(value);
-            if (!result.denominator || (unit_interval && result.numerator > result.denominator)) [[unlikely]]
-                throw error{"invalid Dijkstra genesis rational: {}", name};
+        p.parameters = file.json();
+        const auto genesis = genesis_with_rationals(file);
+        const auto normalized = [](auto result) {
             result.normalize();
             return result;
         };
         p.leios_announcement_period_length = json::value_to<uint32_t>(genesis.at("leiosAnnouncementPeriodLength"));
         p.leios_committee_size = json::value_to<uint16_t>(genesis.at("leiosCommitteeSize"));
         p.leios_diffusion_period_length = json::value_to<uint32_t>(genesis.at("leiosDiffusionPeriodLength"));
-        p.leios_quorum_stake_threshold = rational("leiosQuorumStakeThreshold", true);
+        p.leios_quorum_stake_threshold =
+            normalized(decltype(p.leios_quorum_stake_threshold)::from_json(genesis.at("leiosQuorumStakeThreshold")));
         p.leios_vote_period_length = json::value_to<uint32_t>(genesis.at("leiosVotePeriodLength"));
         const auto &units = genesis.at("maxEndorserBlockExecutionUnits");
         p.max_endorser_block_execution_units = {
@@ -269,27 +263,29 @@ namespace turbo::cardano {
             throw error{"Dijkstra genesis execution units exceed max_int64"};
         p.max_endorser_block_references_size = json::value_to<uint32_t>(genesis.at("maxEndorserBlockReferencesSize"));
         p.max_endorser_block_txs_size = json::value_to<uint32_t>(genesis.at("maxEndorserBlockTxsSize"));
-        if (const auto *leverage = genesis.json().if_contains("maxPledgeLeverage"); leverage && !leverage->is_null())
-            p.max_pledge_leverage = rational("maxPledgeLeverage");
+        if (const auto *leverage = genesis.if_contains("maxPledgeLeverage"); leverage && !leverage->is_null())
+            p.max_pledge_leverage = normalized(decltype(p.max_pledge_leverage)::value_type::from_json(*leverage));
         p.max_ref_script_size_per_block = json::value_to<uint32_t>(genesis.at("maxRefScriptSizePerBlock"));
         p.max_ref_script_size_per_endorser_block = json::value_to<uint32_t>(genesis.at("maxRefScriptSizePerEndorserBlock"));
         p.max_ref_script_size_per_tx = json::value_to<uint32_t>(genesis.at("maxRefScriptSizePerTx"));
-        p.min_pool_margin = rational("minPoolMargin", true);
+        p.min_pool_margin = normalized(decltype(p.min_pool_margin)::from_json(genesis.at("minPoolMargin")));
         p.ref_script_cost_stride = json::value_to<uint32_t>(genesis.at("refScriptCostStride"));
-        p.ref_script_cost_multiplier = rational("refScriptCostMultiplier");
+        p.ref_script_cost_multiplier =
+            normalized(decltype(p.ref_script_cost_multiplier)::from_json(genesis.at("refScriptCostMultiplier")));
         if (!p.ref_script_cost_stride) [[unlikely]]
             throw error{"Dijkstra genesis refScriptCostStride must be positive"};
-        if (!p.ref_script_cost_multiplier.numerator) [[unlikely]]
+        if (p.ref_script_cost_multiplier < min_positive_interval) [[unlikely]]
             throw error{"Dijkstra genesis refScriptCostMultiplier must be positive"};
         p.peras_min_candidate_block_age = json::value_to<uint32_t>(genesis.at("perasMinCandidateBlockAge"));
-        p.peras_healing_factor = rational("perasHealingFactor");
-        if (!p.peras_healing_factor.numerator) [[unlikely]]
+        p.peras_healing_factor = normalized(decltype(p.peras_healing_factor)::from_json(genesis.at("perasHealingFactor")));
+        if (p.peras_healing_factor < min_positive_interval) [[unlikely]]
             throw error{"Dijkstra genesis perasHealingFactor must be positive"};
         p.peras_cert_boost = json::value_to<uint16_t>(genesis.at("perasCertBoost"));
         p.peras_target_committee_size = json::value_to<uint16_t>(genesis.at("perasTargetCommitteeSize"));
         if (!genesis.at("perasBootstrapRound").is_null())
             p.peras_bootstrap_round.emplace(json::value_to<uint32_t>(genesis.at("perasBootstrapRound")));
-        p.peras_quorum_threshold_safety_margin = rational("perasQuorumThresholdSafetyMargin", true);
+        p.peras_quorum_threshold_safety_margin =
+            normalized(decltype(p.peras_quorum_threshold_safety_margin)::from_json(genesis.at("perasQuorumThresholdSafetyMargin")));
         p.ref_inputs_cost_per_multi_asset_policy = json::value_to<uint64_t>(genesis.at("refInputsCostPerMultiAssetPolicy"));
         p.ref_inputs_cost_per_datum_byte = json::value_to<uint64_t>(genesis.at("refInputsCostPerDatumByte"));
         for (const auto &cost: genesis.at("plutusV4CostModel").as_array())
@@ -352,14 +348,14 @@ namespace turbo::cardano {
         return { relay_dns { json::value_to<std::string>(obj.at("multi host name").at("dnsName")) } };
     }
 
-    static shelley_initial_state_t _prep_shelley_initial_state(const turbo::config &genesis)
+    static shelley_initial_state_t _prep_shelley_initial_state(const json::object &genesis)
     {
         shelley_initial_state_t result {};
         static const json::object empty {};
-        const auto *staking = genesis.json().if_contains("staking");
-        const auto &funds = _genesis_injection(genesis.json(), "initialFunds", genesis.at("initialFunds").as_object());
-        const auto &pools = _genesis_injection(genesis.json(), "stakePools", staking ? staking->at("pools").as_object() : empty);
-        const auto &delegations = _genesis_injection(genesis.json(), "stakeCredentials", staking ? staking->at("stake").as_object() : empty);
+        const auto *staking = genesis.if_contains("staking");
+        const auto &funds = _genesis_injection(genesis, "initialFunds", genesis.at("initialFunds").as_object());
+        const auto &pools = _genesis_injection(genesis, "stakePools", staking ? staking->at("pools").as_object() : empty);
+        const auto &delegations = _genesis_injection(genesis, "stakeCredentials", staking ? staking->at("stake").as_object() : empty);
         if ((!funds.empty() || !pools.empty() || !delegations.empty()) && _genesis_network_id(genesis.at("networkId"))) [[unlikely]]
             throw error{"Shelley genesis funds and staking injection is only supported on testnets"};
         auto remaining = json::value_to<uint64_t>(genesis.at("maxLovelaceSupply"));
@@ -385,9 +381,7 @@ namespace turbo::cardano {
             params.vrf_vkey = vrf_vkey::from_hex(obj.at("vrf").as_string());
             params.pledge = json::value_to<uint64_t>(obj.at("pledge"));
             params.cost = json::value_to<uint64_t>(obj.at("cost"));
-            params.margin = rational_u64::from_json(obj.at("margin"));
-            if (!params.margin.denominator || params.margin.numerator > params.margin.denominator) [[unlikely]]
-                throw error{"Shelley genesis pool margin must be in [0, 1]"};
+            params.margin = decltype(params.margin)::from_json(obj.at("margin"));
             const auto *account = obj.if_contains("accountAddress");
             const auto &reward = account ? *account : obj.at("rewardAccount");
             const auto &credential = reward.at("credential").as_object();
@@ -436,7 +430,7 @@ namespace turbo::cardano {
         uint64_t shelley_max_lovelace_supply = 0;
         uint8_t shelley_network_id = 0;
         double shelley_active_slots = 0;
-        rational_u64 shelley_active_slots_coeff {};
+        unit_interval shelley_active_slots_coeff {};
         uint64_t shelley_slots_per_kes_period = 0;
         uint64_t shelley_max_kes_evolutions = 0;
         uint64_t shelley_security_param = 0;
@@ -459,7 +453,7 @@ namespace turbo::cardano {
         protocol_params conway_protocol_params {};
         protocol_version initial_protocol_version{0, 0};
         committee_member_map conway_committee_members {};
-        rational_u64 conway_committee_threshold {};
+        unit_interval conway_committee_threshold {};
         constitution_t conway_constitution {};
 
         explicit immutable(const configs &cfg)
@@ -490,9 +484,10 @@ namespace turbo::cardano {
                     static_cast<buffer>(info.delegate).subspan(0, sizeof(vkey))));
             }
 
-            const auto &shelley = genesis("ShelleyGenesisFile");
+            const auto &shelley_file = genesis("ShelleyGenesisFile");
             shelley_genesis_hash = config::_verify_hash(
-                node_config.at("ShelleyGenesisHash").as_string(), shelley);
+                node_config.at("ShelleyGenesisHash").as_string(), shelley_file);
+            const auto shelley = genesis_with_rationals(shelley_file);
             if (json::value_to<uint32_t>(shelley.at("networkMagic")) != byron_protocol_magic) [[unlikely]]
                 throw error{"Byron and Shelley network magic differ"};
             {
@@ -519,19 +514,19 @@ namespace turbo::cardano {
             shelley_update_quorum = json::value_to<uint64_t>(shelley.at("updateQuorum"));
             shelley_max_lovelace_supply = json::value_to<uint64_t>(shelley.at("maxLovelaceSupply"));
             shelley_network_id = _genesis_network_id(shelley.at("networkId"));
-            shelley_active_slots_coeff = rational_u64::from_json(shelley.at("activeSlotsCoeff"));
+            shelley_active_slots_coeff = decltype(shelley_active_slots_coeff)::from_json(shelley.at("activeSlotsCoeff"));
             shelley_slots_per_kes_period = json::value_to<uint64_t>(shelley.at("slotsPerKESPeriod"));
             shelley_max_kes_evolutions = json::value_to<uint64_t>(shelley.at("maxKESEvolutions"));
-            if (!shelley_active_slots_coeff.numerator
-                    || shelley_active_slots_coeff.numerator > shelley_active_slots_coeff.denominator) [[unlikely]]
-                throw error("activeSlotsCoeff must be in (0, 1]");
+            if (shelley_active_slots_coeff < min_positive_interval) [[unlikely]]
+                throw error("activeSlotsCoeff must be in [1e-19, 1]");
             if (!shelley_slots_per_kes_period) [[unlikely]]
                 throw error("slotsPerKESPeriod must be positive");
             if (!shelley_max_kes_evolutions) [[unlikely]]
                 throw error("maxKESEvolutions must be positive");
             shelley_active_slots = static_cast<double>(shelley_active_slots_coeff);
             shelley_security_param = json::value_to<uint64_t>(shelley.at("securityParam"));
-            shelley_epoch_blocks = static_cast<uint64_t>(shelley_active_slots * shelley_epoch_length);
+            shelley_epoch_blocks = static_cast<uint64_t>(boost::multiprecision::uint128_t { shelley_epoch_length }
+                * shelley_active_slots_coeff.numerator / shelley_active_slots_coeff.denominator);
             const auto window = [this](const uint64_t factor) {
                 using boost::multiprecision::uint256_t;
                 const auto &f = shelley_active_slots_coeff;
@@ -551,15 +546,17 @@ namespace turbo::cardano {
                     || !shelley_initial_state.pools.empty() || !shelley_initial_state.delegations.empty())) [[unlikely]]
                 throw error{"Shelley genesis injection requires an epoch-zero Shelley or later network"};
 
-            const auto &alonzo = genesis("AlonzoGenesisFile");
+            const auto &alonzo_file = genesis("AlonzoGenesisFile");
             alonzo_genesis_hash = config::_verify_hash(
-                node_config.at("AlonzoGenesisHash").as_string(), alonzo);
+                node_config.at("AlonzoGenesisHash").as_string(), alonzo_file);
+            const auto alonzo = genesis_with_rationals(alonzo_file);
             plutus_all_cost_models = config::_prep_plutus_cost_models(alonzo);
             alonzo_protocol_params = _prep_alonzo_protocol_params(alonzo, plutus_all_cost_models);
 
-            const auto &conway = genesis("ConwayGenesisFile");
+            const auto &conway_file = genesis("ConwayGenesisFile");
             conway_genesis_hash = config::_verify_hash(
-                node_config.at("ConwayGenesisHash").as_string(), conway);
+                node_config.at("ConwayGenesisHash").as_string(), conway_file);
+            const auto conway = genesis_with_rationals(conway_file);
             conway_protocol_params = _prep_conway_protocol_params(conway, plutus_all_cost_models);
             conway_pool_voting_thresholds = conway_protocol_params.pool_voting_thresholds;
             conway_drep_voting_thresholds = conway_protocol_params.drep_voting_thresholds;
@@ -570,8 +567,7 @@ namespace turbo::cardano {
                 conway_committee_members.try_emplace(
                     credential_t::from_json(cred), json::value_to<uint64_t>(epoch));
             }
-            conway_committee_threshold = decltype(conway_committee_threshold)::from_json(
-                committee.at("threshold"));
+            conway_committee_threshold = decltype(conway_committee_threshold)::from_json(committee.at("threshold"));
             conway_constitution = constitution_t::from_json(conway.at("constitution"));
 
             const auto *dijkstra_file = node_config.json().if_contains("DijkstraGenesisFile");

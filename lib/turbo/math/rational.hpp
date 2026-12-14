@@ -6,6 +6,7 @@
 
 #include <compare>
 #include <cstddef>
+#include <string_view>
 #include <turbo/cbor/fwd.hpp>
 #include <turbo/common/format.hpp>
 #include <turbo/json-fwd.hpp>
@@ -37,7 +38,7 @@ namespace turbo {
                 uint64_t num{}, den{};
                 const auto result = archive(num, den);
                 if (::zpp::bits::success(result))
-                    self = rational_u64{num, den};
+                    self = { num, den };
                 return result;
             } else {
                 return archive(self.numerator, self.denominator);
@@ -47,13 +48,10 @@ namespace turbo {
         static rational_u64 from_cbor(cbor::zero2::array_reader &);
         static rational_u64 from_cbor(cbor::zero2::value &);
         static rational_u64 from_json(const json::value &);
-        static rational_u64 from_double(double);
+        static rational_u64 from_decimal(std::string_view);
         void to_cbor(cbor::encoder &) const;
 
-        bool operator==(const auto &b) const
-        {
-            return numerator == b.numerator && denominator == b.denominator;
-        }
+        bool operator==(const rational_u64 &b) const =default;
 
         // Ordering compares values, while equality preserves the stored representation.
         std::weak_ordering operator<=>(const rational_u64 &other) const noexcept;
@@ -65,6 +63,23 @@ namespace turbo {
 
         void normalize();
     };
+
+    struct unit_interval: rational_u64 {
+        constexpr unit_interval() =default;
+
+        constexpr unit_interval(uint64_t num, uint64_t den): rational_u64 { num, den }
+        {
+            if (num > den) [[unlikely]]
+                throw error{"unit interval numerator {} exceeds denominator {}", num, den};
+        }
+
+        constexpr unit_interval(const rational_u64 &r): unit_interval { r.numerator, r.denominator } {}
+
+        static unit_interval from_json(const json::value &v) { return rational_u64::from_json(v); }
+        static unit_interval from_decimal(std::string_view s) { return rational_u64::from_decimal(s); }
+        static unit_interval from_cbor(cbor::zero2::value &v) { return rational_u64::from_cbor(v); }
+        static unit_interval from_cbor(cbor::zero2::array_reader &it) { return rational_u64::from_cbor(it); }
+    };
 }
 
 namespace fmt {
@@ -75,4 +90,7 @@ namespace fmt {
             return fmt::format_to(ctx.out(), "{} % {}", v.numerator, v.denominator);
         }
     };
+
+    template<>
+    struct formatter<turbo::unit_interval>: formatter<turbo::rational_u64> {};
 }

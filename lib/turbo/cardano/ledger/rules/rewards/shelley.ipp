@@ -22,11 +22,18 @@
             _delta_reserves = 0;
         } };
         uint64_t expansion = 0;
-        if (rational_from_r64(_params_prev.decentralization) < rational_from_r64(_params_prev.decentralizationThreshold) && _epoch > 0) {
-            cpp_rational perf = std::min(cpp_rational { 1 }, cpp_rational { _blocks_before.total_stake() } / ((1 - rational_from_r64(_params_prev.decentralization)) * _cfg.shelley_epoch_blocks));
+        const auto &d = _params_prev.decentralization;
+        if (_epoch > 0 && d < _params_prev.decentralizationThreshold) {
+            const auto expected = d.numerator == 0 ? _cfg.shelley_epoch_blocks
+                : static_cast<uint64_t>((1 - rational_from_r64(d)) * rational_from_r64(_cfg.shelley_active_slots_coeff)
+                    * _cfg.shelley_epoch_length);
+            if (!expected) [[unlikely]]
+                throw error{"zero expected blocks for reward calculation at epoch {}", _epoch};
+            const uint64_t blocks = _blocks_before.total_stake();
+            const cpp_rational perf { std::min(blocks, expected), expected };
             expansion = static_cast<uint64_t>(rational_from_r64(_params_prev.expansion_rate) * _reserves * perf);
             logger::trace("epoch: {} performance-adjusted expansion: {} perf: {} d: {} blocks: {}",
-                _epoch, expansion, perf, _params_prev.decentralization, _blocks_before.total_stake());
+                _epoch, expansion, perf, d, blocks);
         } else {
             expansion = static_cast<uint64_t>(rational_from_r64(_params_prev.expansion_rate) * _reserves);
             logger::trace("epoch: {} simple expansion: {}", _epoch, expansion);
@@ -77,7 +84,7 @@
                 const cpp_rational factor2 = sigma_mark + s_mark * pool_pledge_influence * factor3;
                 const uint64_t optimal_reward = static_cast<uint64_t>(factor1 * factor2);
                 pool_reward_pot = optimal_reward;
-                if (rational_from_r64(_params_prev.decentralization) < rational_from_r64(_params_prev.decentralizationThreshold)) {
+                if (_params_prev.decentralization < _params_prev.decentralizationThreshold) {
                     const cpp_rational beta { pool_blocks, std::max<uint64_t>(1, _blocks_before.total_stake()) };
                     const cpp_rational pool_performance = pool_rel_active_stake != cpp_rational {} ? beta / pool_rel_active_stake : cpp_rational {};
                     pool_reward_pot = static_cast<uint64_t>(pool_performance * cpp_rational { optimal_reward });

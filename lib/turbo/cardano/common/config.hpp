@@ -9,6 +9,8 @@
 #include <turbo/config.hpp>
 
 namespace turbo::cardano {
+    json::object genesis_with_rationals(const turbo::config &);
+
     using vkey_set = flat_set<vkey>;
     struct byron_delegate_info {
         crypto::ed25519::vkey_full issuer {};
@@ -32,7 +34,7 @@ namespace turbo::cardano {
         uint32_t leios_announcement_period_length = 0;
         uint16_t leios_committee_size = 0;
         uint32_t leios_diffusion_period_length = 0;
-        rational_u64 leios_quorum_stake_threshold {};
+        unit_interval leios_quorum_stake_threshold {};
         uint32_t leios_vote_period_length = 0;
         ex_units max_endorser_block_execution_units {};
         uint32_t max_endorser_block_references_size = 0;
@@ -41,7 +43,7 @@ namespace turbo::cardano {
         uint32_t max_ref_script_size_per_block = 0;
         uint32_t max_ref_script_size_per_endorser_block = 0;
         uint32_t max_ref_script_size_per_tx = 0;
-        rational_u64 min_pool_margin {};
+        unit_interval min_pool_margin {};
         uint32_t ref_script_cost_stride = 0;
         rational_u64 ref_script_cost_multiplier {};
         uint32_t peras_min_candidate_block_age = 0;
@@ -49,7 +51,7 @@ namespace turbo::cardano {
         uint16_t peras_cert_boost = 0;
         uint16_t peras_target_committee_size = 0;
         nil_optional_t<uint32_t> peras_bootstrap_round {};
-        rational_u64 peras_quorum_threshold_safety_margin { 0, 1 };
+        unit_interval peras_quorum_threshold_safety_margin { 0, 1 };
         uint64_t ref_inputs_cost_per_multi_asset_policy = 0;
         uint64_t ref_inputs_cost_per_datum_byte = 0;
         // Keep signed costs in their original order until V4 evaluator support lands.
@@ -83,7 +85,7 @@ namespace turbo::cardano {
         const uint64_t &shelley_max_lovelace_supply;
         const uint8_t &shelley_network_id;
         const double &shelley_active_slots;
-        const rational_u64 &shelley_active_slots_coeff;
+        const unit_interval &shelley_active_slots_coeff;
         const uint64_t &shelley_slots_per_kes_period;
         const uint64_t &shelley_max_kes_evolutions;
         const uint64_t &shelley_security_param;
@@ -107,7 +109,7 @@ namespace turbo::cardano {
         // Protocol version after configured epoch-zero hard forks.
         const protocol_version &initial_protocol_version;
         const committee_member_map &conway_committee_members;
-        const rational_u64 &conway_committee_threshold;
+        const unit_interval &conway_committee_threshold;
         const constitution_t &conway_constitution;
 
         static const config &get();
@@ -150,8 +152,8 @@ namespace turbo::cardano {
 
         config(std::shared_ptr<const immutable>, std::optional<uint64_t> shelley_start_slot) noexcept;
 
-        static plutus_cost_models _prep_plutus_cost_models(const turbo::config &genesis);
-        static shelley_delegate_map _shelley_prep_delegates(const turbo::config &genesis);
+        static plutus_cost_models _prep_plutus_cost_models(const json::object &genesis);
+        static shelley_delegate_map _shelley_prep_delegates(const json::object &genesis);
         static txo_map _byron_prep_utxos(const turbo::config &genesis);
         static byron_delegate_map _byron_prep_delegates(const turbo::config &genesis);
         static block_hash _verify_hash_byron(const std::string_view &hash_hex, const turbo::config &genesis);

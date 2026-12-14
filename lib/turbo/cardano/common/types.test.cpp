@@ -20,7 +20,10 @@ suite cardano_type_test = [] {
                 {"prMem", json::object { {"numerator", 577}, {"denominator", 10000} }},
                 {"prSteps", json::object { {"numerator", 721}, {"denominator", 10000000} }}
             };
-            const json::value current = json::object { {"priceMemory", 0.0577}, {"priceSteps", 0.0000721} };
+            const config_json file { R"({"executionPrices":{"priceMemory":0.0577,"priceSteps":7.21e-5}})" };
+            const auto genesis = genesis_with_rationals(file);
+            const auto &current = genesis.at("executionPrices");
+            expect(throws<error>([&] { ex_unit_prices::from_json(file.at("executionPrices")); }));
             for (const auto &prices: {legacy, current}) {
                 const auto parsed = ex_unit_prices::from_json(prices);
                 expect(parsed.mem == rational_u64 { 577, 10000 });

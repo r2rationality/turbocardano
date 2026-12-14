@@ -36,7 +36,8 @@ namespace turbo::cardano::ledger::shelley {
         enc.uint(params.min_pool_cost);
     }
 
-    size_t state::_param_to_cbor(era_encoder &enc, const size_t idx, const std::optional<rational_u64> &val)
+    template<std::derived_from<rational_u64> T>
+    size_t state::_param_to_cbor(era_encoder &enc, const size_t idx, const std::optional<T> &val)
     {
         if (val) {
             enc.uint(idx);
