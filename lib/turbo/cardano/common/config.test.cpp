@@ -5,6 +5,7 @@
 
 #include <turbo/base64.hpp>
 #include <turbo/cardano/common/config.hpp>
+#include <turbo/cardano/ledger/conway.hpp>
 #include <turbo/common/test.hpp>
 #include <concepts>
 #include <type_traits>
@@ -39,6 +40,17 @@ namespace {
             crypto::blake2b::digest<block_hash>(files.at("shelley-genesis").bytes()));
         files.at("config") = config_json { std::move(node) };
     }
+
+    cardano::config window_config(const rational_u64 &f, const uint64_t k, const uint64_t epoch_length = 1'000)
+    {
+        auto files = dijkstra_config_files();
+        auto genesis = files.at("shelley-genesis").json();
+        genesis.at("activeSlotsCoeff") = json::object { { "numerator", f.numerator }, { "denominator", f.denominator } };
+        genesis.at("securityParam") = k;
+        genesis.at("epochLength") = epoch_length;
+        replace_shelley_genesis(files, std::move(genesis));
+        return cardano::config { configs_mock { std::move(files) } };
+    }
 }
 
 suite cardano_config_suite = [] {
@@ -47,6 +59,42 @@ suite cardano_config_suite = [] {
         static_assert(std::is_nothrow_move_assignable_v<cardano::config>);
         static_assert(std::movable<cardano::config>);
         const cardano::config cfg {};
+        "consensus windows use exact rational ceilings"_test = [&] {
+            const auto check = [](const cardano::config &network, const uint64_t rewards_window,
+                    const uint64_t stability, const uint64_t randomness) {
+                expect_equal(network.shelley_rewards_ready_slot, network.shelley_epoch_length - rewards_window);
+                expect_equal(network.shelley_stability_window, stability);
+                expect_equal(network.shelley_randomness_stabilization_window, randomness);
+                expect_equal(network.shelley_voting_deadline, randomness);
+            };
+            check(cfg, 86'400, 129'600, 172'800);
+            check(window_config({ 7, 20 }, 7), 40, 60, 80);
+            check(window_config({ 7, 20 }, 21), 120, 180, 240);
+            check(window_config({ 7, 20 }, 1), 6, 9, 12);
+            constexpr auto word_max = std::numeric_limits<uint64_t>::max();
+            check(window_config({ word_max - 1, word_max }, 1), 3, 4, 5);
+            check(window_config({ 4, word_max }, 1, word_max), 1ULL << 63, 3ULL << 62, word_max);
+            // For M = 2^64 - 1, M^2 / (M - 1) = 2^64 + 1 / (M - 1).
+            check(window_config({ word_max - 1, word_max }, word_max), 1, 1, 1);
+        };
+        "Babbage and Conway freeze the candidate nonce at their respective cutoffs"_test = [] {
+            const auto network = window_config({ 7, 20 }, 21);
+            const auto &initial = network.shelley_genesis_hash;
+            const auto updated = vrf_nonce_accumulate(initial, vrf_nonce_value(vrf_result {}));
+            const auto check = [&](ledger::shelley::vrf_state &state, const uint64_t era, const uint64_t cutoff) {
+                expect_equal(state.max_epoch_slot(), cutoff);
+                for (const auto slot: { cutoff - 1, cutoff, cutoff + 1 }) {
+                    state.clear();
+                    state.process_updates({ { .slot=slot, .era=era } });
+                    state.finish_epoch({});
+                    expect_equal(state.nonce_epoch(), slot < cutoff ? updated : initial);
+                }
+            };
+            ledger::babbage::vrf_state babbage { ledger::shelley::vrf_state { network } };
+            check(babbage, 6, 820);
+            ledger::conway::vrf_state conway { std::move(babbage) };
+            check(conway, 7, 760);
+        };
         "embedded and legacy Shelley genesis injections agree"_test = [] {
             auto files = dijkstra_config_files();
             auto genesis = files.at("shelley-genesis").json();

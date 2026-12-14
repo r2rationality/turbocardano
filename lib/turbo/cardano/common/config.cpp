@@ -8,6 +8,7 @@
 #include <turbo/base64.hpp>
 #include <turbo/cardano/common/config.hpp>
 #include <turbo/cbor/encoder.hpp>
+#include <turbo/math/big-int.hpp>
 #include <turbo/plutus/costs-config.hpp>
 
 namespace turbo::cardano {
@@ -531,14 +532,17 @@ namespace turbo::cardano {
             shelley_active_slots = static_cast<double>(shelley_active_slots_coeff);
             shelley_security_param = json::value_to<uint64_t>(shelley.at("securityParam"));
             shelley_epoch_blocks = static_cast<uint64_t>(shelley_active_slots * shelley_epoch_length);
-            shelley_rewards_ready_slot = shelley_epoch_length
-                - static_cast<uint64_t>(std::ceil(2 * shelley_security_param / shelley_active_slots));
-            shelley_stability_window = static_cast<uint64_t>(
-                std::ceil(3 * shelley_security_param / shelley_active_slots));
-            shelley_randomness_stabilization_window = static_cast<uint64_t>(
-                std::ceil(4 * shelley_security_param / shelley_active_slots));
-            shelley_voting_deadline = static_cast<uint64_t>(
-                std::ceil(4 * shelley_security_param / shelley_active_slots));
+            const auto window = [this](const uint64_t factor) {
+                using boost::multiprecision::uint256_t;
+                const auto &f = shelley_active_slots_coeff;
+                const auto scaled = uint256_t { shelley_security_param } * factor * f.denominator;
+                const auto slots = (scaled + f.numerator - 1) / f.numerator;
+                return static_cast<uint64_t>(slots & std::numeric_limits<uint64_t>::max());
+            };
+            shelley_rewards_ready_slot = shelley_epoch_length - window(2);
+            shelley_stability_window = window(3);
+            shelley_randomness_stabilization_window = window(4);
+            shelley_voting_deadline = shelley_randomness_stabilization_window;
             shelley_chunks_per_epoch = shelley_epoch_length / byron_slots_per_chunk;
             shelley_delegates = config::_shelley_prep_delegates(shelley);
             shelley_protocol_params = _prep_shelley_protocol_params(shelley);
