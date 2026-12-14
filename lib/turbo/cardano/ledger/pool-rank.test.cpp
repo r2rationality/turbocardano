@@ -19,7 +19,34 @@ suite cardano_ledger_pool_rank_suite = [] {
         "leader_probability"_test = [] {
             expect_close(1.7347313e-05, leader_probability(0.05, 0.0033822777078451414, 0.9));
         };
+        "invalid leader probability parameters"_test = [] {
+            for (const double k: { 0.0, 1.1 })
+                expect(throws<error>([&] { leader_probability(k, 0.5, 0.5); }));
+            for (const double invalid: { -0.1, 1.1 }) {
+                expect(throws<error>([&] { leader_probability(0.5, invalid, 0.5); }));
+                expect(throws<error>([&] { leader_probability(0.5, 0.5, invalid); }));
+            }
+        };
+        "invalid likelihood parameters"_test = [] {
+            expect(throws<error>([] { likelihood(0, 0, 0.5, 0.5); }));
+            expect(throws<error>([] { likelihood(2, 1, 0.5, 0.5); }));
+            for (const double invalid: { -0.1, 1.1 }) {
+                expect(throws<error>([&] { likelihood(0, 1, invalid, 0.5); }));
+                expect(throws<error>([&] { likelihood(0, 1, 0.5, invalid); }));
+            }
+        };
+        "normalizing empty likelihoods"_test = [] {
+            likelihood_list lks {};
+            normalize(lks);
+            expect(lks.empty());
+        };
         "likelihoods"_test = [] {
+            "invalid prior size"_test = [] {
+                for (const size_t size: { 99, 101 }) {
+                    const likelihood_list prior(size, 0.0F);
+                    expect(throws<error>([&] { likelihoods(0, 1, 0.5, 0.5, 0.0, prior); }));
+                }
+            };
             "history is combined before normalization"_test = [] {
                 likelihood_list prior(100, 0.0F);
                 prior[24] = 1.0F;
