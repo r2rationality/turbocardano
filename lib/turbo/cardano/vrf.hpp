@@ -19,6 +19,7 @@ namespace turbo::cardano {
     using vrf_nonce = byte_array<32>;
 
     extern vrf_nonce vrf_make_input(uint64_t slot, const buffer &nonce);
+    extern vrf_nonce vrf_make_seed(const buffer &uc_nonce, const vrf_nonce &input);
     extern vrf_nonce vrf_make_seed(const buffer &uc_nonce, uint64_t slot, const buffer &nonce);
     extern vrf_nonce vrf_extended_hash(const buffer &result, uint8_t extension);
     extern vrf_nonce vrf_nonce_value(const buffer &result);

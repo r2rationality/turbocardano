@@ -1365,17 +1365,16 @@ namespace turbo::validator {
                         && item.protocol_ver.major > active_protocol_ver.major + 1) [[unlikely]]
                     throw error{"block at slot {} advertises protocol version {} above the allowed major version {}",
                         item.slot, item.protocol_ver, active_protocol_ver.major + 1};
+                const auto vrf_input = cardano::vrf_make_input(item.slot, nonce_epoch);
                 if (item.era < 6) {
-                    const auto leader_input = cardano::vrf_make_seed(uc_leader, item.slot, nonce_epoch);
+                    const auto leader_input = cardano::vrf_make_seed(uc_leader, vrf_input);
                     if (!cardano::vrf03_verify(item.leader_result, item.vkey, item.leader_proof, leader_input)) [[unlikely]]
                         throw error{"leader VRF verification failed: epoch: {} slot {} era {}", epoch, item.slot, item.era};
-                    auto nonce_input = cardano::vrf_make_seed(uc_nonce, item.slot, nonce_epoch);
+                    const auto nonce_input = cardano::vrf_make_seed(uc_nonce, vrf_input);
                     if (!cardano::vrf03_verify(item.nonce_result, item.vkey, item.nonce_proof, nonce_input)) [[unlikely]]
                         throw error{"nonce VRF verification failed: epoch: {} slot {} era {}", epoch, item.slot, item.era};
-                } else {
-                    const auto vrf_input = cardano::vrf_make_input(item.slot, nonce_epoch);
-                    if (!cardano::vrf03_verify(item.leader_result, item.vkey, item.leader_proof, vrf_input)) [[unlikely]]
-                        throw error{"VRF verification failed: epoch: {} slot {} era {}", epoch, item.slot, item.era};
+                } else if (!cardano::vrf03_verify(item.leader_result, item.vkey, item.leader_proof, vrf_input)) [[unlikely]] {
+                    throw error{"VRF verification failed: epoch: {} slot {} era {}", epoch, item.slot, item.era};
                 }
                 const auto &genesis_delegs = decentralization.numerator
                     ? genesis_delegs_ptr->at(item.slot) : genesis_delegs_ptr->initial;

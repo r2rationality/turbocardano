@@ -7,6 +7,7 @@ extern "C" {
 #   include <vrf03/vrf.h>
 }
 #include <optional>
+#include <utility>
 #include <turbo/crypto/blake2b.hpp>
 #include <turbo/common/logger.hpp>
 #include <turbo/math/big-int.hpp>
@@ -21,14 +22,14 @@ namespace turbo::cardano {
         class fixed_34 {
             static const cpp_int &_resolution()
             {
-                static const cpp_int val { "10000000000000000000000000000000000" };
+                static const cpp_int val = boost::multiprecision::pow(cpp_int { 10 }, 34);
                 return val;
             }
 
-            static cpp_int _div(cpp_int num, const cpp_int &den)
+            static cpp_int _div(const cpp_int &num, const cpp_int &den)
             {
-                cpp_int quotient = num / den;
-                const cpp_int remainder = num % den;
+                cpp_int quotient, remainder;
+                boost::multiprecision::divide_qr(num, den, quotient, remainder);
                 if (remainder != 0 && ((remainder < 0) != (den < 0)))
                     --quotient;
                 return quotient;
@@ -67,9 +68,19 @@ namespace turbo::cardano {
                 return { _div(a.raw * b.raw, _resolution()) };
             }
 
+            friend fixed_34 operator*(const fixed_34 &a, const uint64_t b)
+            {
+                return { a.raw * b };
+            }
+
             friend fixed_34 operator/(const fixed_34 &a, const fixed_34 &b)
             {
                 return { _div(a.raw * _resolution(), b.raw) };
+            }
+
+            friend fixed_34 operator/(const fixed_34 &a, const uint64_t b)
+            {
+                return { _div(a.raw, b) };
             }
 
             friend bool operator<(const fixed_34 &a, const fixed_34 &b)
@@ -111,22 +122,23 @@ namespace turbo::cardano {
             return _ipow_positive(base, static_cast<uint64_t>(exponent));
         }
 
+        const fixed_34 &_epsilon()
+        {
+            static const auto val = fixed_34::rational(1, boost::multiprecision::pow(cpp_int { 10 }, 24));
+            return val;
+        }
+
         const fixed_34 &_exp_one()
         {
             static const fixed_34 val = [] {
-                const auto one = fixed_34::integer(1);
-                const auto epsilon = fixed_34::rational(
-                    1, cpp_int { "1000000000000000000000000" });
-                auto last = one;
-                auto acc = one;
-                auto divisor = one;
+                const auto &epsilon = _epsilon();
+                auto term = fixed_34::integer(1);
+                auto acc = term;
                 for (size_t n = 1; n < 1000; ++n) {
-                    const auto next = last / divisor;
-                    if (next.abs() < epsilon)
+                    term = term / n;
+                    if (term.abs() < epsilon)
                         break;
-                    last = next;
-                    acc = acc + next;
-                    divisor = divisor + one;
+                    acc = acc + term;
                 }
                 return acc;
             }();
@@ -158,33 +170,27 @@ namespace turbo::cardano {
 
         fixed_34 _ln_cf(const fixed_34 &x)
         {
-            const auto zero = fixed_34::integer(0);
-            const auto one = fixed_34::integer(1);
-            const auto epsilon = fixed_34::rational(
-                1, cpp_int { "1000000000000000000000000" });
-            auto a_nm2 = one;
-            auto b_nm2 = zero;
-            auto a_nm1 = zero;
-            auto b_nm1 = one;
-            auto previous = zero;
-            bool have_previous = false;
-            for (size_t n = 0; n <= 1000; ++n) {
+            const auto &epsilon = _epsilon();
+            auto a_nm2 = fixed_34::integer(1);
+            fixed_34 b_nm2 {};
+            fixed_34 a_nm1 {};
+            auto b_nm1 = fixed_34::integer(1);
+            fixed_34 previous {};
+            for (size_t n = 0; ; ++n) {
                 const auto k = (n + 1) / 2;
-                const auto an = n ? fixed_34::integer(cpp_int { k * k }) * x : x;
-                const auto bn = fixed_34::integer(cpp_int { n + 1 });
-                const auto a_n = bn * a_nm1 + an * a_nm2;
-                const auto b_n = bn * b_nm1 + an * b_nm2;
-                const auto value = a_n / b_n;
-                if (n == 1000 || (have_previous && (previous - value).abs() < epsilon))
+                const auto an = n ? x * (k * k) : x;
+                const auto bn = n + 1;
+                auto a_n = a_nm1 * bn + an * a_nm2;
+                auto b_n = b_nm1 * bn + an * b_nm2;
+                auto value = a_n / b_n;
+                if (n == 1000 || (n != 0 && (previous - value).abs() < epsilon))
                     return value;
-                have_previous = true;
-                previous = value;
-                a_nm2 = a_nm1;
-                b_nm2 = b_nm1;
-                a_nm1 = a_n;
-                b_nm1 = b_n;
+                previous = std::move(value);
+                a_nm2 = std::move(a_nm1);
+                b_nm2 = std::move(b_nm1);
+                a_nm1 = std::move(a_n);
+                b_nm1 = std::move(b_n);
             }
-            throw error("unreachable fixed-point logarithm state");
         }
 
         fixed_34 _ln(const fixed_34 &x)
@@ -206,37 +212,29 @@ namespace turbo::cardano {
 
         const fixed_34 &_cached_active_slot_log(const rational_u64 &f)
         {
-            struct cache {
+            struct cache_entry {
                 rational_u64 coefficient;
                 fixed_34 log;
             };
-            thread_local std::optional<cache> cached {};
+            thread_local std::optional<cache_entry> cached {};
             if (!cached || cached->coefficient != f)
-                cached.emplace(cache { f, _active_slot_log(f) });
+                cached.emplace(cache_entry { f, _active_slot_log(f) });
             return cached->log;
         }
 
         bool _taylor_exp_below(const fixed_34 &reference, const fixed_34 &x)
         {
             // taylorExpCmp 3: only BELOW accepts; ABOVE and MaxReached reject.
-            const auto one = fixed_34::integer(1);
-            const auto bound = fixed_34::integer(3);
-            auto error = x;
-            auto approximation = one;
-            auto divisor = one;
+            auto approximation = fixed_34::integer(1);
+            auto term = x;
             for (size_t n = 0; n < 1000; ++n) {
-                const auto next_divisor = divisor + one;
-                const auto next = error;
-                const auto next_error = error * x / next_divisor;
-                const auto next_approximation = approximation + next;
-                const auto error_bound = (next_error * bound).abs();
-                if (reference >= next_approximation + error_bound)
+                approximation = approximation + term;
+                term = term * x / (n + 2);
+                const auto error_bound = (term * 3).abs();
+                if (reference >= approximation + error_bound)
                     return false;
-                if (reference < next_approximation - error_bound)
+                if (reference < approximation - error_bound)
                     return true;
-                error = next_error;
-                approximation = next_approximation;
-                divisor = next_divisor;
             }
             return false;
         }
@@ -254,30 +252,32 @@ namespace turbo::cardano {
         uint64_t be_slot = host_to_net<uint64_t>(slot);
         static_assert(8 == sizeof(be_slot), "uint64_t must be 8 bytes");
         memcpy(data.data(), &be_slot, sizeof(be_slot));
-        if (nonce.size() != 32) [[unlikely]] throw error{"nonce must be of 32 bytes but got {}!", nonce.size()};
+        if (nonce.size() != 32) [[unlikely]]
+            throw error{"nonce must be of 32 bytes but got {}!", nonce.size()};
         memcpy(data.data() + 8, nonce.data(), nonce.size());
         return crypto::blake2b::digest(data);
     }
 
+    vrf_nonce vrf_make_seed(const buffer &uc_nonce, const vrf_nonce &input)
+    {
+        if (uc_nonce.size() != input.size()) [[unlikely]]
+            throw error{"uc_nonce must be of {} bytes but got {}!", input.size(), uc_nonce.size()};
+        vrf_nonce seed;
+        for (size_t i = 0; i < seed.size(); ++i)
+            seed[i] = input[i] ^ uc_nonce[i];
+        return seed;
+    }
+
     vrf_nonce vrf_make_seed(const buffer &uc_nonce, uint64_t slot, const buffer &nonce)
     {
-        byte_array<8 + 32> data {};
-        uint64_t be_slot = host_to_net<uint64_t>(slot);
-        static_assert(8 == sizeof(be_slot), "uint64_t must be 8 bytes");
-        memcpy(data.data(), &be_slot, sizeof(be_slot));
-        if (nonce.size() != 32) [[unlikely]] throw error{"nonce must be of 32 bytes but got {}!", nonce.size()};
-        memcpy(data.data() + 8, nonce.data(), nonce.size());
-        vrf_nonce seed_tmp = crypto::blake2b::digest(data);
-        if (uc_nonce.size() != seed_tmp.size()) [[unlikely]] throw error{"uc_nonce must be of {} bytes but got {}!", seed_tmp.size(), uc_nonce.size()};
-        for (size_t i = 0; i < seed_tmp.size(); ++i)
-            seed_tmp[i] ^= uc_nonce[i];
-        return seed_tmp;
+        return vrf_make_seed(uc_nonce, vrf_make_input(slot, nonce));
     }
 
     vrf_nonce vrf_extended_hash(const buffer &result, uint8_t extension)
     {
         byte_array<65> data;
-        if (result.size() != 64) [[unlikely]] throw error{"result must be 64 bytes but got {}!", result.size()};
+        if (result.size() != 64) [[unlikely]]
+            throw error{"result must be 64 bytes but got {}!", result.size()};
         data[0] = extension;
         memcpy(data.data() + 1, result.data(), result.size());
         return crypto::blake2b::digest(data);
@@ -295,18 +295,17 @@ namespace turbo::cardano {
 
     static cpp_int vrf_leader_value_nat(const buffer &data)
     {
-        cpp_int leader_val {};
-        for (size_t i = 0; i < data.size(); ++i) {
-            leader_val <<= 8;
-            leader_val += *static_cast<const uint8_t*>(data.data() + i);
-        }
+        cpp_int leader_val;
+        boost::multiprecision::import_bits(leader_val, data.begin(), data.end(), 8, true);
         return leader_val;
     }
 
     void vrf_nonce_accumulate(const std::span<uint8_t> &output, const buffer &nonce_prev, const buffer &nonce_new)
     {
-        if (nonce_prev.size() != 32) [[unlikely]] throw error{"prev_nonce must be of 32 bytes but got {}!", nonce_prev.size()};
-        if (nonce_new.size() != 32) [[unlikely]] throw error{"new_nonce must be of 32 bytes but got {}!", nonce_new.size()};
+        if (nonce_prev.size() != 32) [[unlikely]]
+            throw error{"prev_nonce must be of 32 bytes but got {}!", nonce_prev.size()};
+        if (nonce_new.size() != 32) [[unlikely]]
+            throw error{"new_nonce must be of 32 bytes but got {}!", nonce_new.size()};
         byte_array<64> data;
         static_assert(sizeof(data) == 32 + 32);
         memcpy(data.data(), nonce_prev.data(), nonce_prev.size());
@@ -330,10 +329,8 @@ namespace turbo::cardano {
         if (proof.size() != sizeof(vrf_proof)) [[unlikely]]
             throw error{"proof must be {} bytes but got {}!", sizeof(vrf_proof), proof.size()};
         vrf_result res;
-        bool ok = crypto_vrf_ietfdraft03_verify(res.data(), vkey.data(), proof.data(), msg.data(), msg.size()) == 0;
-        if (ok)
-            ok = memcmp(res.data(), exp_res.data(), res.size()) == 0;
-        return ok;
+        return crypto_vrf_ietfdraft03_verify(res.data(), vkey.data(), proof.data(), msg.data(), msg.size()) == 0
+            && memcmp(res.data(), exp_res.data(), res.size()) == 0;
     }
 
     void vrf03_prove(const write_buffer &proof, const write_buffer &result, const buffer &sk, const buffer &msg)
@@ -410,17 +407,13 @@ namespace turbo::cardano {
         static const cpp_int max_nonce = cpp_int { 1 } << (8 * sizeof(vrf_nonce));
         const auto &max_val = result.size() == sizeof(vrf_result) ? max_result : max_nonce;
         const auto leader_val = vrf_leader_value_nat(result);
-        const cpp_int denominator = max_val - leader_val;
-        const auto reciprocal = denominator
-            ? fixed_34::rational(max_val, denominator)
-            : fixed_34::integer(max_val);
+        const auto reciprocal = fixed_34::rational(max_val, max_val - leader_val);
         const auto stake = fixed_34::rational(
             leader_stake_rel.numerator, leader_stake_rel.denominator);
         const auto x = -(stake * _cached_active_slot_log(f));
         const auto ok = _taylor_exp_below(reciprocal, x);
         if (!ok)
-            logger::debug("failed leadership eligibility check: leader value: {} relative stake: {}",
-                leader_val, leader_stake_rel);
+            logger::debug("failed leadership eligibility check: leader value: {} relative stake: {}", leader_val, leader_stake_rel);
         return ok;
     }
 }

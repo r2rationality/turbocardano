@@ -62,27 +62,23 @@ suite cardano_vrf_suite = [] {
             expect(vrf03_verify(result, vkey, proof, msg)) << "VRF verification failed";
         };
 
-        "verify-praos-leader-vrf"_test = [&] {
-            auto vkey = file::read("./data/vrf-vkey.bin"sv);
-            auto proof = file::read("./data/vrf-leader-proof.bin"sv);
-            auto result = file::read("./data/vrf-leader-result.bin"sv);
-        
-            uint64_t slot = 4492800;
-            auto uc_nonce = uint8_vector::from_hex("12dd0a6a7d0e222a97926da03adb5a7768d31cc7c5c2bd6828e14a7d25fa3a60");
-            auto epoch_nonce = uint8_vector::from_hex("1a3be38bcbb7911969283716ad7aa550250226b76a61fc51cc9a9a35d9276d81");
-            auto vrf_input = vrf_make_seed(uc_nonce, slot, epoch_nonce);
-            expect(vrf03_verify(result, vkey, proof, vrf_input)) << "leader VRF verification failed with input:" << vrf_input;
-        };
+        "TPraos leader and nonce proofs share the slot input"_test = [] {
+            const auto vkey = file::read("./data/vrf-vkey.bin"sv);
+            const auto epoch_nonce = vrf_nonce::from_hex("1a3be38bcbb7911969283716ad7aa550250226b76a61fc51cc9a9a35d9276d81");
+            const auto input = vrf_make_input(4'492'800, epoch_nonce);
 
-        "verify-praos-nonce-vrf"_test = [&] {
-            auto vkey = file::read("./data/vrf-vkey.bin"sv);
-            auto proof = file::read("./data/vrf-nonce-proof.bin"sv);
-            auto result = file::read("./data/vrf-nonce-result.bin"sv);
-            uint64_t slot = 4492800;
-            auto uc_nonce = uint8_vector::from_hex("81e47a19e6b29b0a65b9591762ce5143ed30d0261e5d24a3201752506b20f15c");
-            auto epoch_nonce = uint8_vector::from_hex("1a3be38bcbb7911969283716ad7aa550250226b76a61fc51cc9a9a35d9276d81");
-            auto vrf_input = vrf_make_seed(uc_nonce, slot, epoch_nonce);
-            expect(vrf03_verify(result, vkey, proof, vrf_input)) << "nonce VRF verification failed with input:" << vrf_input;
+            const auto uc_leader = vrf_nonce::from_hex("12dd0a6a7d0e222a97926da03adb5a7768d31cc7c5c2bd6828e14a7d25fa3a60");
+            const auto leader_proof = file::read("./data/vrf-leader-proof.bin"sv);
+            const auto leader_result = file::read("./data/vrf-leader-result.bin"sv);
+            const auto leader_input = vrf_make_seed(uc_leader, input);
+            expect(vrf03_verify(leader_result, vkey, leader_proof, leader_input));
+
+            const auto uc_nonce = vrf_nonce::from_hex("81e47a19e6b29b0a65b9591762ce5143ed30d0261e5d24a3201752506b20f15c");
+            const auto nonce_proof = file::read("./data/vrf-nonce-proof.bin"sv);
+            const auto nonce_result = file::read("./data/vrf-nonce-result.bin"sv);
+            const auto nonce_input = vrf_make_seed(uc_nonce, input);
+            expect(vrf03_verify(nonce_result, vkey, nonce_proof, nonce_input));
+            expect(!vrf03_verify(leader_result, vkey, nonce_proof, nonce_input));
         };
 
         "vrf-nonce-from-vrf-result"_test = [] {
