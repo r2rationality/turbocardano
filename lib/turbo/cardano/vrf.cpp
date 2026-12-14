@@ -306,7 +306,7 @@ namespace turbo::cardano {
     void vrf_nonce_accumulate(const std::span<uint8_t> &output, const buffer &nonce_prev, const buffer &nonce_new)
     {
         if (nonce_prev.size() != 32) [[unlikely]] throw error{"prev_nonce must be of 32 bytes but got {}!", nonce_prev.size()};
-        if (nonce_new.size() != 32) [[unlikely]] throw error{"prev_nonce must be of 32 bytes but got {}!", nonce_new.size()};
+        if (nonce_new.size() != 32) [[unlikely]] throw error{"new_nonce must be of 32 bytes but got {}!", nonce_new.size()};
         byte_array<64> data;
         static_assert(sizeof(data) == 32 + 32);
         memcpy(data.data(), nonce_prev.data(), nonce_prev.size());
@@ -341,7 +341,7 @@ namespace turbo::cardano {
         if (proof.size() != sizeof(vrf_proof)) [[unlikely]]
             throw error{"proof must be {} bytes but got {}!", sizeof(vrf_proof), proof.size()};
         if (result.size() != sizeof(vrf_result)) [[unlikely]]
-            throw error{"seed must be {} bytes but got {}!", sizeof(vrf_result), result.size()};
+            throw error{"result must be {} bytes but got {}!", sizeof(vrf_result), result.size()};
         if (sk.size() != sizeof(vrf_skey)) [[unlikely]]
             throw error{"skey must be {} bytes but got {}!", sizeof(vrf_skey), sk.size()};
         if (crypto_vrf_ietfdraft03_prove(proof.data(), sk.data(), msg.data(), msg.size()) != 0) [[unlikely]]

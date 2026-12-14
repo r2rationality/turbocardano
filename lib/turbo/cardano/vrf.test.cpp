@@ -230,16 +230,63 @@ suite cardano_vrf_suite = [] {
             expect(!vrf_leader_is_eligible(vrf_leader_value(result), { 1, 20 }, leader_stake_rel));
         };
 
-        "vrf keypair create, prove, verify"_test = [&] {
+        "vrf random keypair create, prove, verify"_test = [] {
             vrf_skey sk {};
             vrf_vkey vk {};
-            vrf_seed seed {};
-            vrf03_create_from_seed(sk, vk, seed);
-            vrf_result res {};
+            vrf03_create(sk, vk);
+            expect(vrf03_extract_vk(sk) == vk);
             vrf_proof proof {};
-            const std::string msg { "Hello, world!" };
-            vrf03_prove(proof, res, sk, msg);
-            expect(vrf03_verify(res, vk, proof, msg));
+            vrf_result result {};
+            constexpr auto msg = "Hello, world!"sv;
+            vrf03_prove(proof, result, sk, msg);
+            expect(vrf03_verify(result, vk, proof, msg));
+        };
+
+        "vrf nonce helpers reject invalid buffer sizes"_test = [] {
+            const vrf_nonce nonce {};
+            const byte_array<31> invalid {};
+            expect(throws<error>([&] { vrf_make_input(0, invalid); }));
+            expect(throws<error>([&] { vrf_make_seed(nonce, 0, invalid); }));
+            expect(throws<error>([&] { vrf_make_seed(invalid, 0, nonce); }));
+            expect(throws<error>([&] { vrf_leader_value(invalid); }));
+            expect(throws<error>([&] { vrf_nonce_accumulate(invalid, nonce); }));
+            expect(throws<error>([&] { vrf_nonce_accumulate(nonce, invalid); }));
+        };
+
+        "vrf03 seeded keypair and buffer size checks"_test = [] {
+            const vrf_seed seed {};
+            vrf_skey sk {};
+            vrf_vkey vk {};
+            vrf03_create_from_seed(sk, vk, seed);
+            vrf_proof proof {};
+            vrf_result result {};
+            const buffer msg { "test"sv };
+            vrf03_prove(proof, result, sk, msg);
+            expect(vrf03_verify(result, vk, proof, msg));
+
+            byte_array<81> invalid {};
+            expect(throws<error>([&] { vrf03_create(sk, invalid); }));
+            expect(throws<error>([&] { vrf03_create(invalid, vk); }));
+            expect(throws<error>([&] { vrf03_create_from_seed(sk, invalid, seed); }));
+            expect(throws<error>([&] { vrf03_create_from_seed(invalid, vk, seed); }));
+            expect(throws<error>([&] { vrf03_create_from_seed(sk, vk, invalid); }));
+            expect(throws<error>([&] { vrf03_extract_vk(invalid, sk); }));
+            expect(throws<error>([&] { vrf03_extract_vk(vk, invalid); }));
+
+            expect(throws<error>([&] { vrf03_prove(invalid, result, sk, msg); }));
+            expect(throws<error>([&] { vrf03_prove(proof, invalid, sk, msg); }));
+            expect(throws<error>([&] { vrf03_prove(proof, result, invalid, msg); }));
+            expect(throws<error>([&] { vrf03_verify(invalid, vk, proof, msg); }));
+            expect(throws<error>([&] { vrf03_verify(result, invalid, proof, msg); }));
+            expect(throws<error>([&] { vrf03_verify(result, vk, invalid, msg); }));
+        };
+
+        "vrf03 prove rejects a noncanonical embedded public key"_test = [] {
+            vrf_skey sk {};
+            sk.fill(0xFF);
+            vrf_proof proof {};
+            vrf_result result {};
+            expect(throws<error>([&] { vrf03_prove(proof, result, sk, "test"sv); }));
         };
     };
 };
