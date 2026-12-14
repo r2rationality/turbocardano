@@ -416,7 +416,7 @@ namespace turbo::cardano {
             : fixed_34::integer(max_val);
         const auto stake = fixed_34::rational(
             leader_stake_rel.numerator, leader_stake_rel.denominator);
-        const auto x = (-stake) * _cached_active_slot_log(f);
+        const auto x = -(stake * _cached_active_slot_log(f));
         const auto ok = _taylor_exp_below(reciprocal, x);
         if (!ok)
             logger::debug("failed leadership eligibility check: leader value: {} relative stake: {}",

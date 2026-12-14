@@ -182,6 +182,41 @@ suite cardano_vrf_suite = [] {
             expect(vrf_leader_is_eligible(maximum, { 1, 1 }, { 0, 1 }));
         };
 
+        "vrf leader-eligibility E34 boundaries (issue #4)"_test = [] {
+            const auto check_boundary = [](auto value) {
+                --value.back();
+                expect(vrf_leader_is_eligible(value, { 1, 20 }, { 1, 3 }));
+                ++value.back();
+                expect(vrf_leader_is_eligible(value, { 1, 20 }, { 1, 3 }));
+                ++value.back();
+                expect(!vrf_leader_is_eligible(value, { 1, 20 }, { 1, 3 }));
+            };
+            check_boundary(vrf_nonce::from_hex(
+                "0456fe89bc8fa7b1e220245f323af4eed3749ba0dfa29707cf1d8cba3ad6a12e"));
+            const auto first_ineligible = vrf_nonce::from_hex(
+                "000037ec9af9e2cee8a4f377cb2a6c92baded236627b02a5f66ca730844abea1");
+            expect(!vrf_leader_is_eligible(first_ineligible, { 1, 100'000 }, { 1, 3 }));
+            check_boundary(vrf_result::from_hex(
+                "0456fe89bc8fa7b1e220245f323af4eed3749ba0dfa29707cf1d8cba3ad6a12e"
+                "e5ad5ec35a05c6564246d01b04f94259d7283564022607b1efc8bad369c2bfbe"));
+        };
+
+        "vrf leader-eligibility with a high active-slot coefficient"_test = [] {
+            vrf_nonce value {};
+            value.front() = 0x80;
+            expect(vrf_leader_is_eligible(value, { 9, 10 }, { 1, 3 }));
+        };
+
+        "vrf leader-eligibility rejects invalid inputs"_test = [] {
+            const vrf_nonce value {};
+            expect(throws<error>([] { vrf_leader_is_eligible(byte_array<31> {}, { 1, 20 }, { 1, 3 }); }));
+            expect(throws<error>([&] { vrf_leader_is_eligible(value, { 1, 0 }, { 1, 3 }); }));
+            expect(throws<error>([&] { vrf_leader_is_eligible(value, { 0, 1 }, { 1, 3 }); }));
+            expect(throws<error>([&] { vrf_leader_is_eligible(value, { 2, 1 }, { 1, 3 }); }));
+            expect(throws<error>([&] { vrf_leader_is_eligible(value, { 1, 1 }, { 0, 0 }); }));
+            expect(throws<error>([&] { vrf_leader_is_eligible(value, { 1, 20 }, { 2, 1 }); }));
+        };
+
         "vrf leader-eligibility-epoch"_test = [&] {
             const auto result = vrf_result::from_hex("288899B5EB24C0D3F7A81EB60549B6EA8461320B6FBF369831D11864EFD3DFD7A6198A7A2C9DE8F85307FA83A8F6ECC51A3DFFBB6510480D96D0C149781C0463");
             expect_equal(64, result.size());
