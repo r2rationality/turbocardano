@@ -28,7 +28,7 @@ jobs:
       CI_CBOR_CONTAINER: turbocardano-cbor-${{ github.run_id }}-${{ github.run_attempt }}
       CI_PLUTUS_CONTAINER: turbocardano-plutus-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
 
@@ -76,7 +76,7 @@ jobs:
       - name: Check out latest Conway dataset
         id: dataset_checkout
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: r2rationality/cardano-cbor-dataset
           path: cbor-dataset
@@ -138,7 +138,7 @@ jobs:
       - name: Check out Plutus dataset
         id: plutus_checkout
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: r2rationality/cardano-plutus-dataset
           path: plutus-dataset
