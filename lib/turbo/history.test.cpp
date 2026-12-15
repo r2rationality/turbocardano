@@ -13,14 +13,12 @@ using namespace turbo;
 
 suite history_suite = [] {
     "history"_test = [] {
-        static const std::string src_dir { turbo::storage::sample_registry_path() };
-        const file::tmp_directory directory { "history-indexed-fixture" };
-        const auto &data_dir = directory.path();
-        "simple reconstruction"_test = [&] {
-            chunk_registry src_cr { src_dir, chunk_registry_settings_t { .mode=chunk_registry::mode::store } };
-            indexer::create_indexed_fixture(src_cr, data_dir);
-            chunk_registry idxr { data_dir, chunk_registry_settings_t { .mode=chunk_registry::mode::index } };
-            
+        "simple reconstruction"_test = [] {
+            const auto dir = storage::test_directory("history-indexed-fixture");
+            scheduler sched { 4 };
+            file_remover remover;
+            auto idxr = indexer::create_indexed_fixture(dir.path(), sched, remover);
+
             reconstructor r { idxr };
             const auto &b1 = r.find_block(648087);
             const auto &b2 = r.find_block(648088);

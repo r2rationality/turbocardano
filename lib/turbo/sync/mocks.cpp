@@ -20,21 +20,20 @@ namespace turbo::sync {
 
     mock_chain gen_chain(const mock_chain_config &mock_cfg)
     {
-        const auto seed1 = crypto::blake2b::digest<crypto::ed25519::seed>(std::string_view { "1" });
-        const auto sk1 = crypto::ed25519::create_sk_from_seed(seed1);
-        const auto vrf_sk1 = vrf03_create_sk_from_seed(seed1);
-        const auto seed2 = crypto::blake2b::digest<crypto::ed25519::seed>(std::string_view { "2" });
-        const auto sk2 = crypto::ed25519::create_sk_from_seed(seed2);
-        const auto vrf_sk2 = vrf03_create_sk_from_seed(seed1);
+        static const auto seed1 = crypto::blake2b::digest<crypto::ed25519::seed>(std::string_view { "1" });
+        static const auto sk1 = crypto::ed25519::create_sk_from_seed(seed1);
+        static const auto vrf_sk1 = vrf03_create_sk_from_seed(seed1);
+        static const auto seed2 = crypto::blake2b::digest<crypto::ed25519::seed>(std::string_view { "2" });
+        static const auto sk2 = crypto::ed25519::create_sk_from_seed(seed2);
+        static const auto vrf_sk2 = vrf03_create_sk_from_seed(seed1);
 
-        configs_mock::map_type cfg { mock_cfg.cfg };
-        {
+        static const auto default_genesis = [] {
+            configs_mock::map_type genesis;
             auto byron_genesis = json::load("./etc/mainnet/byron-genesis.json").as_object();
             byron_genesis.insert_or_assign("startTime", 1506203091);
             byron_genesis.insert_or_assign("avvmDistr", json::object {});
-            cfg.emplace("byron-genesis", std::move(byron_genesis));
-        }
-        {
+            genesis.emplace("byron-genesis", std::move(byron_genesis));
+
             auto shelley_genesis = json::load("./etc/mainnet/shelley-genesis.json").as_object();
             shelley_genesis.insert_or_assign("activeSlotsCoeff", 1.0);
             shelley_genesis.insert_or_assign("genDelegs", json::object {
@@ -47,10 +46,15 @@ namespace turbo::sync {
                     { "vrf", fmt::format("{}", crypto::blake2b::digest<vrf_vkey>(vrf03_extract_vk(vrf_sk2))) }
                 } }
             });
-            cfg.emplace("shelley-genesis", std::move(shelley_genesis));
-        }
-        cfg.emplace("alonzo-genesis", json::load("./etc/mainnet/alonzo-genesis.json").as_object());
-        cfg.emplace("conway-genesis", json::load("./etc/mainnet/conway-genesis.json").as_object());
+            genesis.emplace("shelley-genesis", std::move(shelley_genesis));
+            genesis.emplace("alonzo-genesis", json::load("./etc/mainnet/alonzo-genesis.json").as_object());
+            genesis.emplace("conway-genesis", json::load("./etc/mainnet/conway-genesis.json").as_object());
+            return genesis;
+        }();
+
+        auto cfg = mock_cfg.cfg;
+        for (const auto &[name, value]: default_genesis)
+            cfg.try_emplace(name, value);
         cfg.emplace("config", json::object {
             { "ByronGenesisFile", "byron-genesis" },
             { "ByronGenesisHash", fmt::format("{}", crypto::blake2b::digest<block_hash>(json::serialize_canon(cfg.at("byron-genesis").json()))) },

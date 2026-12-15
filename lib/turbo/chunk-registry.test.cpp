@@ -476,26 +476,33 @@ suite chunk_registry_suite = [] {
                 { damage_t::temporary_index, "temporary index metadata" },
                 { damage_t::restore_state, "unfinished metadata restoration" }
             };
+            scheduler sched { 4 };
+            const auto baseline = storage::test_directory("chunk-registry-open-policy-baseline");
+            std::filesystem::path chunk_file, snapshot_file;
+            std::string slice_id;
+            {
+                file_remover remover;
+                chunk_registry cr { baseline.path(), chunk_registry_settings_t { .ccfg=chain.cardano_cfg, .fr=remover, .sched=sched } };
+                cr.accept_anything_or_throw({}, *chain.tip, [&] { cr.add_buffer(0, chain.data); });
+                cr.save_state();
+                chunk_file = std::filesystem::relative(cr.full_path(cr.chunks().begin()->second.rel_path()), cr.data_dir());
+                slice_id = cr.indexer().slices().front().slice_id;
+                snapshot_file = std::filesystem::path { "validate" }
+                    / fmt::format("ledger-{:013}.bin", cr.validator().snapshots().rbegin()->end_offset);
+            }
             for (const auto mode: { chunk_registry::mode::store, chunk_registry::mode::index }) {
                 for (const auto &[damage, name]: cases) {
                     const auto context = fmt::format("{}: {}", mode == chunk_registry::mode::store ? "store" : "index", name);
-                    const file::tmp_directory dir { "chunk-registry-open-policy" };
+                    const auto dir = storage::test_directory("chunk-registry-open-policy");
+                    const auto root = std::filesystem::canonical(dir.path());
+                    std::filesystem::copy(baseline.path(), root, std::filesystem::copy_options::recursive);
                     file_remover remover;
-                    const chunk_registry_settings_t writer { .ccfg=chain.cardano_cfg, .fr=remover };
-                    const chunk_registry_settings_t reader { .mode=mode, .ccfg=chain.cardano_cfg, .fr=remover };
-                    std::string chunk_path;
-                    std::string index_path;
-                    std::string snapshot_path;
+                    const chunk_registry_settings_t writer { .ccfg=chain.cardano_cfg, .fr=remover, .sched=sched };
+                    const chunk_registry_settings_t reader { .mode=mode, .ccfg=chain.cardano_cfg, .fr=remover, .sched=sched };
+                    const auto chunk_path = (root / chunk_file).string();
+                    const auto index_path = index::indexer_base::reader_path((root / "index").string(), "tx", slice_id);
+                    const auto snapshot_path = (root / snapshot_file).string();
                     std::string unnecessary_path;
-                    {
-                        chunk_registry cr { dir.path(), writer };
-                        cr.accept_anything_or_throw({}, *chain.tip, [&] { cr.add_buffer(0, chain.data); });
-                        cr.save_state();
-                        chunk_path = cr.full_path(cr.chunks().begin()->second.rel_path());
-                        index_path = cr.indexer().reader_paths("tx").front();
-                        snapshot_path = (std::filesystem::canonical(dir.path() + "/validate")
-                            / fmt::format("ledger-{:013}.bin", cr.validator().snapshots().rbegin()->end_offset)).string();
-                    }
                     const auto state_path = dir.path() + "/compressed/state.bin";
                     switch (damage) {
                         case damage_t::temporary:

@@ -9,6 +9,7 @@
 #include <turbo/chunk-registry.hpp>
 #include <turbo/common/test.hpp>
 #include <turbo/index/tx.hpp>
+#include <turbo/storage/test.hpp>
 #include <turbo/sync/mocks.hpp>
 
 namespace {
@@ -1102,47 +1103,54 @@ suite validator_suite = [] {
         };
         "startup reconciles snapshots and indexes"_test = [] {
             const auto chain = gen_chain({ .height=3 });
-            const file::tmp_directory baseline_dir { "validator-recovery-baseline" };
-            cardano::ledger::state expected_ledger { chain.cardano_cfg, scheduler::get(), cardano::ledger::state::init_mode::empty };
+            scheduler sched { 4 };
+            const auto baseline_dir = storage::test_directory("validator-recovery-baseline");
+            cardano::ledger::state expected_ledger { chain.cardano_cfg, sched, cardano::ledger::state::init_mode::empty };
             {
-                chunk_registry baseline { baseline_dir.path(), chunk_registry_settings_t { .ccfg=chain.cardano_cfg } };
+                file_remover remover;
+                chunk_registry baseline { baseline_dir.path() + "/reference", chunk_registry_settings_t {
+                    .ccfg=chain.cardano_cfg, .fr=remover, .sched=sched } };
                 baseline.accept_anything_or_throw({}, *chain.tip, [&] { baseline.add_buffer(0, chain.data); });
                 baseline.save_state();
                 baseline.validator().load_snapshot(expected_ledger, *baseline.validator().snapshots().rbegin());
             }
+            const auto transactions = [](const chunk_registry &cr) {
+                std::vector<std::string> result;
+                index::reader_multi<index::tx::item> reader { cr.indexer().reader_paths("tx") };
+                index::tx::item item;
+                while (reader.read(item))
+                    result.emplace_back(fmt::format("{}:{}:{}:{}", item.hash,
+                        static_cast<uint64_t>(item.offset), static_cast<uint64_t>(item.wit_rel_offset), static_cast<uint64_t>(item.invalid)));
+                return result;
+            };
+            const auto prepare = [&](const std::string &path, const bool save_latest) {
+                file_remover remover;
+                chunk_registry cr { path, chunk_registry_settings_t { .ccfg=chain.cardano_cfg, .fr=remover, .sched=sched } };
+                const auto first = chain.blocks.front()->blk.raw();
+                cr.accept_anything_or_throw({}, *chain.tip, [&] {
+                    cr.add_buffer(0, uint8_vector { first });
+                });
+                cr.save_state();
+                cr.accept_anything_or_throw(cr.tip(), *chain.tip, [&] {
+                    cr.add_buffer(first.size(), uint8_vector { static_cast<buffer>(chain.data).subbuf(first.size()) });
+                });
+                if (save_latest)
+                    cr.save_state();
+                return std::pair { path, transactions(cr) };
+            };
+            const auto saved_baseline = prepare(baseline_dir.path() + "/saved", true);
+            const auto ahead_baseline = prepare(baseline_dir.path() + "/ahead", false);
             for (const std::string_view damage: { "index ahead", "index behind", "missing index metadata",
                     "malformed index metadata", "invalid index entry", "missing ledger metadata",
                     "malformed ledger metadata", "invalid ledger entry", "missing latest snapshot",
                     "corrupt latest snapshot", "wrong snapshot branch", "legacy snapshot metadata" }) {
-                const file::tmp_directory dir { "validator-independent-recovery" };
+                const auto &[source, expected_transactions] = damage == "index ahead" ? ahead_baseline : saved_baseline;
+                const auto dir = storage::test_directory("validator-independent-recovery");
+                std::filesystem::copy(source, dir.path(), std::filesystem::copy_options::recursive);
                 file_remover remover;
-                const chunk_registry_settings_t settings { .ccfg=chain.cardano_cfg, .fr=remover };
+                const chunk_registry_settings_t settings { .ccfg=chain.cardano_cfg, .fr=remover, .sched=sched };
                 const auto index_path = dir.path() + "/index/state.json";
                 const auto ledger_path = dir.path() + "/validate/state.json";
-                std::vector<std::string> expected_transactions;
-                const auto transactions = [](const chunk_registry &cr) {
-                    std::vector<std::string> result;
-                    index::reader_multi<index::tx::item> reader { cr.indexer().reader_paths("tx") };
-                    index::tx::item item;
-                    while (reader.read(item))
-                        result.emplace_back(fmt::format("{}:{}:{}:{}", item.hash,
-                            static_cast<uint64_t>(item.offset), static_cast<uint64_t>(item.wit_rel_offset), static_cast<uint64_t>(item.invalid)));
-                    return result;
-                };
-                {
-                    chunk_registry cr { dir.path(), settings };
-                    const auto first = chain.blocks.front()->blk.raw();
-                    cr.accept_anything_or_throw({}, *chain.tip, [&] {
-                        cr.add_buffer(0, uint8_vector { first });
-                    });
-                    cr.save_state();
-                    cr.accept_anything_or_throw(cr.tip(), *chain.tip, [&] {
-                        cr.add_buffer(first.size(), uint8_vector { static_cast<buffer>(chain.data).subbuf(first.size()) });
-                    });
-                    if (damage != "index ahead")
-                        cr.save_state();
-                    expected_transactions = transactions(cr);
-                }
                 auto index_state = json::load(index_path).as_array();
                 auto ledger_state = json::load(ledger_path).as_array();
                 if (damage == "index behind") {
@@ -1183,7 +1191,7 @@ suite validator_suite = [] {
                     expect_equal(recovered.valid_end_offset(), chain.data.size(), damage);
                     // gen_chain emits Babbage blocks without protocol upgrades. Snapshot loading
                     // selects the era-specific state class, so compare two loaded snapshots.
-                    cardano::ledger::state saved { chain.cardano_cfg, scheduler::get(), cardano::ledger::state::init_mode::empty };
+                    cardano::ledger::state saved { chain.cardano_cfg, sched, cardano::ledger::state::init_mode::empty };
                     expect(fatal(!recovered.validator().snapshots().empty()));
                     recovered.validator().load_snapshot(saved, *recovered.validator().snapshots().rbegin());
                     expect(saved == expected_ledger) << damage;

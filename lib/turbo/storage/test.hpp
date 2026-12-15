@@ -6,17 +6,19 @@
 #include <turbo/zpp.hpp>
 
 namespace turbo::storage {
+    inline file::tmp_directory test_directory(const std::string_view prefix)
+    {
+        std::random_device random;
+        for (;;) {
+            const auto name = fmt::format("{}-{:08x}{:08x}", prefix, random(), random());
+            if (std::filesystem::create_directory(std::filesystem::temp_directory_path() / name))
+                return file::tmp_directory { name };
+        }
+    }
+
     inline const std::string &sample_registry_path()
     {
-        static const file::tmp_directory directory { [] {
-            std::random_device random;
-            for (;;) {
-                const auto name = fmt::format("chunk-registry-sample-{:08x}{:08x}", random(), random());
-                if (std::filesystem::create_directory(std::filesystem::temp_directory_path() / name)) {
-                    return name;
-                }
-            }
-        }() };
+        static const auto directory = test_directory("chunk-registry-sample");
         static const auto path = [&] {
             std::filesystem::copy(std::filesystem::path { install_path("data/chunk-registry") } / "compressed",
                 std::filesystem::path { directory.path() } / "compressed", std::filesystem::copy_options::recursive);

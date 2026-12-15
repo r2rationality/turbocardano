@@ -7,6 +7,7 @@
 #include <iterator>
 #include <turbo/cardano.hpp>
 #include <turbo/common/test.hpp>
+#include <turbo/storage/test.hpp>
 #include <turbo/sync/mocks.hpp>
 #include <turbo/sync/p2p.hpp>
 
@@ -38,7 +39,7 @@ namespace {
 suite sync_p2p_suite = [] {
     "sync::p2p"_test = [] {
         const std::string data_dir { "./tmp/test-sync-p2p" };
-        auto &ps = peer_selection_simple::get();
+        peer_selection_simple ps;
         mock_chain_config mock_cfg {};
         const auto good_chain = gen_chain(mock_cfg);
         const cardano::config ccfg { good_chain.cfg };
@@ -195,13 +196,16 @@ suite sync_p2p_suite = [] {
             initial_deep, initial_boundary, origin, repeated, unknown,
             replacement, interrupted, stopped, commit_requested, short_chain_origin, buffered
         };
-        const auto check_follow_rollback_mode = [&](const rollback_case scenario,
-            const validator::validation_mode validation, const std::source_location &loc) {
-            const auto context = fmt::format("rollback case from {}", loc);
-            const file::tmp_directory dir { "sync-p2p-rollback-limit" };
+        struct rollback_fixture {
+            cardano::config cfg;
+            uint8_vector prefix, suffix {};
+            std::vector<point3> points {};
+            parsed_block_list replacement {}, interrupted {}, buffered {};
+        };
+        const auto prepare_rollback = [&](const bool short_chain) {
             auto shelley = good_chain.cfg.at("shelley-genesis").json();
-            shelley["securityParam"] = scenario == rollback_case::short_chain_origin ? 9 : 2;
-            auto chain = gen_chain({ .cfg={{"shelley-genesis", config_json { std::move(shelley) }}} });
+            shelley["securityParam"] = short_chain ? 9 : 2;
+            auto chain = gen_chain({ .height=7, .cfg={{"shelley-genesis", config_json { std::move(shelley) }}} });
             const auto &cfg = chain.cardano_cfg;
             const auto as_point = [](const auto &block) {
                 return point3 { point2 { block->slot(), block->hash() }, block->height() };
@@ -215,44 +219,65 @@ suite sync_p2p_suite = [] {
                 producer.slot = slot;
                 return std::make_unique<parsed_block>(producer.cbor());
             };
-            chain.blocks.resize(7);
-            const auto anchor = as_point(chain.blocks.back()->blk);
-            const auto deep = as_point(chain.blocks.at(5)->blk);
+            rollback_fixture fixture { cfg, std::move(chain.data) };
+            fixture.points.reserve(chain.blocks.size() + 2);
+            for (const auto &block: chain.blocks)
+                fixture.points.emplace_back(as_point(block->blk));
+            const auto anchor = fixture.points.back();
             // Put both old suffix blocks outside the density window and in a
             // different logical chunk. A single early replacement is denser.
             const auto far_slot = anchor.slot + std::max(cfg.byron_slots_per_chunk, density_default_window) + 2;
-            chain.blocks.emplace_back(successor(anchor, far_slot));
-            chain.blocks.emplace_back(successor(as_point(chain.blocks.back()->blk), far_slot + 2));
-            const auto original_tip = as_point(chain.blocks.back()->blk);
-            uint8_vector prefix, suffix;
-            for (size_t i = 0; i < chain.blocks.size(); ++i)
-                (i < 7 ? prefix : suffix) << chain.blocks[i]->blk.raw();
-            const auto seed_registry = [&](chunk_registry &cr) {
-                cr.accept_anything_or_throw({}, progress_point { original_tip.slot }, [&] {
-                    cr.add_buffer(0, prefix);
-                    cr.add_buffer(prefix.size(), suffix);
-                });
-                expect(cr.chunks().size() > 1) << context;
-            };
-            const bool replacement_attempt = scenario == rollback_case::replacement || scenario == rollback_case::interrupted
-                || scenario == rollback_case::stopped || scenario == rollback_case::commit_requested;
-            parsed_block_list fork;
-            if (replacement_attempt || scenario == rollback_case::buffered) {
-                auto previous = scenario == rollback_case::buffered ? original_tip : anchor;
+            for (const auto slot: { far_slot, far_slot + 2 }) {
+                const auto block = successor(fixture.points.back(), slot);
+                fixture.suffix << block->blk.raw();
+                fixture.points.emplace_back(as_point(block->blk));
+            }
+            const auto make_fork = [&](const rollback_case scenario) {
+                parsed_block_list fork;
+                auto previous = scenario == rollback_case::buffered ? fixture.points.back() : anchor;
                 for (size_t i = 0; i < 4; ++i) {
                     const auto slot = scenario == rollback_case::replacement && i == 3 ? far_slot + 4 : previous.slot + 2;
                     fork.emplace_back(successor(previous, slot));
                     previous = as_point(fork.back()->blk);
                 }
+                return fork;
+            };
+            if (!short_chain) {
+                fixture.replacement = make_fork(rollback_case::replacement);
+                fixture.interrupted = make_fork(rollback_case::interrupted);
+                fixture.buffered = make_fork(rollback_case::buffered);
             }
+            return fixture;
+        };
+        scheduler rollback_sched { 4 };
+        const auto check_follow_rollback_mode = [&](const rollback_fixture &fixture, const rollback_case scenario,
+            const validator::validation_mode validation, const std::source_location &loc) {
+            const auto context = fmt::format("rollback case from {}", loc);
+            const auto dir = storage::test_directory("sync-p2p-rollback-limit");
+            const auto &anchor = fixture.points[6];
+            const auto &deep = fixture.points[5];
+            const auto &original_tip = fixture.points.back();
+            const auto seed_registry = [&](chunk_registry &cr) {
+                cr.accept_anything_or_throw({}, progress_point { original_tip.slot }, [&] {
+                    cr.add_buffer(0, fixture.prefix);
+                    cr.add_buffer(fixture.prefix.size(), fixture.suffix);
+                });
+                expect(cr.chunks().size() > 1) << context;
+            };
+            const bool replacement_attempt = scenario == rollback_case::replacement || scenario == rollback_case::interrupted
+                || scenario == rollback_case::stopped || scenario == rollback_case::commit_requested;
+            const parsed_block_list no_fork;
+            const auto &fork = scenario == rollback_case::buffered ? fixture.buffered
+                : scenario == rollback_case::replacement ? fixture.replacement
+                : replacement_attempt ? fixture.interrupted : no_fork;
             if (scenario == rollback_case::interrupted) {
                 // Control: without the follower guard, this shorter prefix really
                 // is accepted. The interruption cases must not pass just because
                 // ordinary chain selection already rejects their candidate.
-                const file::tmp_directory control_dir { "sync-p2p-shorter-density-control" };
+                const auto control_dir = storage::test_directory("sync-p2p-shorter-density-control");
                 file_remover control_remover;
                 chunk_registry control { control_dir.path(), chunk_registry_settings_t {
-                    .validate_vrf=false, .continuous=true, .ccfg=cfg, .fr=control_remover } };
+                    .validate_vrf=false, .continuous=true, .ccfg=fixture.cfg, .fr=control_remover, .sched=rollback_sched } };
                 seed_registry(control);
                 const auto start = control.get_block_info(anchor).point();
                 const auto failure = control.accept_progress(start, progress_point { fork.front()->blk->slot() }, [&] {
@@ -275,9 +300,8 @@ suite sync_p2p_suite = [] {
                 size_t updates = 0, fetches = 0, connections = 0, commits = 0;
             } state { scenario, fork, context, anchor, deep };
             const size_t shared = scenario == rollback_case::initial_deep ? 6
-                : scenario == rollback_case::initial_boundary ? 7 : chain.blocks.size();
-            for (size_t i = 0; i < shared; ++i)
-                state.peer_points.emplace_back(as_point(chain.blocks[i]->blk));
+                : scenario == rollback_case::initial_boundary ? 7 : fixture.points.size();
+            state.peer_points.assign(fixture.points.begin(), fixture.points.begin() + shared);
             struct rollback_client: client {
                 follow_state &state;
                 std::function<void()> pending;
@@ -402,10 +426,11 @@ suite sync_p2p_suite = [] {
                 }
             } manager { state };
             file_remover remover;
+            const chunk_registry_settings_t settings {
+                .validate_vrf=false, .continuous=true, .ccfg=fixture.cfg, .fr=remover, .sched=rollback_sched, .validation=validation };
             optional_point expected;
             {
-                chunk_registry cr { dir.path(), chunk_registry_settings_t {
-                    .validate_vrf=false, .continuous=true, .ccfg=cfg, .fr=remover, .validation=validation } };
+                chunk_registry cr { dir.path(), settings };
                 seed_registry(cr);
                 state.selected = cr.tip();
                 state.cr = &cr;
@@ -450,16 +475,20 @@ suite sync_p2p_suite = [] {
                 expected = cr.tip();
             }
             if (replacement_attempt) {
-                chunk_registry reopened { dir.path(), chunk_registry_settings_t {
-                    .validate_vrf=false, .continuous=true, .ccfg=cfg, .fr=remover, .validation=validation } };
+                chunk_registry reopened { dir.path(), settings };
                 expect(reopened.tip() == expected) << context;
                 expect_equal(reopened.valid_end_offset(), reopened.num_bytes(), context);
             }
         };
+        std::optional<rollback_fixture> regular, short_chain;
         const auto check_follow_rollback = [&](const rollback_case scenario,
             const std::source_location &loc=std::source_location::current()) {
+            const bool is_short = scenario == rollback_case::short_chain_origin;
+            auto &fixture = is_short ? short_chain : regular;
+            if (!fixture)
+                fixture.emplace(prepare_rollback(is_short));
             for (const auto validation: { validator::validation_mode::full, validator::validation_mode::turbo })
-                check_follow_rollback_mode(scenario, validation, loc);
+                check_follow_rollback_mode(*fixture, scenario, validation, loc);
         };
         "following bounds initial intersection queries by k blocks"_test = [&] {
             check_follow_rollback(rollback_case::initial_deep);

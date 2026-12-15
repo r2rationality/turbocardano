@@ -16,33 +16,27 @@ using namespace turbo::indexer;
 
 suite indexer_suite = [] {
     "indexer"_test = [] {
-        static const std::string src_dir { turbo::storage::sample_registry_path() };
-        static const std::string data_dir { "./tmp/indexer" };
+        scheduler sched { 4 };
         "create"_test = [&] {
-            std::filesystem::remove_all(data_dir);
-            {
-                chunk_registry src_cr { src_dir, chunk_registry_settings_t { .mode=chunk_registry::mode::store } };
-                create_indexed_fixture(src_cr, data_dir);
+            const auto dir = storage::test_directory("indexer-create");
+            file_remover remover;
+            auto idxr = create_indexed_fixture(dir.path(), sched, remover);
+            index::reader_multi<index::txo_use::item> reader { idxr.indexer().reader_paths("txo-use") };
+            index::txo_use::item i {};
+            size_t read_count = 0;
+            while (reader.read(i)) {
+                ++read_count;
             }
-            {
-                chunk_registry idxr { data_dir, chunk_registry_settings_t { .mode=chunk_registry::mode::index } };
-                index::reader_multi<index::txo_use::item> reader { idxr.indexer().reader_paths("txo-use") };
-                index::txo_use::item i {};
-                size_t read_count = 0;
-                while (reader.read(i)) {
-                    ++read_count;
-                }
-                expect(read_count == 244'802ULL) << read_count;
-                expect(read_count == reader.size());
-            }
+            expect(read_count == 244'802ULL) << read_count;
+            expect(read_count == reader.size());
         };
-        "retained slices survive rollback and reuse of their paths"_test = [] {
+        "retained slices survive rollback and reuse of their paths"_test = [&] {
             const auto chain = sync::gen_chain({ .height=1 });
             for (const bool existing: { false, true }) {
                 const auto context = existing ? "restored slice" : "retried slice";
-                const file::tmp_directory dir { "indexer-retained-slices" };
+                const auto dir = storage::test_directory("indexer-retained-slices");
                 file_remover remover;
-                const chunk_registry_settings_t settings { .ccfg=chain.cardano_cfg, .fr=remover };
+                const chunk_registry_settings_t settings { .ccfg=chain.cardano_cfg, .fr=remover, .sched=sched };
                 chunk_registry cr { dir.path(), settings };
                 const auto ingest = [&] {
                     cr.accept_anything_or_throw({}, *chain.tip, [&] { cr.add_buffer(0, chain.data); });
@@ -94,7 +88,7 @@ suite indexer_suite = [] {
                     expect(!remover.removable().contains(path)) << context;
                 }
                 chunk_registry reopened { dir.path(), chunk_registry_settings_t {
-                    .mode=chunk_registry::mode::index, .ccfg=chain.cardano_cfg, .fr=remover
+                    .mode=chunk_registry::mode::index, .ccfg=chain.cardano_cfg, .fr=remover, .sched=sched
                 } };
                 expect_equal(reopened.tip(), cr.tip(), context);
                 expect(reopened.indexer().reader_paths("tx") == live_paths) << context;
@@ -102,9 +96,10 @@ suite indexer_suite = [] {
         };
 
         "rollback"_test = [&] {
-            std::filesystem::remove_all(data_dir);
+            const auto dir = storage::test_directory("indexer-rollback");
+            file_remover remover;
             const auto chain = sync::gen_chain({ .height=3 });
-            chunk_registry idxr { data_dir, chunk_registry_settings_t { .ccfg=chain.cardano_cfg } };
+            chunk_registry idxr { dir.path(), chunk_registry_settings_t { .ccfg=chain.cardano_cfg, .fr=remover, .sched=sched } };
             idxr.accept_anything_or_throw({}, *chain.tip, [&] { idxr.add_buffer(0, chain.data); });
             const auto before_tip = idxr.tip();
             const cardano::point mid_point = idxr.find_block_by_offset(idxr.num_bytes() / 2).point();
