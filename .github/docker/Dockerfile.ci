@@ -10,7 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libboost-thread1.83-dev libboost-stacktrace1.83-dev \
     libbotan-3-dev libfmt-dev libsecp256k1-dev libsodium-dev \
     libspdlog-dev libssl-dev libzstd-dev \
-    clang-21 clang-tools-21 llvm-21 libclang-rt-21-dev libstdc++-15-dev \
+    clang-21 clang-tools-21 llvm-21 lld libclang-rt-21-dev libstdc++-15-dev \
     && rm -rf /var/lib/apt/lists/*
 
 RUN useradd --uid 10001 --create-home --shell /bin/bash --home-dir /home/dev dev \
@@ -32,6 +32,7 @@ RUN --mount=type=cache,id=turbocardano-clang-21,target=/ccache,uid=10001 \
     export CCACHE_DIR=/ccache CCACHE_STATSLOG="$PWD/build/cmake/ccache.log" \
     && cmake -B build/cmake -G Ninja -DCMAKE_BUILD_TYPE=Coverage \
         -DCMAKE_C_COMPILER=clang-21 -DCMAKE_CXX_COMPILER=clang++-21 \
+        -DCMAKE_LINKER_TYPE=LLD \
         -DCMAKE_C_COMPILER_LAUNCHER=ccache \
         -DCMAKE_CXX_COMPILER_LAUNCHER="ccache;sloppiness=pch_defines,time_macros" \
         -DCMAKE_CXX_FLAGS="-Xclang -fno-pch-timestamp" \

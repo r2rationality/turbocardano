@@ -42,13 +42,19 @@ jobs:
           buildkitd-config-inline: |
             [worker.oci]
               gc = true
+            [[worker.oci.gcpolicy]]
+              all = true
               maxUsedSpace = "20GB"
 
       - name: Build docker image
         id: build
+        env:
+          CI_CACHE_IMAGE: ${{ steps.buildx.outputs.name }}:ci-cache
         run: |
           docker buildx build --builder "${{ steps.buildx.outputs.name }}" --load \
             -t "$CI_TEST_IMAGE" -f .github/docker/Dockerfile.ci .
+          docker image rm "$CI_CACHE_IMAGE" 2>/dev/null || true
+          docker image tag "$CI_TEST_IMAGE" "$CI_CACHE_IMAGE"
 
       - name: Run unit tests
         id: tests
@@ -193,7 +199,7 @@ jobs:
         with:
           path: ./_site
 
-      - name: Delete the test containers and image
+      - name: Delete the test containers and per-run image tag
         if: always()
         run: |
           docker rm -f "$CI_UNITTEST_CONTAINER" "$CI_CBOR_CONTAINER" "$CI_PLUTUS_CONTAINER" 2>/dev/null || true
