@@ -10,6 +10,7 @@
 #include <turbo/plutus/script-validation.hpp>
 #include <turbo/plutus/term-builder.hpp>
 #include <turbo/util.hpp>
+#include <utfcpp/utf8.h>
 #include <array>
 #include <bit>
 
@@ -21,8 +22,8 @@ namespace turbo::plutus::flat {
 
     struct script::decoder {
         decoder(allocator &alloc, const buffer bytes, const bool cbor,
-                std::optional<script_validation> validation={}):
-            _alloc { alloc }, _validation { std::move(validation) }, _source_begin { bytes.data() },
+                std::optional<script_validation> validation={}, bls_literals bls=bls_literals::reject):
+            _alloc { alloc }, _validation { std::move(validation) }, _bls { bls }, _source_begin { bytes.data() },
             _bytes { cbor ? _extract_cbor_data(bytes) : bytes },
             _byte_next { _bytes.data() },
             _byte_end { _bytes.empty() ? _bytes.data() : _bytes.data() + _bytes.size() }
@@ -34,8 +35,12 @@ namespace turbo::plutus::flat {
             if (_bytes.empty()) [[unlikely]]
                 throw error("a flat script cannot be empty!");
             _ver = _decode_version();
-            return { _ver, mode == term_mode::optimized
-                ? _decode_term<term_mode::optimized>() : _decode_term<term_mode::generic>() };
+            auto program = mode == term_mode::optimized
+                ? _decode_term<term_mode::optimized>() : _decode_term<term_mode::generic>();
+            _consume_padding();
+            if (_byte_next != _byte_end) [[unlikely]]
+                throw error("trailing bytes after Flat program");
+            return { _ver, std::move(program) };
         }
     private:
         static constexpr size_t max_script_size = 1 << 16;
@@ -44,6 +49,7 @@ namespace turbo::plutus::flat {
 
         allocator &_alloc;
         std::optional<script_validation> _validation;
+        bls_literals _bls;
         const uint8_t *_source_begin;
         buffer _bytes;
         const uint8_t *_byte_next;
@@ -195,11 +201,11 @@ namespace turbo::plutus::flat {
 
         void _consume_padding()
         {
-            while (!_next_bit()) {
-                // do nothing
-            }
-            if (_next_bit_mask != 0x80) [[unlikely]]
-                throw error{"consume_padding: didn't finish on a byte boundary at bit {}!", _byte_pos()};
+            const auto mask = (_next_bit_mask << 1) - 1;
+            if (_byte_next == _byte_end || (*_byte_next & mask) != 1) [[unlikely]]
+                throw error{"invalid Flat padding at byte {}", _byte_pos()};
+            ++_byte_next;
+            _next_bit_mask = 0x80;
         }
 
         buffer _decode_bytestring()
@@ -234,14 +240,16 @@ namespace turbo::plutus::flat {
 
         str_type _decode_string()
         {
-            auto bytes = _decode_bytestring();
-            return { _alloc, std::string_view { reinterpret_cast<const char *>(bytes.data()), bytes.size() } };
+            const std::string_view text = _decode_bytestring();
+            if (utf8::find_invalid(text.begin(), text.end()) != text.end()) [[unlikely]]
+                throw error("invalid UTF-8 in Flat string");
+            return { _alloc, text };
         }
 
         data _decode_data()
         {
-            const auto bytes = _decode_bytestring();
-            return data::from_cbor(_alloc, bytes);
+            cbor::zero2::decoder dec { _decode_bytestring() };
+            return data::from_cbor(_alloc, dec.read());
         }
 
         bls12_381_g1_element _decode_bls_g1()
@@ -276,15 +284,15 @@ namespace turbo::plutus::flat {
                     nested.emplace_back(_decode_next_constant_type());
                     return { _alloc, container_tag, { std::move(nested) } };
                 }
-                case type_tag::pair: {
+                case type_tag::application: {
+                    if (_decode_next_type_tag() != type_tag::pair) [[unlikely]]
+                        throw error("expected pair after two Flat type applications");
                     constant_type::list_type nested { _alloc };
                     nested.reserve(2);
                     nested.emplace_back(_decode_next_constant_type());
                     nested.emplace_back(_decode_next_constant_type());
                     return { _alloc, type_tag::pair, { std::move(nested) } };
                 }
-                case type_tag::application:
-                    return _decode_type_application();
                 [[unlikely]] default:
                     throw error{"unsupported container type for an application: {}", container_tag};
             }
@@ -299,9 +307,12 @@ namespace turbo::plutus::flat {
                 case type_tag::unit:
                 case type_tag::boolean:
                 case type_tag::data:
+                case type_tag::value:
+                    return { _alloc, typ };
                 case type_tag::bls12_381_g1_element:
                 case type_tag::bls12_381_g2_element:
-                case type_tag::value:
+                    if (_bls == bls_literals::reject) [[unlikely]]
+                        throw error{"unsupported Flat constant type: {}", typ};
                     return { _alloc, typ };
                 case type_tag::list:
                 case type_tag::array:
@@ -372,14 +383,12 @@ namespace turbo::plutus::flat {
 
         constant _decode_constant()
         {
-            if (!_next_bit()) [[unlikely]]
-                throw error{"no type is defined at byte: {}!", _byte_pos()};
-            auto typ = _decode_constant_type(static_cast<type_tag>(_decode_fixed_uint<4>()));
-            while (_next_bit())
-                static_cast<void>(_decode_fixed_uint<4>());
+            const auto typ = _decode_next_constant_type();
+            if (_next_bit()) [[unlikely]]
+                throw error{"surplus Flat type tag at byte {}", _byte_pos()};
             if (_validation)
                 _validation->check_constant(typ);
-            return _decode_constant_val(std::move(typ));
+            return _decode_constant_val(typ);
         }
 
         t_builtin _decode_builtin()
@@ -396,14 +405,10 @@ namespace turbo::plutus::flat {
 
         variable _decode_variable()
         {
-            // Bound De Bruijn indices are 1-based on the wire. Zero represents
-            // the single free-variable position immediately outside the term.
-            const auto rel_idx = static_cast<size_t>(_decode_varlen_uint64("variable index"));
-            if (rel_idx == 0)
-                return { _num_vars };
-            if (rel_idx <= _num_vars) [[likely]]
-                return { rel_idx - 1 };
-            throw turbo::error{"De Bruijn index is out of range: {} num_vars: {}", rel_idx, _num_vars};
+            const auto rel_idx = _decode_varlen_uint64("variable index");
+            if (rel_idx == 0 || rel_idx > _num_vars) [[unlikely]]
+                throw scope_error{"De Bruijn index is out of range: {} num_vars: {}", rel_idx, _num_vars};
+            return { static_cast<size_t>(rel_idx - 1) };
         }
 
         template<term_mode Mode>
@@ -520,8 +525,8 @@ namespace turbo::plutus::flat {
     }
 
     script::script(allocator &alloc, const buffer bytes, const cardano::script_type typ,
-            const uint64_t protocol_major, const bool cbor, const term_mode mode):
-        script { decoder { alloc, bytes, cbor, script_validation { typ, protocol_major } }.decode(mode) }
+            const uint64_t protocol_major, const bool cbor, const term_mode mode, const bls_literals bls):
+        script { decoder { alloc, bytes, cbor, script_validation { typ, protocol_major }, bls }.decode(mode) }
     {
     }
 

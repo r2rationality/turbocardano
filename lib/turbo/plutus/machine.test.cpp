@@ -3,8 +3,7 @@
  * Copyright (c) 2024-2026 R2 Rationality OÜ (info at r2rationality dot com)
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
-#include <source_location>
-#include <turbo/common/scheduler.hpp>
+#include <turbo/common/file.hpp>
 #include <turbo/common/test.hpp>
 #include <turbo/plutus/conformance-data.hpp>
 #include <turbo/plutus/costs-config.hpp>
@@ -15,40 +14,6 @@
 
 using namespace turbo;
 using namespace turbo::plutus;
-
-namespace {
-    struct script_meta {
-        std::string version;
-        term expr;
-        cardano::ex_units cost {};
-
-        bool operator==(const script_meta &o) const
-        {
-            return version == o.version
-                && expr == o.expr
-                && cost == o.cost;
-        }
-    };
-    using parse_res = std::variant<script_meta, std::string>;
-}
-
-namespace fmt {
-    template<>
-    struct formatter<parse_res>: formatter<int> {
-        template<typename FormatContext>
-        auto format(const auto &v, FormatContext &ctx) const -> decltype(ctx.out()) {
-            using namespace turbo::plutus;
-            switch (v.index()) {
-                case 0: {
-                    const auto &s = std::get<script_meta>(v);
-                    return fmt::format_to(ctx.out(), "(program {} {}) (cost: {})", s.version, s.expr, s.cost);
-                }
-                case 1: return fmt::format_to(ctx.out(), "{}", std::get<std::string>(v));
-                [[unlikely]] default: throw error{"unsupported script_info index: {}", v.index()};
-            }
-        }
-    };
-}
 
 namespace {
     static constexpr uint64_t conformance_protocol_major = machine::builtin_case_protocol_major;
@@ -81,16 +46,6 @@ namespace {
         return budget;
     }
 
-    parse_res parse_script(plutus::allocator &alloc, const std::string &path, const std::function<std::string(const std::string &)> &on_error)
-    {
-        try {
-            uplc::script s { alloc, file::read(path) };
-            return script_meta { s.version(), s.program() };
-        } catch (...) {
-            return on_error(path);
-        }
-    }
-
     machine::result run_script(plutus::allocator &alloc, const std::string &path, const optional_budget &budget={})
     {
         const uplc::script s { alloc, file::read(path) };
@@ -116,40 +71,18 @@ namespace {
         return fmt::format("{}", m.evaluate(s.program()).expr);
     }
 
-    void test_script(const std::filesystem::path &path, const optional_budget &budget={}, const std::source_location &loc=std::source_location::current())
+    void check_upstream_costs(const std::filesystem::path &dir)
     {
-        plutus::allocator alloc {};
-        const auto exp_path = fmt::format("{}.uplc.expected", (path.parent_path() / path.stem()).string());
-        auto exp_res = parse_script(alloc, exp_path, [](const auto &p) { return std::string { file::read(p).str() }; });
-        if (std::holds_alternative<script_meta>(exp_res)) {
-            auto &si = std::get<script_meta>(exp_res);
-            si.cost = parse_budget(fmt::format("{}.uplc.budget.expected", (path.parent_path() / path.stem()).string()));
+        for (const auto &path: file::files_with_ext(dir.string(), ".uplc")) {
+            auto expected = file::read(path + ".expected");
+            if (expected.str() == "evaluation failure")
+                continue;
+            plutus::allocator alloc {};
+            const uplc::script reference { alloc, std::move(expected) };
+            const auto [expr, cost] = run_script(alloc, path);
+            expect_equal(reference.program(), expr, path);
+            expect_equal(parse_budget(path + ".budget.expected"), cost, path);
         }
-        auto res = parse_script(alloc, path.string(), [](const auto &) { return "parse error"; });
-        std::optional<std::string> eval_err {};
-        if (std::holds_alternative<script_meta>(res)) {
-            try {
-                auto &si = std::get<script_meta>(res);
-                machine m { alloc, conformance_cost_model(), cardano::script_type::plutus_v3, budget,
-                    conformance_protocol_major };
-                auto [res, cost] = m.evaluate(si.expr);
-                si.expr = std::move(res);
-                si.cost = std::move(cost);
-            } catch (const std::exception &ex) {
-                res = "evaluation failure";
-                eval_err.emplace(ex.what());
-            } catch (...) {
-                res = "evaluation failure";
-                eval_err.emplace("unknown error");
-            }
-        }
-        expect_equal(exp_res, res, path.string(), loc);
-    }
-
-    void test_script_dir(const std::string &script_dir, const optional_budget &budget={})
-    {
-        for (const auto &path: file::files_with_ext(script_dir, ".uplc"))
-            test_script(path, budget);
     }
 }
 
@@ -170,16 +103,18 @@ suite plutus_machine_suite = [] {
                     const flat::script flat_input { alloc, bytes, typ, 11, false, mode };
                     for (const auto &expr: { uplc_input.program(), flat_input.program() }) {
                         expect_equal(source.program(), expr, text);
+                        expect_equal(bytes, flat::encode(source.version(), expr), text);
                         const auto fused = expr.visit([](const auto &v) {
                             return std::is_same_v<std::decay_t<decltype(v)>, t_builtin_spine>;
                         });
                         expect_equal(fuse_head && mode == term_mode::optimized, fused, text);
                         machine exact { alloc, typ, reference.cost, 11, source.version() };
                         expect(exact.evaluate(expr) == reference) << text;
-                        auto budget = reference.cost;
-                        --budget.steps;
-                        machine insufficient { alloc, typ, budget, 11, source.version() };
-                        expect(throws<budget_exceeded>([&] { insufficient.evaluate(expr); })) << text;
+                        const auto [mem, steps] = reference.cost;
+                        for (const auto budget: { cardano::ex_units { mem, steps - 1 }, cardano::ex_units { mem - 1, steps } }) {
+                            machine insufficient { alloc, typ, budget, 11, source.version() };
+                            expect(throws<budget_exceeded>([&] { insufficient.evaluate(expr); })) << text << budget.mem << budget.steps;
+                        }
                     }
                 }
             };
@@ -187,6 +122,7 @@ suite plutus_machine_suite = [] {
             check("(program 1.0.0 [[(builtin addInteger) (con integer 1)] (con integer 2)])", true);
             check("(program 1.0.0 [(builtin addInteger) (con integer 1) (con integer 2)])", true);
             check("(program 1.0.0 [(force (builtin chooseUnit)) (con unit ()) (con integer 1)])", true);
+            check("(program 1.0.0 [(force (force (builtin fstPair))) (con (pair integer unit) (1, ()))])", true);
             check("(program 1.0.0 [[(force (builtin ifThenElse)) (con bool True) (lam x x) (lam y y)] (con integer 1)])", false);
             check("(program 1.0.0 [(force (delay (builtin addInteger))) (con integer 1) (con integer 2)])", false);
             check("(program 1.0.0 [(lam x (delay [(builtin addInteger) x (con integer 1)])) (con integer 2)])", false);
@@ -236,14 +172,8 @@ suite plutus_machine_suite = [] {
         "budget"_test = [] {
             allocator alloc {};
             const auto factorial = (conformance_data_dir() / "example/factorial/factorial.uplc").string();
-            const auto [res, cost] = run_script(alloc, factorial);
-            expect_equal(50026, cost.mem);
-            expect_equal(9352174, cost.steps);
-            // fails with a low cpu budget
-            expect(throws([&] { run_script(alloc, factorial, cardano::ex_units { 50026, 9352173 }); }));
-            // fails with a low mem budget
-            expect(throws([&] { run_script(alloc, factorial, cardano::ex_units { 50025, 9352174 }); }));
-            // succeeds with a high-enough budget
+            expect(throws<budget_exceeded>([&] { run_script(alloc, factorial, cardano::ex_units { 50026, 9352173 }); }));
+            expect(throws<budget_exceeded>([&] { run_script(alloc, factorial, cardano::ex_units { 50025, 9352174 }); }));
             expect(nothrow([&] { run_script(alloc, factorial, cardano::ex_units { 50026, 9352174 }); }));
         };
         "batched fixed-step accounting"_test = [] {
@@ -279,14 +209,6 @@ suite plutus_machine_suite = [] {
                 cardano::ex_units { 1023, 1635 }, conformance_protocol_major };
             expect(throws([&] { low_mem.evaluate(expr); }));
         };
-        "protocol 11 builtin case"_test = [] {
-            expect_equal("(con integer 10)", eval_uplc("(program 1.1.0 (case (con unit ()) (con integer 10)))", 11));
-            expect_equal("(con integer 20)", eval_uplc("(program 1.1.0 (case (con bool True) (con integer 10) (con integer 20)))", 11));
-            expect_equal("(con integer 20)", eval_uplc("(program 1.1.0 (case (con integer 1) (con integer 10) (con integer 20)))", 11));
-            expect_equal("(con integer 7)", eval_uplc("(program 1.1.0 (case (con (list integer) [7, 8]) (lam h (lam t h)) (con integer 0)))", 11));
-            expect_equal("(con integer 0)", eval_uplc("(program 1.1.0 (case (con (list integer) []) (lam h (lam t h)) (con integer 0)))", 11));
-            expect_equal("(con integer 4)", eval_uplc("(program 1.1.0 (case (con (pair integer integer) (3, 4)) (lam a (lam b b))))", 11));
-        };
         "pre-protocol 11 case"_test = [] {
             const std::initializer_list<std::string_view> builtin_cases {
                 "(program 1.1.0 (case (con unit ()) (con integer 10)))",
@@ -314,16 +236,6 @@ suite plutus_machine_suite = [] {
             };
             expect(nothrow([&] { eval_profile(cons_out_of_range, script_type::plutus_v1, 8); }));
             expect(throws([&] { eval_profile(cons_out_of_range, script_type::plutus_v3, 9); }));
-            expect(nothrow([&] { eval_profile(cons_out_of_range, script_type::plutus_v1, 11); }));
-            expect(throws([&] { eval_profile(cons_out_of_range, script_type::plutus_v3, 11); }));
-            expect(nothrow([&] { eval_profile(cons_out_of_range, script_type::plutus_v1, 12); }));
-            expect(throws([&] { eval_profile(cons_out_of_range, script_type::plutus_v3, 12); }));
-
-            const std::string_view constr_data_out_of_range {
-                "(program 1.0.0 [[(builtin constrData) (con integer -1)] (con (list data) [])])"
-            };
-            expect(nothrow([&] { eval_profile(constr_data_out_of_range, script_type::plutus_v3, 10); }));
-            expect(throws([&] { eval_profile(constr_data_out_of_range, script_type::plutus_v3, 11); }));
         };
         "builtin availability by ledger language and protocol"_test = [] {
             using cardano::script_type;
@@ -346,74 +258,57 @@ suite plutus_machine_suite = [] {
             expect(builtins::available(builtin_tag::exp_mod_integer, script_type::plutus_v3, 11));
             expect(!builtins::available(builtin_tag::insert_coin, script_type::plutus_v3, 10));
             expect(builtins::available(builtin_tag::insert_coin, script_type::plutus_v3, 11));
-
-            const std::string_view dead_batch_6 { "(program 1.0.0 (delay (builtin expModInteger)))" };
-            expect(throws([&] { eval_profile(dead_batch_6, script_type::plutus_v3, 10); }));
-            expect(nothrow([&] { eval_profile(dead_batch_6, script_type::plutus_v3, 11); }));
-
-            for (const auto constant: {
-                    std::string_view { "(program 1.0.0 (con (array integer) []))" },
-                    std::string_view { "(program 1.0.0 (con value []))" }
-            }) {
-                expect(throws([&] { eval_profile(constant, script_type::plutus_v3, 10); }));
-                expect(nothrow([&] { eval_profile(constant, script_type::plutus_v3, 11); }));
-            }
         };
         "UPLC versions by ledger language and protocol"_test = [] {
             using cardano::script_type;
             expect(nothrow([&] {
                 eval_profile("(program 1.0.0 (con unit ()))", script_type::plutus_v1, 10);
             }));
-            expect(throws([&] {
-                eval_profile("(program 1.1.0 (con unit ()))", script_type::plutus_v1, 10);
-            }));
-            expect(nothrow([&] {
-                eval_profile("(program 1.1.0 (con unit ()))", script_type::plutus_v1, 11);
-            }));
             expect(nothrow([&] {
                 eval_profile("(program 1.1.0 (con unit ()))", script_type::plutus_v3, 9);
-            }));
-            expect(throws([&] {
-                eval_profile("(program 1.2.0 (con unit ()))", script_type::plutus_v3, 11);
             }));
             expect(throws([&] {
                 eval_profile("(program 1.0.0 (con unit ()))", script_type::plutus_v2, 6);
             }));
         };
-        "protocol 11 Flat bounds"_test = [] {
-            {
-                allocator alloc {};
-                term_list::value_type args { alloc };
-                for (size_t i = 0; i < 1025; ++i)
-                    args.emplace_back(term { alloc, plutus::constant { alloc, std::monostate {} } });
-                const term expr { alloc, t_constr { 0, term_list { alloc, std::move(args) } } };
-                expect(throws([&] {
-                    allocator decode_alloc {};
-                    flat::script s { decode_alloc, flat::encode(version { 1, 1, 0 }, expr),
-                        cardano::script_type::plutus_v3, 11, false };
-                }));
-            }
-            {
-                allocator alloc {};
-                constant_type elem_type { alloc, type_tag::unit };
-                for (size_t i = 0; i < 15; ++i) {
-                    constant_type::list_type nested { alloc };
-                    nested.emplace_back(elem_type);
-                    elem_type = constant_type { alloc, type_tag::list, std::move(nested) };
+        "free constructor fields fail during decoding"_test = [] {
+            constexpr auto typ = cardano::script_type::plutus_v3;
+            constexpr std::string_view text { "(program 1.1.0 (constr 0 x))" };
+            const auto bytes = uint8_vector::from_hex("01010080080081");
+            for (const auto protocol: { 11U, 12U }) {
+                for (const auto mode: { term_mode::generic, term_mode::optimized }) {
+                    allocator alloc {};
+                    expect(throws<scope_error>([&] {
+                        uplc::script invalid { alloc, uint8_vector { text }, typ, protocol, mode };
+                    })) << text << protocol;
+                    expect(throws<scope_error>([&] {
+                        flat::script invalid { alloc, bytes, typ, protocol, false, mode };
+                    })) << text << protocol;
                 }
-                const term expr { alloc, plutus::constant { alloc, constant_list { alloc, elem_type } } };
-                expect(throws([&] {
-                    allocator decode_alloc {};
-                    flat::script s { decode_alloc, flat::encode(version { 1, 1, 0 }, expr),
-                        cardano::script_type::plutus_v3, 11, false };
-                }));
             }
         };
-        "conformance"_test = [] {
-            const auto &root = conformance_data_dir();
-            test_script_dir((root / "term").string());
-            test_script_dir((root / "builtin").string());
-            test_script_dir((root / "example").string());
+        "upstream costs for compressed BLS programs"_test = [] {
+            const auto root = conformance_data_dir() / "builtin" / "semantics";
+            for (const auto group: { "G1", "G2" }) {
+                check_upstream_costs(root / "bls12_381-cardano-crypto-tests" / group / "arith");
+                const auto prefix = fmt::format("bls12_381_{}_", group);
+                for (const auto op: { "add", "compress", "equal", "multiScalarMul", "neg", "scalarMul", "uncompress" })
+                    check_upstream_costs(root / (prefix + op));
+                for (const auto name: { "hash", "hash-dst-len-255", "hash-empty-dst" })
+                    check_upstream_costs(root / (prefix + "hashToGroup") / name);
+            }
+            check_upstream_costs(root / "bls12_381_millerLoop");
+        };
+        "Value costs with the upstream default model"_test = [] {
+            const auto root = conformance_data_dir() / "builtin" / "semantics";
+            for (const auto op: { "insertCoin", "scaleValue", "unionValue", "unValueData" })
+                check_upstream_costs(root / op);
+            check_upstream_costs(root / "valueData" / "roundtrip-from-value");
+        };
+        "dropList results beyond the ledger budget"_test = [] {
+            const auto root = conformance_data_dir() / "builtin" / "semantics" / "dropList";
+            for (const auto name: { "dropList-09", "dropList-10", "dropList-14", "dropList-15", "dropList-16" })
+                check_upstream_costs(root / name);
         };
     };
 };

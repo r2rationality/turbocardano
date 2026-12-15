@@ -8,6 +8,6 @@
 
 namespace turbo::plutus::flat {
     extern uint8_vector encode(const term &);
-    extern uint8_vector encode(const version &, const term &);
+    extern uint8_vector encode(const version &, const term &, bls_literals bls=bls_literals::reject);
     extern uint8_vector encode_cbor(const version &, const term &);
 }

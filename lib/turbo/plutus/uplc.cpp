@@ -3,6 +3,7 @@
  * Copyright (c) 2024-2026 R2 Rationality OÜ (info at r2rationality dot com)
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
+#include <charconv>
 #include <turbo/common/numeric-cast.hpp>
 #include <turbo/file.hpp>
 #include <turbo/plutus/script-validation.hpp>
@@ -36,7 +37,7 @@ namespace turbo::plutus::uplc {
         size_t _pos = 0;
         std::optional<plutus::version> _version {};
         std::optional<term> _term;
-        std::vector<str_type::value_type> _vars {};
+        std::vector<std::string_view> _vars {};
 
         bool _next_is(const std::function<bool(char)> &pred, const size_t off=0)
         {
@@ -71,30 +72,18 @@ namespace turbo::plutus::uplc {
             }
         }
 
-        size_t _eat_comment()
-        {
-            size_t start_pos = _pos;
-            while (_next_is('-') && _next_is('-', 1)) {
-                _eat_up_to([](char k) { return k == '\n' || k == '\r'; });
-            }
-            return _pos - start_pos;
-        }
-
         size_t _eat_space()
         {
-            size_t start_pos = _pos;
-            _eat_comment();
+            const auto start = _pos;
             for (;;) {
-                while (_pos < _bytes.size()) [[likely]] {
-                    const char k = static_cast<char>(_bytes[_pos]);
-                    if (!std::isspace(k)) [[unlikely]]
-                        break;
+                while (_pos < _bytes.size() && std::isspace(_bytes[_pos]))
                     ++_pos;
-                }
-                if (!_eat_comment())
-                    break;
+                if (!_next_is('-') || !_next_is('-', 1))
+                    return _pos - start;
+                _pos += 2;
+                while (_pos < _bytes.size() && _bytes[_pos] != '\n' && _bytes[_pos] != '\r')
+                    ++_pos;
             }
-            return _pos - start_pos;
         }
 
         void _eat_space_must()
@@ -146,48 +135,50 @@ namespace turbo::plutus::uplc {
             return tok;
         }
 
-        str_type::value_type _eat_up_to(const std::function<bool(char)> &pred)
+        std::string_view _eat_name()
         {
-            str_type::value_type tok { _alloc.resource() };
-            for (; _pos < _bytes.size() && !pred(static_cast<char>(_bytes[_pos])); ++_pos) {
-                tok += _bytes[_pos];
+            const auto letter = [](char c) { return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z'); };
+            const auto digit = [](char c) { return '0' <= c && c <= '9'; };
+            const auto text = _bytes.str();
+            if (_pos == text.size() || !letter(text[_pos])) [[unlikely]]
+                throw error{"expected a name at pos: {}", _pos};
+            const auto start = _pos++;
+            while (_pos < text.size()) {
+                const auto c = text[_pos];
+                if (!letter(c) && !digit(c) && c != '_' && c != '\'')
+                    break;
+                ++_pos;
             }
-            if (_pos >= _bytes.size() || !pred(static_cast<char>(_bytes[_pos]))) [[unlikely]]
-                throw error{"invalid script: match predicate failed at pos: {}", _pos};
-            ++_pos;
-            return tok;
+            if (_next_is('-') && !_next_is('-', 1)) {
+                ++_pos;
+                const auto suffix = _pos;
+                while (_pos < text.size() && digit(text[_pos]))
+                    ++_pos;
+                if (_pos == suffix) [[unlikely]]
+                    throw error{"expected a numeric name suffix at pos: {}", suffix};
+            }
+            return text.substr(start, _pos - start);
         }
 
-        str_type::value_type _eat_up_to(char k)
+        uint64_t _decode_natural(const int base=10)
         {
-            return _eat_up_to([k](char test_k) { return k == test_k; });
-        }
-
-        str_type::value_type _eat_up_to_space()
-        {
-            auto tok = _eat_up_to([](char test_k) { return std::isspace(test_k); });
-            _eat_space();
-            if (!tok.empty()) [[likely]]
-                return tok;
-            throw error{"invalid script: expected a non-empty token before space at pos: {}", _pos};
-        }
-
-        str_type::value_type _eat_name()
-        {
-            auto name = _eat_all([](char k) { return std::isalnum(k) || k == '_' || k == '\'' || k == '-'; });
-            if (!name.empty()) [[likely]]
-                return name;
-            throw error{"name cannot be empty at pos: {}", _pos};
+            const auto text = _bytes.str();
+            uint64_t value {};
+            const auto [end, ec] = std::from_chars(text.data() + _pos, text.data() + text.size(), value, base);
+            if (ec != std::errc {}) [[unlikely]]
+                throw error{"invalid natural number at pos: {}", _pos};
+            _pos = static_cast<size_t>(end - text.data());
+            return value;
         }
 
         void _decode_version()
         {
             plutus::version ver {};
-            ver.major = static_cast<uint64_t>(*_decode_integer());
+            ver.major = _decode_natural();
             _eat('.');
-            ver.minor = static_cast<uint64_t>(*_decode_integer());
+            ver.minor = _decode_natural();
             _eat('.');
-            ver.patch = static_cast<uint64_t>(*_decode_integer());
+            ver.patch = _decode_natural();
             if (_validation)
                 _validation->check_version(ver);
             _version.emplace(std::move(ver));
@@ -204,28 +195,12 @@ namespace turbo::plutus::uplc {
             return bstr_type::from_hex(_alloc, _decode_hex());
         }
 
-        char _decode_hex_char()
+        void _decode_code_point(str_type::value_type &s, const int base)
         {
-            const auto a = _eat_next();
-            const auto b = _eat_next();
-            return static_cast<char>(uint_from_hex(a) << 4 | uint_from_hex(b));
-        }
-
-        char _decode_oct_char()
-        {
-            const auto a = _eat_next();
-            const auto b = _eat_next();
-            const auto c = _eat_next();
-            return static_cast<char>(uint_from_oct(a) * 8 * 8 | uint_from_oct(b) * 8 | uint_from_oct(c));
-        }
-
-        void _decode_dec_char(str_type::value_type &s, utf8::utfchar32_t k)
-        {
-            while (_next_is([](const char k) { return std::isdigit(k); })) {
-                k *= 10;
-                k += static_cast<utf8::utfchar32_t>(_eat_next() - '0');
-            }
-            utf8::append(k, std::back_inserter(s));
+            const auto cp = _decode_natural(base);
+            if (cp > 0x10FFFF) [[unlikely]]
+                throw error{"invalid Unicode code point: {}", cp};
+            utf8::append(static_cast<utf8::utfchar32_t>(cp >= 0xD800 && cp <= 0xDFFF ? 0xFFFD : cp), std::back_inserter(s));
         }
 
         void _decode_escaped_char(str_type::value_type &s)
@@ -243,8 +218,8 @@ namespace turbo::plutus::uplc {
                 case '\'': s += '\''; break;
                 case '"': s += '\"'; break;
                 case '?': s += '?'; break;
-                case 'x': s += _decode_hex_char(); break;
-                case 'o': s += _decode_oct_char(); break;
+                case 'x': _decode_code_point(s, 16); break;
+                case 'o': _decode_code_point(s, 8); break;
                 case '0':
                 case '1':
                 case '2':
@@ -255,7 +230,9 @@ namespace turbo::plutus::uplc {
                 case '7':
                 case '8':
                 case '9':
-                    _decode_dec_char(s, k - '0'); break;
+                    --_pos;
+                    _decode_code_point(s, 10);
+                    break;
                 case 'D':
                     if (_next_is('E') && _next_is('L', 1)) {
                         _pos += 2;
@@ -615,7 +592,7 @@ namespace turbo::plutus::uplc {
         {
             script_validation::check_term_version(*_version, term_tag::constr);
             _eat_space();
-            const auto tag = static_cast<uint64_t>(*_decode_integer());
+            const auto tag = _decode_natural();
             _eat_space();
             term_list::value_type args { _alloc };
             while (!_next_is(')')) {
@@ -759,11 +736,11 @@ namespace turbo::plutus::uplc {
                 return _decode_term_apply<Mode>();
             const auto name = _eat_name();
             const auto it = std::find(_vars.rbegin(), _vars.rend(), name);
-            // Textual UPLC is a named representation and may contain open terms.
-            // Use the first index outside the current lexical environment for a
-            // free name; evaluation will then report the free-variable error.
-            if (it == _vars.rend()) [[unlikely]]
+            if (it == _vars.rend()) [[unlikely]] {
+                if (_validation)
+                    throw scope_error{"free variable: {}", name};
                 return { _alloc, variable { _vars.size() } };
+            }
             return { _alloc, variable { numeric_cast<size_t>(std::distance(_vars.rbegin(), it)) } };
         }
 
@@ -784,6 +761,8 @@ namespace turbo::plutus::uplc {
             _decode_version();
             _term = mode == term_mode::optimized ? _decode_term<term_mode::optimized>() : _decode_term<term_mode::generic>();
             _eat_rpar();
+            if (_pos != _bytes.size()) [[unlikely]]
+                throw error{"trailing input after UPLC program at pos: {}", _pos};
         }
     };
 

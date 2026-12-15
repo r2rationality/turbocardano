@@ -56,7 +56,11 @@ namespace turbo::cli::test_plutus_dataset {
     static std::map<scenario_key, vector_info> index_vectors(const fs::path &root)
     {
         std::map<scenario_key, vector_info> vectors {};
-        for (const auto &path: file::files_with_ext_path(root.string(), ".uplc")) {
+        for (const auto &entry: fs::recursive_directory_iterator { root }) {
+            const auto &path = entry.path();
+            const auto ext = path.extension();
+            if ((ext != ".uplc" && ext != ".flat") || !entry.is_regular_file())
+                continue;
             const auto relative = path.lexically_relative(root);
             auto part = relative.begin();
             const auto protocol = protocol_version((part++)->string());
@@ -68,13 +72,22 @@ namespace turbo::cli::test_plutus_dataset {
                 case_path /= *part;
             const auto id = scenario_id(case_path.parent_path().generic_string());
             bool supported = false;
-            for (unsigned v = 1; v <= 3; ++v) {
-                if (language != "all" && language != fmt::format("v{}", v))
+            for (unsigned v = 1; v <= 4; ++v) {
+                if (language == "all") {
+                    if (!builtins::version_available({ 1, 0, 0 }, static_cast<cardano::script_type>(v), protocol))
+                        continue;
+                } else if (language != fmt::format("v{}", v))
                     continue;
                 supported = true;
                 scenario_key key { fmt::format("{}_v{}", id, v), fmt::format("{}.0", protocol), fmt::format("V{}", v) };
-                if (!vectors.emplace(std::move(key), vector_info { path, protocol, v }).second)
-                    throw error { "duplicate dataset vector: {}", relative };
+                auto [it, inserted] = vectors.try_emplace(std::move(key), path, protocol, v);
+                if (!inserted) {
+                    auto &primary = it->second.path;
+                    if (primary.extension() == ext || fs::path { primary }.replace_extension(ext) != path)
+                        throw error { "duplicate dataset vector: {}", relative };
+                    if (ext == ".uplc")
+                        primary = path;
+                }
             }
             if (!supported)
                 throw error { "unsupported language directory: {}", relative };
@@ -88,8 +101,12 @@ namespace turbo::cli::test_plutus_dataset {
             / fmt::format("v{}.json", info.language);
         auto values = json::value_to<cardano::plutus_cost_model::raw_value_type>(json::load(path.string()));
         const auto &names = info.language == 1 ? costs::cost_arg_names_v1()
-            : info.language == 2 ? costs::cost_arg_names_v2() : costs::cost_arg_names_v3();
-        if (values.size() != names.size())
+            : info.language == 2 ? costs::cost_arg_names_v2()
+            : info.language == 3 ? costs::cost_arg_names_v3() : costs::cost_arg_names_v4();
+        const bool compact_model = (info.language == 2 && (info.protocol == 7 || info.protocol == 8) && values.size() == 175)
+            || (info.language == 3 && info.protocol == 9 && values.size() == 251)
+            || (info.language == 4 && info.protocol == 12 && values.size() == 251);
+        if (values.size() != names.size() && !compact_model)
             throw error { "unsupported cost model size in {}: {}", path, values.size() };
         cardano::plutus_cost_models models {};
         models.items.emplace(info.language - 1, cardano::plutus_cost_model { std::move(values), names });
@@ -123,21 +140,24 @@ namespace turbo::cli::test_plutus_dataset {
         return uint8_vector::from_hex(hex);
     }
 
-    static std::optional<uint8_vector> prepare_flat(allocator &alloc, const uint8_vector &source,
-            std::optional<std::string> hex, std::optional<program> input)
+    static std::optional<uint8_vector> generate_flat(allocator &alloc, const uint8_vector &source,
+            const std::optional<program> &input)
     {
-        if (hex)
-            return flat_bytes(std::move(*hex));
-        if (!input) {
-            // A protocol rejection can still be encoded. Never evaluate the unchecked term.
-            try {
-                const uplc::script script { alloc, uint8_vector { source } };
-                input = program { script.version(), script.program() };
-            } catch (const std::exception &) {
-                return {};
-            }
+        if (input)
+            return flat::encode(input->ver, input->expr, flat::bls_literals::allow_for_testing);
+        // A protocol rejection can still be encoded. Never evaluate the unchecked term.
+        std::optional<program> unchecked;
+        try {
+            const uplc::script script { alloc, uint8_vector { source } };
+            unchecked.emplace(script.version(), script.program());
+        } catch (const std::exception &) {
+            return {};
         }
-        return flat::encode(input->ver, input->expr);
+        try {
+            return flat::encode(unchecked->ver, unchecked->expr, flat::bls_literals::allow_for_testing);
+        } catch (const scope_error &) {
+            return {};
+        }
     }
 
     static std::string describe(const outcome &value)
@@ -177,6 +197,9 @@ namespace turbo::cli::test_plutus_dataset {
             return {};
         };
         auto source = file::read(info.path.string());
+        const bool flat_only = info.path.extension() == ".flat";
+        if (flat_only)
+            source = flat_bytes(std::string { source.str() });
         const auto typ = cardano::script_type_from_str(fmt::format("v{}", info.language));
         allocator alloc {};
         const auto execute = [&](auto decode) -> execution {
@@ -190,11 +213,16 @@ namespace turbo::cli::test_plutus_dataset {
                 return { input, program { input->ver, expr }, cost, {} };
             } catch (const budget_exceeded &ex) {
                 return { input, "out of budget", {}, ex.what() };
+            } catch (const scope_error &ex) {
+                return { input, "evaluation failure", {}, ex.what() };
             } catch (const std::exception &ex) {
                 return { input, input ? "evaluation failure" : "parse/decode error", {}, ex.what() };
             }
         };
-        const auto generic = execute([&] {
+        const auto run_flat = [&](const uint8_vector &bytes, term_mode mode, flat::bls_literals bls=flat::bls_literals::reject) {
+            return execute([&] { return flat::script { alloc, bytes, typ, info.protocol, false, mode, bls }; });
+        };
+        const auto generic = flat_only ? run_flat(source, term_mode::generic) : execute([&] {
             return uplc::script { alloc, uint8_vector { source }, typ, info.protocol, term_mode::generic };
         });
         const auto &actual = generic.output;
@@ -205,10 +233,11 @@ namespace turbo::cli::test_plutus_dataset {
             result["budget"] = json::object { { "cpu", generic.cost->steps }, { "mem", generic.cost->mem } };
 
         bool consistent = true;
+        const auto baseline = flat_only ? "generic Flat" : "generic UPLC";
         const auto compare = [&](const std::string_view name, const execution &other) {
             if (generic.input != other.input) {
                 consistent = false;
-                diagnose(fmt::format("{} input differs from generic UPLC", name));
+                diagnose(fmt::format("{} input differs from {}", name, baseline));
             }
             if (actual != other.output) {
                 consistent = false;
@@ -217,25 +246,33 @@ namespace turbo::cli::test_plutus_dataset {
             }
             if (generic.cost && other.cost && *generic.cost != *other.cost) {
                 consistent = false;
-                diagnose(fmt::format("{} used {} CPU and {} memory, generic UPLC used {} CPU and {} memory",
-                    name, other.cost->steps, other.cost->mem, generic.cost->steps, generic.cost->mem));
+                diagnose(fmt::format("{} used {} CPU and {} memory, {} used {} CPU and {} memory",
+                    name, other.cost->steps, other.cost->mem, baseline, generic.cost->steps, generic.cost->mem));
             }
         };
-        std::optional<uint8_vector> bytes;
-        try {
-            bytes = prepare_flat(alloc, source, read_optional(".flat"), generic.input);
-        } catch (const std::exception &ex) {
-            consistent = false;
-            diagnose(fmt::format("Flat input preparation failed: {}", ex.what()));
-        }
-        compare("Optimized UPLC", execute([&] {
-            return uplc::script { alloc, std::move(source), typ, info.protocol, term_mode::optimized };
-        }));
-        if (bytes) {
-            for (const auto mode: { term_mode::generic, term_mode::optimized }) {
-                compare(mode == term_mode::generic ? "Generic Flat" : "Optimized Flat", execute([&] {
-                    return flat::script { alloc, *bytes, typ, info.protocol, false, mode };
-                }));
+        if (flat_only) {
+            compare("Optimized Flat", run_flat(source, term_mode::optimized));
+        } else {
+            std::optional<uint8_vector> bytes;
+            auto bls = flat::bls_literals::reject;
+            try {
+                if (auto hex = read_optional(".flat")) {
+                    bytes = flat_bytes(std::move(*hex));
+                } else {
+                    // Some textual conformance programs contain BLS literals with no ledger encoding.
+                    bls = flat::bls_literals::allow_for_testing;
+                    bytes = generate_flat(alloc, source, generic.input);
+                }
+            } catch (const std::exception &ex) {
+                consistent = false;
+                diagnose(fmt::format("Flat input preparation failed: {}", ex.what()));
+            }
+            compare("Optimized UPLC", execute([&] {
+                return uplc::script { alloc, std::move(source), typ, info.protocol, term_mode::optimized };
+            }));
+            if (bytes) {
+                compare("Generic Flat", run_flat(*bytes, term_mode::generic, bls));
+                compare("Optimized Flat", run_flat(*bytes, term_mode::optimized, bls));
             }
         }
 
@@ -259,7 +296,7 @@ namespace turbo::cli::test_plutus_dataset {
         const auto reference = parse_reference(expected_text, false);
         const bool matches = reference && actual == *reference;
         if (reference && !matches)
-            diagnose("Evaluation outcome differs from expected UPLC");
+            diagnose("Evaluation outcome differs from expectations.json");
         if (const auto flat_expected = read_optional(".flat.expected")) {
             if (const auto flat_reference = parse_reference(*flat_expected, true)) {
                 if (reference && *reference != *flat_reference)

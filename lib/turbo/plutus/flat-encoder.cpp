@@ -8,6 +8,10 @@
 
 namespace turbo::plutus::flat {
     struct encoder {
+        explicit encoder(bls_literals bls=bls_literals::reject): _bls { bls }
+        {
+        }
+
         void var_uint(const cpp_int &u)
         {
             if (u < 0) [[unlikely]]
@@ -55,6 +59,9 @@ namespace turbo::plutus::flat {
 
         void encode(const type_tag tag)
         {
+            if (tag == type_tag::bls12_381_ml_result || (_bls == bls_literals::reject
+                    && (tag == type_tag::bls12_381_g1_element || tag == type_tag::bls12_381_g2_element))) [[unlikely]]
+                throw error{"unsupported Flat constant type: {}", tag};
             fixed_uint(4, static_cast<uint64_t>(tag));
         }
 
@@ -66,11 +73,9 @@ namespace turbo::plutus::flat {
         void encode(const variable &v)
         {
             encode(term_tag::variable);
-            if (v.idx > _num_vars) [[unlikely]]
-                throw error("variable index out of range!");
-            // Bound De Bruijn indices are 1-based on the wire. Zero represents
-            // the single free-variable position immediately outside the term.
-            var_uint(v.idx < _num_vars ? v.idx + 1 : 0);
+            if (v.idx >= _num_vars) [[unlikely]]
+                throw scope_error("variable index out of range!");
+            var_uint(v.idx + 1);
         }
 
         void encode(const t_delay &d)
@@ -528,6 +533,7 @@ namespace turbo::plutus::flat {
     private:
         uint8_vector _bytes {};
         size_t _num_vars = 0;
+        bls_literals _bls;
         uint8_t _next_byte = 0;
         uint8_t _next_bit_mask = 0x80;
     };
@@ -540,9 +546,9 @@ namespace turbo::plutus::flat {
         return std::move(enc.bytes());
     }
 
-    uint8_vector encode(const version &v, const term &t)
+    uint8_vector encode(const version &v, const term &t, const bls_literals bls)
     {
-        encoder enc {};
+        encoder enc { bls };
         enc.encode(v);
         enc.encode(t);
         enc.put_padding();

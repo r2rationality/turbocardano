@@ -3,6 +3,7 @@
  * Copyright (c) 2024-2026 R2 Rationality OÜ (info at r2rationality dot com)
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
+#include <array>
 #include <bit>
 #include <ranges>
 #include <turbo/crypto/blake2b.hpp>
@@ -304,6 +305,7 @@ namespace turbo::plutus::builtins {
 
     value trace(allocator &, const value &s, const value &t)
     {
+        s.as_str();
         logger::trace("plutus builtins::trace: {}", s);
         return t;
     }
@@ -328,10 +330,18 @@ namespace turbo::plutus::builtins {
         }, *d.as_data());
     }
 
+    static const constant_list &typed_list(const value &v, const type_tag element)
+    {
+        const auto &list = v.as_list();
+        if (list.typ()->typ != element) [[unlikely]]
+            throw error{"expected a list of {} but got a list of {}", element, list.typ()};
+        return list;
+    }
+
     value constr_data(allocator &alloc, const value &c, const value &l)
     {
         data::list_type dl { alloc };
-        const auto &vals = l.as_list();
+        const auto &vals = typed_list(l, type_tag::data);
         dl.reserve(vals.size());
         vals.for_each([&](const auto &d) {
             dl.emplace_back(d.as_data());
@@ -342,7 +352,10 @@ namespace turbo::plutus::builtins {
     value map_data(allocator &alloc, const value &m)
     {
         data::map_type dm { alloc };
-        const auto &vals = m.as_list();
+        const auto &vals = typed_list(m, type_tag::pair);
+        const auto &types = vals.typ()->nested;
+        if (types.size() != 2 || types.front()->typ != type_tag::data || types.back()->typ != type_tag::data) [[unlikely]]
+            throw error{"mapData expects a list of Data pairs but got a list of {}", vals.typ()};
         dm.reserve(vals.size());
         vals.for_each([&](const auto &c) {
             const auto &p = c.as_pair();
@@ -354,7 +367,7 @@ namespace turbo::plutus::builtins {
     value list_data(allocator &alloc, const value &l)
     {
         data::list_type dl { alloc };
-        const auto &vals = l.as_list();
+        const auto &vals = typed_list(l, type_tag::data);
         dl.reserve(vals.size());
         vals.for_each([&](const auto &d) {
             dl.emplace_back(d.as_data());
@@ -435,13 +448,15 @@ namespace turbo::plutus::builtins {
         return { alloc, constant { alloc, constant_pair { alloc, constant { alloc, fst.as_data() }, constant { alloc, snd.as_data() } } } };
     }
 
-    value mk_nil_data(allocator &alloc, const value &)
+    value mk_nil_data(allocator &alloc, const value &unit)
     {
+        unit.as_unit();
         return value::make_list(alloc, constant_type { alloc, type_tag::data });
     }
 
-    value mk_nil_pair_data(allocator &alloc, const value &)
+    value mk_nil_pair_data(allocator &alloc, const value &unit)
     {
+        unit.as_unit();
         constant_type::list_type nested { alloc };
         nested.reserve(2);
         nested.emplace_back(alloc, type_tag::data);
@@ -527,12 +542,8 @@ namespace turbo::plutus::builtins {
         cpp_int k { *k_t % scalar_period };
         if (k < 0)
             k += scalar_period;
-        uint8_vector k_bytes {};
-        boost::multiprecision::export_bits(k, std::back_inserter(k_bytes), 8, false);
-        while (k_bytes.size() < 32)
-            k_bytes.emplace_back(0);
-        if (k_bytes.size() > 32) [[unlikely]]
-            throw error{"expected {} scalar must be not more than 32 bytes but got {}!", k_bytes.size(), k};
+        std::array<uint8_t, 32> k_bytes {};
+        boost::multiprecision::export_bits(k, k_bytes.begin(), 8, false);
         blst_scalar k_s {};
         blst_scalar_from_lendian(&k_s, k_bytes.data());
         return k_s;
@@ -859,7 +870,7 @@ namespace turbo::plutus::builtins {
         const auto &b = b_v.as_bstr();
         const auto n_bits = b->size() << 3;
         const auto bit = bit_v.as_bool();
-        const auto &indices = indices_v.as_list();
+        const auto &indices = typed_list(indices_v, type_tag::integer);
         bstr_type::value_type res { alloc };
         res = *b;
         indices.for_each([&](const auto &idx_v) {
@@ -904,13 +915,9 @@ namespace turbo::plutus::builtins {
         return { alloc, std::move(res) };
     }
 
-    static cpp_int modular_inverse(cpp_int a, const cpp_int &modulus)
+    static cpp_int modular_inverse(cpp_int r, const cpp_int &modulus)
     {
-        a %= modulus;
-        if (a < 0)
-            a += modulus;
         cpp_int old_r = modulus;
-        cpp_int r = a;
         cpp_int old_t = 0;
         cpp_int t = 1;
         while (r != 0) {
@@ -1023,7 +1030,8 @@ namespace turbo::plutus::builtins {
     {
         // BLST defines these entry points with internal point type names. Keep the calls direct:
         // UBSan rejects indirect calls through the nominally different public-header signatures.
-        const auto point = bls12_381_multi_scalar_mul<blst_p1>(scalars_v.as_list(), points_v.as_list(),
+        const auto point = bls12_381_multi_scalar_mul<blst_p1>(
+            typed_list(scalars_v, type_tag::integer), typed_list(points_v, type_tag::bls12_381_g1_element),
             [] { return blst_p1_generator(); },
             [](blst_p1 *out, const blst_p1 *point, const ::byte *scalar, const size_t num_bits) {
                 blst_p1_mult(out, point, scalar, num_bits);
@@ -1035,7 +1043,8 @@ namespace turbo::plutus::builtins {
 
     value bls12_381_g2_multi_scalar_mul(allocator &alloc, const value &scalars_v, const value &points_v)
     {
-        const auto point = bls12_381_multi_scalar_mul<blst_p2>(scalars_v.as_list(), points_v.as_list(),
+        const auto point = bls12_381_multi_scalar_mul<blst_p2>(
+            typed_list(scalars_v, type_tag::integer), typed_list(points_v, type_tag::bls12_381_g2_element),
             [] { return blst_p2_generator(); },
             [](blst_p2 *out, const blst_p2 *point, const ::byte *scalar, const size_t num_bits) {
                 blst_p2_mult(out, point, scalar, num_bits);
@@ -1263,26 +1272,17 @@ namespace turbo::plutus::builtins {
             return false;
         const auto batch = descriptor(tag).batch;
         using cardano::script_type;
-        switch (typ) {
-            case script_type::plutus_v1:
-                return protocol_major >= 11 ? batch <= 6 : batch == 1;
-            case script_type::plutus_v2:
-                if (protocol_major >= 11)
-                    return batch <= 6;
-                if (protocol_major >= 10
-                        && (tag == builtin_tag::integer_to_byte_string || tag == builtin_tag::byte_string_to_integer))
-                    return true;
-                if (protocol_major >= 8)
-                    return batch <= 3;
-                return batch <= 2;
-            case script_type::plutus_v3:
-                if (protocol_major >= 11)
-                    return batch <= 6;
-                return batch <= (protocol_major >= 10 ? 5 : 4);
-            case script_type::plutus_v4:
-                return batch <= 6;
-            default: return false;
+        if (protocol_major >= 11)
+            return batch <= 6;
+        if (typ == script_type::plutus_v1)
+            return batch == 1;
+        if (typ == script_type::plutus_v2) {
+            if (protocol_major >= 10
+                    && (tag == builtin_tag::integer_to_byte_string || tag == builtin_tag::byte_string_to_integer))
+                return true;
+            return batch <= (protocol_major >= 8 ? 3 : 2);
         }
+        return batch <= (protocol_major >= 10 ? 5 : 4);
     }
 
     bool version_available(const version &ver, const cardano::script_type typ, const uint64_t protocol_major)

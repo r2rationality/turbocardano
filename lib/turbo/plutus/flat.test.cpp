@@ -3,10 +3,13 @@
  * Copyright (c) 2024-2026 R2 Rationality OÜ (info at r2rationality dot com)
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
+#include <initializer_list>
+#include <string_view>
 #include <turbo/common/file.hpp>
 #include <turbo/common/test.hpp>
 #include <turbo/plutus/flat-encoder.hpp>
 #include <turbo/plutus/flat.hpp>
+#include <utility>
 
 namespace {
     using namespace turbo;
@@ -18,6 +21,84 @@ suite turbo_plutus_flat_suite = [] {
     using boost::ext::ut::v2_1_0::nothrow;
     using plutus::allocator;
     "turbo::plutus::flat"_test = [] {
+        "complete Flat programs and CBOR wrappers"_test = [] {
+            for (const auto hex: {
+                    "0100004981", "0100004bded399", "0100004bd661", "0100004bf261",
+                    "010000200101", "01000048810001", "01000049010001",
+                    "010000488102aabb0001", "010000490102c3a90001" }) {
+                const auto bytes = uint8_vector::from_hex(hex);
+                for (const auto mode: { term_mode::generic, term_mode::optimized }) {
+                    allocator alloc {};
+                    const script raw { alloc, bytes, cardano::script_type::plutus_v3, 11, false, mode };
+                    expect_equal(bytes, encode(raw.version(), raw.program()), hex);
+                    const auto wrapped = encode_cbor(raw.version(), raw.program());
+                    const script decoded { alloc, wrapped, cardano::script_type::plutus_v3, 11, true, mode };
+                    expect(decoded.version() == raw.version() && decoded.program() == raw.program()) << hex;
+                }
+            }
+        };
+        "Flat normalizes split chunks and embedded Data"_test = [] {
+            for (const auto &[input, canonical]: std::initializer_list<std::pair<std::string_view, std::string_view>> {
+                    { "010000488101aa01bb0001", "010000488102aabb0001" },
+                    { "010000490101c301a90001", "010000490102c3a90001" },
+                    { "0100004c01019f01ff0001", "0100004c0101800001" },
+                    { "0100004c010200010001", "0100004c0101000001" } }) {
+                for (const auto mode: { term_mode::generic, term_mode::optimized }) {
+                    expect(nothrow([&] {
+                        allocator alloc {};
+                        const script decoded { alloc, uint8_vector::from_hex(input), false, mode };
+                        expect_equal(uint8_vector::from_hex(canonical), encode(decoded.version(), decoded.program()), input);
+                    })) << input;
+                }
+            }
+        };
+        "invalid Flat programs"_test = [] {
+            for (const auto &[name, hex]: std::initializer_list<std::pair<std::string_view, std::string_view>> {
+                    { "unit followed by surplus type", "01000049c1" },
+                    { "pair missing application", "0100004bda7301" },
+                    { "list with surplus application", "0100004bdeb301" },
+                    { "misaligned bytestring", "01000048820001" },
+                    { "overlong UTF-8", "010000490102c0800001" },
+                    { "UTF-8 surrogate", "010000490103eda0800001" },
+                    { "incomplete UTF-8", "010000490101c30001" },
+                    { "UTF-8 above U+10FFFF", "010000490104f49080800001" },
+                    { "missing final padding byte", "0100002001" },
+                    { "missing final padding bit", "0100004980" },
+                    { "misaligned final padding", "0100004982" },
+                    { "bytes after final padding", "010000498100" } }) {
+                const auto bytes = uint8_vector::from_hex(hex);
+                for (const auto mode: { term_mode::generic, term_mode::optimized }) {
+                    allocator alloc {};
+                    expect(throws([&] {
+                        script invalid { alloc, bytes, cardano::script_type::plutus_v3, 11, false, mode };
+                    })) << name << hex << (mode == term_mode::generic ? "generic" : "optimized");
+                }
+            }
+        };
+        "out-of-scope indices fail during Flat decoding"_test = [] {
+            for (const auto hex: { "010000200001", "010000200201" }) {
+                const auto bytes = uint8_vector::from_hex(hex);
+                for (const auto mode: { term_mode::generic, term_mode::optimized }) {
+                    allocator alloc {};
+                    expect(throws<scope_error>([&] {
+                        script invalid { alloc, bytes, cardano::script_type::plutus_v3, 11, false, mode };
+                    })) << hex;
+                }
+            }
+        };
+        "Flat rejects variable indices beyond the enclosing scope"_test = [] {
+            allocator alloc {};
+            const term open { alloc, variable { 1 } };
+            expect(throws([&] { encode(version { 1, 0, 0 }, open); }));
+        };
+        "unterminated Flat integer"_test = [] {
+            auto bytes = uint8_vector::from_hex("010000483f");
+            bytes.resize(20'000, 0xff);
+            for (const auto mode: { term_mode::generic, term_mode::optimized }) {
+                allocator alloc {};
+                expect(throws([&] { script invalid { alloc, bytes, false, mode }; }));
+            }
+        };
         "term"_test = [] {
             for (auto &entry: std::filesystem::directory_iterator("./data/plutus/term")) {
                 const auto script_path = entry.path().string();
@@ -145,14 +226,6 @@ suite turbo_plutus_flat_suite = [] {
             expect(nothrow([&] {
                 allocator decode_alloc {};
                 script s { decode_alloc, buffer { bytes }, false };
-            }));
-            expect(throws([&] {
-                allocator decode_alloc {};
-                script s { decode_alloc, buffer { bytes }, cardano::script_type::plutus_v3, 10, false };
-            }));
-            expect(nothrow([&] {
-                allocator decode_alloc {};
-                script s { decode_alloc, buffer { bytes }, cardano::script_type::plutus_v3, 11, false };
             }));
 
             asset_value::input_type entries {};

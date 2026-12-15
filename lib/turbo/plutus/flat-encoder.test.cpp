@@ -46,24 +46,25 @@ namespace {
         }
     }
 
-    void test_uplc_code(const std::string &path, const buffer code)
+    void test_uplc(const std::string &path, const bool evaluation_failure)
     {
         try {
             allocator alloc {};
-            const uplc::script s_uplc { alloc, code };
-            const auto cbor = encode_cbor(s_uplc.version(), s_uplc.program());
-            const script s_flat { alloc, cbor };
+            const uplc::script s_uplc { alloc, file::read(path) };
+            const auto bytes = encode(s_uplc.version(), s_uplc.program(), bls_literals::allow_for_testing);
+            const script s_flat { alloc, bytes, cardano::script_type::plutus_v3, 11, false,
+                term_mode::optimized, bls_literals::allow_for_testing };
             expect_equal(s_uplc.version(), s_flat.version(), path);
             expect_equal(s_uplc.program(), s_flat.program(), path);
+        } catch (const scope_error &ex) {
+            expect(evaluation_failure) << path << ex.what();
+            allocator alloc {};
+            expect(throws<scope_error>([&] {
+                uplc::script invalid { alloc, file::read(path), cardano::script_type::plutus_v3, 11 };
+            })) << path;
         } catch (const std::exception &ex) {
-            if (!std::string { ex.what() } .starts_with("bls12"))
-                expect(false) << path << "exception:" << ex.what();
+            expect(false) << path << "exception:" << ex.what();
         }
-    }
-
-    void test_uplc(const std::string &path)
-    {
-        test_uplc_code(path, file::read(path));
     }
 
     void test_uplc_hex(const std::string &code, const std::string &exp_hex)
@@ -82,13 +83,38 @@ suite plutus_flat_encoder_suite = [] {
             test_uplc_hex("(program 1.1.0 (constr 1))", "450101008011");
             test_uplc_hex("(program 1.1.0 (constr 1 (con integer 0) (con integer 1)))", "4a010100801a4001480081");
         };
-        "terms"_test = [] {
-            test_uplc_code("free variable", buffer { std::string_view { "(program 1.0.0 x)" } });
-            test_uplc_code("free variable under lambda", buffer { std::string_view { "(program 1.0.0 (lam a x))" } });
-            for (const auto &path: file::files_with_ext_path(conformance_data_dir().string(), ".uplc")) {
-                const auto exp_path = (path.parent_path() / path.stem()).string() + ".uplc.expected";
-                if (file::read(exp_path).str() != "parse error")
-                    test_uplc(path.string());
+        "free variables have no Flat encoding"_test = [] {
+            for (const std::string_view src: { "(program 1.0.0 x)", "(program 1.0.0 (lam a x))" }) {
+                allocator alloc {};
+                const uplc::script open { alloc, uint8_vector { src } };
+                expect(throws<scope_error>([&] { encode_cbor(open.version(), open.program()); })) << src;
+            }
+        };
+        "BLS literals are limited to generated test inputs"_test = [] {
+            allocator alloc {};
+            const uplc::script source { alloc, uint8_vector { std::string_view {
+                "(program 1.0.0 (con (list bls12_381_G1_element) []))" } } };
+            const term g1 { alloc, value { alloc, *blst_p1_generator() }.as_const() };
+            const term g2 { alloc, value { alloc, *blst_p2_generator() }.as_const() };
+            for (const auto &expr: { source.program(), g1, g2 }) {
+                expect(throws([&] { encode(source.version(), expr); }));
+                const auto bytes = encode(source.version(), expr, bls_literals::allow_for_testing);
+                expect(throws([&] { script invalid { alloc, bytes, false }; }));
+                const script decoded { alloc, bytes, cardano::script_type::plutus_v3, 11, false,
+                    term_mode::generic, bls_literals::allow_for_testing };
+                expect_equal(expr, decoded.program());
+            }
+        };
+        "UPLC to Flat round trips"_test = [] {
+            const auto &root = conformance_data_dir();
+            for (const auto &path: file::files_with_ext_path(root.string(), ".uplc")) {
+                const auto name = path.lexically_relative(root).generic_string();
+                // The dataset runner already encodes these UPLC-only constants.
+                if (name.starts_with("builtin/constant/bls12-381/") || name.starts_with("builtin/constant/value/"))
+                    continue;
+                const auto expected = file::read(path.string() + ".expected");
+                if (expected.str() != "parse error")
+                    test_uplc(path.string(), expected.str() == "evaluation failure");
             }
         };
         "conformance"_test = [] {

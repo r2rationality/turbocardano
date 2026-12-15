@@ -8,12 +8,14 @@
 #include <turbo/plutus/types.hpp>
 
 namespace turbo::plutus::flat {
+    enum class bls_literals { reject, allow_for_testing };
+
     struct script {
         // Input is borrowed only for the duration of construction. The decoded
         // program and all surviving payloads are stored in alloc.
         explicit script(allocator &alloc, const buffer bytes, bool cbor=true, term_mode mode=term_mode::optimized);
         script(allocator &alloc, const buffer bytes, cardano::script_type, uint64_t protocol_major,
-            bool cbor=true, term_mode mode=term_mode::optimized);
+            bool cbor=true, term_mode mode=term_mode::optimized, bls_literals bls=bls_literals::reject);
         plutus::version version() const;
         term program() const;
     private:

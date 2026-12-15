@@ -22,6 +22,10 @@
 #include <variant>
 
 namespace turbo::plutus {
+    struct scope_error: error {
+        using error::error;
+    };
+
     struct str_type {
         using value_type = std::pmr::string;
 
@@ -586,6 +590,7 @@ namespace turbo::plutus {
         using value_type = std::variant<data_constr, map_type, list_type, int_type, bstr_type>;
 
         static data from_cbor(allocator &alloc, buffer);
+        static data from_cbor(allocator &alloc, cbor::zero2::value &);
         static void validate_cbor(cbor::zero2::value &);
         static void validate_cbor(buffer);
         static data bstr(allocator &alloc, const bstr_type &);

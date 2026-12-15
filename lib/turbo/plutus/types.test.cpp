@@ -3,8 +3,11 @@
  * Copyright (c) 2024-2026 R2 Rationality OÜ (info at r2rationality dot com)
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
+#include <initializer_list>
+#include <string_view>
 #include <turbo/common/test.hpp>
 #include <turbo/plutus/types.hpp>
+#include <utility>
 
 using namespace turbo;
 using namespace turbo::plutus;
@@ -37,6 +40,76 @@ suite plutus_types_suite = [] {
                 expect_equal(false, version { "1.1.0" } >= "1.1.1");
                 expect_equal(false, version { "1.1.9" } >= "1.2.3");
                 expect_equal(false, version { "1.2.3" } >= "2.0.7");
+            }
+        };
+        "Data CBOR decoding and canonical re-encoding"_test = [] {
+            for (const auto &[input, canonical]: std::initializer_list<std::pair<std::string_view, std::string_view>> {
+                    { "80", "80" }, { "9fff", "80" }, { "820020", "9f0020ff" },
+                    { "a0", "a0" }, { "a200010002", "a200010002" },
+                    { "5fff", "40" }, { "5f4041aaff", "41aa" },
+                    { "c240", "00" }, { "c3420001", "21" },
+                    { "c249010000000000000000", "c249010000000000000000" },
+                    { "c349010000000000000000", "c349010000000000000000" },
+                    { "d8799fff", "d87980" }, { "d87f80", "d87f80" },
+                    { "d905008100", "d905009f00ff" }, { "d9057880", "d9057880" },
+                    { "d866820080", "d87980" }, { "d86682009fff", "d87980" },
+                    { "d86682c2410780", "d9050080" },
+                    { "d86682c25f41004107ff80", "d9050080" },
+                    { "d86682c248ffffffffffffffff80", "d866821bffffffffffffffff80" },
+                    { "d86682188080", "d86682188080" },
+                    { "d866821bffffffffffffffff80", "d866821bffffffffffffffff80" } }) {
+                const auto bytes = uint8_vector::from_hex(input);
+                expect(nothrow([&] { data::validate_cbor(bytes); })) << input;
+                expect(nothrow([&] {
+                    allocator alloc {};
+                    const auto decoded = data::from_cbor(alloc, bytes);
+                    cbor::encoder enc {};
+                    decoded.to_cbor(enc);
+                    expect_equal(uint8_vector::from_hex(canonical), enc.cbor(), input);
+                })) << input;
+            }
+        };
+        "Data CBOR constructor numbers outside Word64 encode but cannot decode"_test = [] {
+            allocator alloc {};
+            for (const auto &[tag, hex]: std::initializer_list<std::pair<cpp_int, std::string_view>> {
+                    { -1, "d866822080" }, { cpp_int { 1 } << 64, "d86682c24901000000000000000080" } }) {
+                const auto value = data::constr(alloc, bint_type { alloc, tag }, data::list_type { alloc });
+                cbor::encoder enc {};
+                value.to_cbor(enc);
+                expect_equal(uint8_vector::from_hex(hex), enc.cbor(), hex);
+                expect(throws([&] { data::validate_cbor(enc.cbor()); })) << hex;
+                expect(throws([&] { data::from_cbor(alloc, enc.cbor()); })) << hex;
+            }
+        };
+        "Data CBOR rejects invalid major types, tags and trailing input"_test = [] {
+            for (const auto hex: {
+                    "60", "f5", "0001", "bf0001ff", "d87880", "d88080", "d904ff80", "d9057980",
+                    "d8668100", "d86683008000", "d8669f0080ff", "d866820000", "d879a0",
+                    "d86682c3410080", "d86682c25f4101480000000000000000ff80", "81bfff" }) {
+                allocator alloc {};
+                const auto bytes = uint8_vector::from_hex(hex);
+                expect(throws([&] { data::validate_cbor(bytes); })) << hex;
+                expect(throws([&] { data::from_cbor(alloc, bytes); })) << hex;
+            }
+        };
+        "Data CBOR limits each bytestring chunk to 64 bytes"_test = [] {
+            allocator alloc {};
+            const std::string chunk = "5840" + std::string(128, 'a');
+            const std::string oversized = "5841" + std::string(130, 'a');
+            for (const std::string prefix: { "", "c2", "c3" }) {
+                for (const auto &payload: { chunk, "5f" + chunk + "41aaff" }) {
+                    const auto bytes = uint8_vector::from_hex(prefix + payload);
+                    data::validate_cbor(bytes);
+                    const auto decoded = data::from_cbor(alloc, bytes);
+                    cbor::encoder enc {};
+                    decoded.to_cbor(enc);
+                    expect_equal(bytes, enc.cbor(), prefix + payload);
+                }
+                for (const auto &payload: { oversized, "5f" + oversized + "ff" }) {
+                    const auto bytes = uint8_vector::from_hex(prefix + payload);
+                    expect(throws([&] { data::validate_cbor(bytes); })) << prefix << payload;
+                    expect(throws([&] { data::from_cbor(alloc, bytes); })) << prefix << payload;
+                }
             }
         };
         "builtin_tags"_test = [] {

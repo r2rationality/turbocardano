@@ -3,6 +3,7 @@
  * Copyright (c) 2024-2026 R2 Rationality OÜ (info at r2rationality dot com)
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
+#include <limits>
 #include <turbo/cbor/zero2.hpp>
 #include <turbo/plutus/types.hpp>
 
@@ -80,6 +81,24 @@ namespace turbo::plutus {
             return negative ? -(result + 1) : result;
         }
 
+        uint64_t decode_constructor_index(cbor::zero2::value &v)
+        {
+            if (v.type() == cbor::major_type::uint) [[likely]]
+                return v.uint();
+            auto &tag = v.tag();
+            if (tag.id() != 2) [[unlikely]]
+                throw error("expected a non-negative Plutus constructor index");
+            uint64_t index = 0;
+            decode_bounded_bytes(tag.read(), [&](const buffer chunk) {
+                for (const auto byte: chunk) {
+                    if (index > (std::numeric_limits<uint64_t>::max() >> 8)) [[unlikely]]
+                        throw error("Plutus constructor index exceeds Word64");
+                    index = (index << 8) | byte;
+                }
+            });
+            return index;
+        }
+
         template<bool materialize>
         decode_result<materialize> decode_data(allocator *alloc, cbor::zero2::value &v)
         {
@@ -137,20 +156,18 @@ namespace turbo::plutus {
                             }
                             if (id == 102) {
                                 auto &value = tag.read();
-                                auto &it = value.array();
-                                id = it.read().uint();
+                                auto &it = value.array_sized();
+                                if (value.special_uint() != 2) [[unlikely]]
+                                    throw error("Plutus constructor tag 102 requires a pair");
+                                id = decode_constructor_index(it.read());
                                 auto &fields_value = it.read();
                                 if constexpr (materialize) {
                                     auto fields = decode_list<true>(alloc, fields_value);
-                                    if (!it.done()) [[unlikely]]
-                                        throw error("Plutus constructor tag 102 has trailing elements");
                                     bint_type constructor { *alloc, id };
                                     data_constr result { *alloc, constructor, std::move(fields) };
                                     return { *alloc, std::move(result) };
                                 } else {
                                     static_cast<void>(decode_list<false>(nullptr, fields_value));
-                                    if (!it.done()) [[unlikely]]
-                                        throw error("Plutus constructor tag 102 has trailing elements");
                                     return {};
                                 }
                             }
@@ -168,10 +185,11 @@ namespace turbo::plutus {
                     }
                 }
                 case cbor::major_type::map: {
+                    if (v.indefinite()) [[unlikely]]
+                        throw error("Plutus Data requires a definite-length map");
                     if constexpr (materialize) {
                         data::map_type result { *alloc };
-                        if (!v.indefinite()) [[likely]]
-                            result.reserve(v.special_uint());
+                        result.reserve(v.special_uint());
                         auto &it = v.map();
                         while (!it.done()) {
                             auto &key_value = it.read_key();
@@ -221,10 +239,15 @@ namespace turbo::plutus {
         }
     }
 
+    data data::from_cbor(allocator &alloc, cbor::zero2::value &v)
+    {
+        return decode_data<true>(&alloc, v);
+    }
+
     data data::from_cbor(allocator &alloc, const buffer bytes)
     {
         cbor::zero2::decoder dec { bytes };
-        auto result = decode_data<true>(&alloc, dec.read());
+        auto result = from_cbor(alloc, dec.read());
         if (!dec.done()) [[unlikely]]
             throw error("Plutus data contains trailing CBOR values");
         return result;

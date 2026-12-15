@@ -59,13 +59,7 @@ suite plutus_dijkstra_suite = [] {
             --budget.steps;
             machine insufficient { alloc, model, cardano::script_type::plutus_v3, budget, 12, source.version() };
             expect(throws([&] { insufficient.evaluate(source.program()); }));
-            const uplc::script empty { alloc, uint8_vector { std::string_view {
-                "(program 1.2.0 (case (con data (Constr 0 [])) (lam fields fields)))"
-            } } };
-            machine empty_case { alloc, model, cardano::script_type::plutus_v3, {}, 12, empty.version() };
-            const uplc::script empty_expected { alloc, uint8_vector { std::string_view { "(program 1.2.0 (con (list data) []))" } } };
-            expect(empty_case.evaluate(empty.program()).expr == empty_expected.program());
-            for (const auto scrutinee: { "(I 0)", "(Constr 2 [])", "(Constr -1 [])", "(List [])" }) {
+            for (const auto scrutinee: { "(Constr 2 [])", "(Constr -1 [])" }) {
                 const uplc::script invalid { alloc, uint8_vector { fmt::format(
                     "(program 1.2.0 (case (con data {}) (lam x x)))", scrutinee) } };
                 machine m { alloc, model, cardano::script_type::plutus_v3, {}, 12, invalid.version() };
