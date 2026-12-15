@@ -196,7 +196,7 @@ foreach(ITEST_SRC IN LISTS ITEST_SRCS)
 endforeach()
 
 file(GLOB_RECURSE TEST_SRCS CONFIGURE_DEPENDS lib/turbo/*.test.cpp)
-add_executable(tada-test src/run-test.cpp src/test-runner.cpp ${TEST_SRCS})
+add_executable(tada-test src/run-test.cpp src/test-runner.cpp src/test-process.cpp ${TEST_SRCS})
 target_precompile_headers(tada-test REUSE_FROM lib)
 
 file(GLOB_RECURSE BENCH_SRCS lib/turbo/*.bench.cpp)

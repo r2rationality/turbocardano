@@ -9,7 +9,6 @@
 #include <turbo/indexer.hpp>
 #include <turbo/indexer/test.hpp>
 #include <turbo/sync/mocks.hpp>
-#include <turbo/storage/test.hpp>
 
 using namespace turbo;
 using namespace turbo::indexer;
@@ -18,7 +17,7 @@ suite indexer_suite = [] {
     "indexer"_test = [] {
         scheduler sched { 4 };
         "create"_test = [&] {
-            const auto dir = storage::test_directory("indexer-create");
+            const auto dir = test_directory("indexer-create");
             file_remover remover;
             auto idxr = create_indexed_fixture(dir.path(), sched, remover);
             index::reader_multi<index::txo_use::item> reader { idxr.indexer().reader_paths("txo-use") };
@@ -34,7 +33,7 @@ suite indexer_suite = [] {
             const auto chain = sync::gen_chain({ .height=1 });
             for (const bool existing: { false, true }) {
                 const auto context = existing ? "restored slice" : "retried slice";
-                const auto dir = storage::test_directory("indexer-retained-slices");
+                const auto dir = test_directory("indexer-retained-slices");
                 file_remover remover;
                 const chunk_registry_settings_t settings { .ccfg=chain.cardano_cfg, .fr=remover, .sched=sched };
                 chunk_registry cr { dir.path(), settings };
@@ -96,7 +95,7 @@ suite indexer_suite = [] {
         };
 
         "rollback"_test = [&] {
-            const auto dir = storage::test_directory("indexer-rollback");
+            const auto dir = test_directory("indexer-rollback");
             file_remover remover;
             const auto chain = sync::gen_chain({ .height=3 });
             chunk_registry idxr { dir.path(), chunk_registry_settings_t { .ccfg=chain.cardano_cfg, .fr=remover, .sched=sched } };

@@ -633,6 +633,7 @@ template <class TSuite>
 struct suite {
   TSuite run{};
   std::string_view name{};
+  std::string_view file{};
   constexpr auto operator()() { run(); }
   constexpr auto operator()() const { run(); }
 };
@@ -1497,7 +1498,7 @@ template <class TPrinter = printer>
 class reporter {
  public:
   inline static void (*run_started)(){};
-  inline static void (*suite_finished)(std::size_t, std::size_t){};
+  inline static void (*suite_finished)(std::size_t, std::size_t, std::size_t, std::size_t){};
   inline static void (*test_started)(std::string_view, std::size_t, std::size_t){};
   inline static void (*test_finished)(std::size_t, std::size_t){};
 
@@ -1510,7 +1511,10 @@ class reporter {
   }
 
   auto on(events::suite_end) -> void {
-    if (suite_finished) suite_finished(tests_.pass + tests_.fail, asserts_.pass + asserts_.fail);
+    if (suite_finished) {
+      suite_finished(tests_.pass + tests_.fail, asserts_.pass + asserts_.fail,
+                     tests_.fail, asserts_.fail);
+    }
   }
 
   auto on(events::test_begin test_begin) -> void {
@@ -2071,7 +2075,7 @@ class runner {
       static_cast<void>(run());
     }
 
-    if (not dry_run_) {
+    if (not dry_run_ and report_on_exit_) {
       report_summary();
     }
 
@@ -2087,9 +2091,17 @@ class runner {
     reporter_ = {options.colors};
   }
 
+  auto suppress_summary() -> void { report_on_exit_ = false; }
+
+  [[nodiscard]] auto take_suites() {
+    run_ = true;
+    suppress_summary();
+    return std::exchange(suites_, {});
+  }
+
   template <class TSuite>
   auto on(events::suite<TSuite> suite) {
-    suites_.emplace_back(suite.run, suite.name);
+    suites_.push_back({suite.run, suite.name, suite.file});
   }
 
   template <class... Ts>
@@ -2237,12 +2249,13 @@ class runner {
   [[nodiscard]] auto run(run_cfg rc = {}) -> bool {
     run_ = true;
     reporter_.on(events::run_begin{.argc = rc.argc, .argv = rc.argv});
-    for (const auto& [suite, suite_name] : suites_) {
+    for (const auto& entry : suites_) {
+      const auto suite_name = entry.name;
       // add reporter in/out
       if constexpr (requires { reporter_.on(events::suite_begin{}); }) {
         reporter_.on(events::suite_begin{.type = "suite", .name = suite_name});
       }
-      suite();
+      entry.run();
       if constexpr (requires { reporter_.on(events::suite_end{}); }) {
         reporter_.on(events::suite_end{.type = "suite", .name = suite_name});
       }
@@ -2265,7 +2278,8 @@ class runner {
 
  protected:
   TReporter reporter_{};
-  std::vector<std::pair<void (*)(), std::string_view>> suites_{};
+  std::vector<events::suite<void (*)()>> suites_{};
+  bool report_on_exit_{true};
   std::size_t level_{};
   bool run_{};
   std::size_t fails_{};
@@ -3075,10 +3089,12 @@ struct suite {
   reflection::source_location location{};
   std::string_view name = std::string_view(suite_name);
   template <class TSuite>
-  constexpr /*explicit(false)*/ suite(TSuite _suite) {
+  constexpr /*explicit(false)*/ suite(TSuite _suite,
+      reflection::source_location sl = reflection::source_location::current())
+      : location{sl} {
     static_assert(1 == sizeof(_suite));
     detail::on<decltype(+_suite)>(
-        events::suite<decltype(+_suite)>{.run = +_suite, .name = name});
+        events::suite<decltype(+_suite)>{.run = +_suite, .name = name, .file = sl.file_name()});
   }
 };
 

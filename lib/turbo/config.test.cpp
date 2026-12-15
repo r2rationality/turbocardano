@@ -5,6 +5,7 @@
 
 #include <cstdlib>
 #include <concepts>
+#include <turbo/common/scope-exit.hpp>
 #include <turbo/common/test.hpp>
 #include <turbo/config.hpp>
 
@@ -40,8 +41,8 @@ suite config_suite = [] {
                 expect(throws<error>([&] { configs_dir::network_path(name); }));
         };
         "network requires only config.json"_test = [] {
-            const std::string name{"test-network-path"};
-            const file::tmp_directory dir{install_path("etc/" + name)};
+            const auto dir = test_directory(install_path("etc/test-network-path"));
+            const auto name = std::filesystem::path { dir.path() }.filename().string();
             expect(throws<error>([&] { configs_dir::network_path(name); }));
             const auto path = dir.path() + "/config.json";
             json::save_pretty(path, json::object{});
@@ -75,20 +76,24 @@ suite config_suite = [] {
         "non-standard-location"_test = [] {
             expect(std::getenv("TURBO_ETC") == nullptr);
             expect_equal(install_path("etc/mainnet"), configs_dir::default_path());
-            my_setenv("TURBO_ETC", "./etc-missing");
-            expect(std::getenv("TURBO_ETC") != nullptr);
-            expect_equal(std::string { "./etc-missing" }, configs_dir::default_path());
-            expect(throws([] { configs_dir cfg { configs_dir::default_path() }; }));
-            my_setenv("TURBO_ETC", nullptr);
+            {
+                const scope_exit restore { [] { my_setenv("TURBO_ETC", nullptr); } };
+                my_setenv("TURBO_ETC", "./etc-missing");
+                expect(std::getenv("TURBO_ETC") != nullptr);
+                expect_equal(std::string { "./etc-missing" }, configs_dir::default_path());
+                expect(throws([] { configs_dir cfg { configs_dir::default_path() }; }));
+            }
             expect(std::getenv("TURBO_ETC") == nullptr);
         };
         "non-standard-location override"_test = [] {
             expect(std::getenv("TURBO_ETC") == nullptr);
             expect_equal(install_path("etc/mainnet"), configs_dir::default_path());
-            configs_dir::set_default_path("./new-path");
-            expect(configs_dir::default_path() == "./new-path") << configs_dir::default_path();
-            expect(throws([] { configs_dir cfg { configs_dir::default_path() }; }));
-            configs_dir::set_default_path({});
+            {
+                const scope_exit restore { [] { configs_dir::set_default_path({}); } };
+                configs_dir::set_default_path("./new-path");
+                expect(configs_dir::default_path() == "./new-path") << configs_dir::default_path();
+                expect(throws([] { configs_dir cfg { configs_dir::default_path() }; }));
+            }
             expect_equal(install_path("etc/mainnet"), configs_dir::default_path());
         };
         "mock"_test = [] {

@@ -157,8 +157,8 @@ suite turbo_sync_base_suite = [] {
             expect(!cr.tx());
         };
         "cleanup after recoverable progress"_test = [] {
-            static const std::string data_dir { "./tmp/test-sync-base-cleanup" };
-            std::filesystem::remove_all(data_dir);
+            const auto directory = test_directory("test-sync-base-cleanup");
+            const auto &data_dir = directory.path();
             const auto chain = gen_chain();
             file_remover remover {};
             chunk_registry cr { data_dir, chunk_registry_settings_t { .ccfg=chain.cardano_cfg, .fr=remover } };

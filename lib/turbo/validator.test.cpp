@@ -9,7 +9,6 @@
 #include <turbo/chunk-registry.hpp>
 #include <turbo/common/test.hpp>
 #include <turbo/index/tx.hpp>
-#include <turbo/storage/test.hpp>
 #include <turbo/sync/mocks.hpp>
 
 namespace {
@@ -163,7 +162,8 @@ suite validator_suite = [] {
             cr.accept_anything_or_throw({}, *chain.tip, [&] { cr.add_buffer(0, uint8_vector { chain.data }); });
             expect_equal(cr.valid_end_offset(), chain.data.size());
         };
-        static std::string data_dir { "tmp/validator" };
+        const auto temporary = test_directory("validator");
+        const auto &data_dir = temporary.path();
         "success"_test = [&] {
             std::filesystem::remove_all(data_dir);
             const std::string chunk1_name { "chunk1.chunk" };
@@ -784,9 +784,9 @@ suite validator_suite = [] {
             }
         };
         "snapshot certified core reload"_test = [] {
-            const std::string dir { "tmp/validator-snapshot-core" };
+            const auto directory = test_directory("validator-snapshot-core");
+            const auto &dir = directory.path();
             const auto chunk_path = fmt::format("{}/chain.chunk", dir);
-            std::filesystem::remove_all(dir);
             const auto chain = gen_chain();
             zstd::write(chunk_path, chain.data);
             uint64_t core_offset = 0;
@@ -811,9 +811,9 @@ suite validator_suite = [] {
             expect(core && core->end_offset == core_offset);
         };
         "VRF-disabled validation has no certified core"_test = [] {
-            const std::string dir { "tmp/validator-no-vrf-core" };
+            const auto directory = test_directory("validator-no-vrf-core");
+            const auto &dir = directory.path();
             const auto chunk_path = fmt::format("{}/chain.chunk", dir);
-            std::filesystem::remove_all(dir);
             const auto chain = gen_chain();
             zstd::write(chunk_path, chain.data);
             chunk_registry cr { dir, chunk_registry_settings_t { .validate_vrf=false, .ccfg=cardano::config { chain.cfg } } };
@@ -1104,7 +1104,7 @@ suite validator_suite = [] {
         "startup reconciles snapshots and indexes"_test = [] {
             const auto chain = gen_chain({ .height=3 });
             scheduler sched { 4 };
-            const auto baseline_dir = storage::test_directory("validator-recovery-baseline");
+            const auto baseline_dir = test_directory("validator-base");
             cardano::ledger::state expected_ledger { chain.cardano_cfg, sched, cardano::ledger::state::init_mode::empty };
             {
                 file_remover remover;
@@ -1145,7 +1145,7 @@ suite validator_suite = [] {
                     "malformed ledger metadata", "invalid ledger entry", "missing latest snapshot",
                     "corrupt latest snapshot", "wrong snapshot branch", "legacy snapshot metadata" }) {
                 const auto &[source, expected_transactions] = damage == "index ahead" ? ahead_baseline : saved_baseline;
-                const auto dir = storage::test_directory("validator-independent-recovery");
+                const auto dir = test_directory("validator-case");
                 std::filesystem::copy(source, dir.path(), std::filesystem::copy_options::recursive);
                 file_remover remover;
                 const chunk_registry_settings_t settings { .ccfg=chain.cardano_cfg, .fr=remover, .sched=sched };

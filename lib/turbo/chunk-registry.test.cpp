@@ -97,7 +97,8 @@ suite chunk_registry_suite = [] {
 
     "chunk_registry"_test = [] {
         static std::string data_dir = storage::sample_registry_path();
-        static std::string tmp_data_dir = install_path("./tmp/chunk-registry");
+        const auto scratch = test_directory("chunk-registry");
+        const auto tmp_data_dir = install_path(scratch.path());
 
         const auto clear_tmp_data_dir = [&] {
             std::filesystem::remove_all(tmp_data_dir);
@@ -477,7 +478,7 @@ suite chunk_registry_suite = [] {
                 { damage_t::restore_state, "unfinished metadata restoration" }
             };
             scheduler sched { 4 };
-            const auto baseline = storage::test_directory("chunk-registry-open-policy-baseline");
+            const auto baseline = test_directory("registry-base");
             std::filesystem::path chunk_file, snapshot_file;
             std::string slice_id;
             {
@@ -493,7 +494,7 @@ suite chunk_registry_suite = [] {
             for (const auto mode: { chunk_registry::mode::store, chunk_registry::mode::index }) {
                 for (const auto &[damage, name]: cases) {
                     const auto context = fmt::format("{}: {}", mode == chunk_registry::mode::store ? "store" : "index", name);
-                    const auto dir = storage::test_directory("chunk-registry-open-policy");
+                    const auto dir = test_directory("registry-case");
                     const auto root = std::filesystem::canonical(dir.path());
                     std::filesystem::copy(baseline.path(), root, std::filesystem::copy_options::recursive);
                     file_remover remover;

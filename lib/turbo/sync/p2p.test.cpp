@@ -7,7 +7,6 @@
 #include <iterator>
 #include <turbo/cardano.hpp>
 #include <turbo/common/test.hpp>
-#include <turbo/storage/test.hpp>
 #include <turbo/sync/mocks.hpp>
 #include <turbo/sync/p2p.hpp>
 
@@ -38,7 +37,8 @@ namespace {
 
 suite sync_p2p_suite = [] {
     "sync::p2p"_test = [] {
-        const std::string data_dir { "./tmp/test-sync-p2p" };
+        const auto directory = test_directory("test-sync-p2p");
+        const auto &data_dir = directory.path();
         peer_selection_simple ps;
         mock_chain_config mock_cfg {};
         const auto good_chain = gen_chain(mock_cfg);
@@ -253,7 +253,7 @@ suite sync_p2p_suite = [] {
         const auto check_follow_rollback_mode = [&](const rollback_fixture &fixture, const rollback_case scenario,
             const validator::validation_mode validation, const std::source_location &loc) {
             const auto context = fmt::format("rollback case from {}", loc);
-            const auto dir = storage::test_directory("sync-p2p-rollback-limit");
+            const auto dir = test_directory("p2p-rollback");
             const auto &anchor = fixture.points[6];
             const auto &deep = fixture.points[5];
             const auto &original_tip = fixture.points.back();
@@ -274,7 +274,7 @@ suite sync_p2p_suite = [] {
                 // Control: without the follower guard, this shorter prefix really
                 // is accepted. The interruption cases must not pass just because
                 // ordinary chain selection already rejects their candidate.
-                const auto control_dir = storage::test_directory("sync-p2p-shorter-density-control");
+                const auto control_dir = test_directory("p2p-control");
                 file_remover control_remover;
                 chunk_registry control { control_dir.path(), chunk_registry_settings_t {
                     .validate_vrf=false, .continuous=true, .ccfg=fixture.cfg, .fr=control_remover, .sched=rollback_sched } };

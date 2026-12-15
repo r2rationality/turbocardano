@@ -16,17 +16,22 @@
 #include <turbo/config.hpp>
 
 namespace turbo {
-    int run_tests(const int argc, const char **argv)
+    void init_tests(const char *binary)
     {
 #ifdef MI_OVERRIDE
         std::cerr << "DT_INIT: mimalloc " << mi_version() << '\n';
 #endif
-        consider_bin_dir(argv[0]);
+        consider_bin_dir(binary);
         for (const auto &sink: logger::get().sinks()) {
             if (const auto console = std::dynamic_pointer_cast<spdlog::sinks::stderr_color_sink_mt>(sink))
                 console->set_level(logger::level::err);
         }
-        logger::debug("run-test {}", argv[0]);
+        logger::debug("run-test {}", binary);
+    }
+
+    int run_tests(const int argc, const char **argv)
+    {
+        init_tests(argv[0]);
         auto &runner = boost::ut::cfg<boost::ut::override>;
         if (argc >= 2) {
             std::cerr << "using test-filter mask: " << argv[1] << '\n';

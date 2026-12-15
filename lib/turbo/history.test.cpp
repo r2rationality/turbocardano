@@ -7,14 +7,13 @@
 #include <turbo/common/test.hpp>
 #include <turbo/history.hpp>
 #include <turbo/indexer/test.hpp>
-#include <turbo/storage/test.hpp>
 
 using namespace turbo;
 
 suite history_suite = [] {
     "history"_test = [] {
         "simple reconstruction"_test = [] {
-            const auto dir = storage::test_directory("history-indexed-fixture");
+            const auto dir = test_directory("history-indexed-fixture");
             scheduler sched { 4 };
             file_remover remover;
             auto idxr = indexer::create_indexed_fixture(dir.path(), sched, remover);

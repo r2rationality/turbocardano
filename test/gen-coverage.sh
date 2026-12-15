@@ -120,7 +120,7 @@ PROFILE_PATTERN="$PROFILE_DIR/%p-%m.profraw"
 find "$SOURCE_DIR/lib/turbo" "$SOURCE_DIR/src" -type f \
     \( -name '*.cpp' -o -name '*.hpp' -o -name '*.ipp' \) \
     ! -name '*.test.cpp' ! -name '*.bench.cpp' ! -name '*.fuzz.cpp' \
-    ! -name 'run-test.cpp' ! -name 'run-bench.cpp' ! -name 'test-runner.*' -print0 |
+    ! -name 'run-test.cpp' ! -name 'run-bench.cpp' ! -name 'test-runner.*' ! -name 'test-process.*' -print0 |
     LC_ALL=C sort -z > "$PROFILE_DIR/source-candidates.nul"
 
 REPORT_SOURCES=()

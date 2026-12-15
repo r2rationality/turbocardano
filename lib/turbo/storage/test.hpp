@@ -1,21 +1,11 @@
 #pragma once
 
-#include <random>
+#include <turbo/common/test.hpp>
 #include <turbo/storage/replay.hpp>
 #include <turbo/config.hpp>
 #include <turbo/zpp.hpp>
 
 namespace turbo::storage {
-    inline file::tmp_directory test_directory(const std::string_view prefix)
-    {
-        std::random_device random;
-        for (;;) {
-            const auto name = fmt::format("{}-{:08x}{:08x}", prefix, random(), random());
-            if (std::filesystem::create_directory(std::filesystem::temp_directory_path() / name))
-                return file::tmp_directory { name };
-        }
-    }
-
     inline const std::string &sample_registry_path()
     {
         static const auto directory = test_directory("chunk-registry-sample");
