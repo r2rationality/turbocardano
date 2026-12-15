@@ -65,19 +65,19 @@ suite cardano_common_suite = [] {
 
             expect(cardano::slot::from_epoch(0, cfg) == 0);
             expect(cardano::slot::from_epoch(208, cfg) == 208 * 21600);
-            expect(cardano::slot::from_epoch(213, cfg) == 6652800_u);
-            expect(cardano::slot::from_epoch(214, cfg) == 7084800_u);
-            expect(cardano::slot::from_epoch(215, cfg) == 7516800_u);
+            expect(cardano::slot::from_epoch(213, cfg) == 6652800U);
+            expect(cardano::slot::from_epoch(214, cfg) == 7084800U);
+            expect(cardano::slot::from_epoch(215, cfg) == 7516800U);
 
             // convert a timepoint on the 2024-03-22 in unix time to a cardano slot
             const auto st1 = cardano::slot::from_time(std::chrono::system_clock::time_point { std::chrono::seconds { 1'711'093'053 } }, cfg);
-            expect(st1 == 119526762_ull);
+            expect(st1 == 119526762ULL);
         };
         "chunk_id"_test = [&] {
-            expect(cardano::slot { 4363200, cfg }.chunk_id() == 202_ull);
-            expect(cardano::slot { 4492840, cfg }.chunk_id() == 208_ull);
-            expect(cardano::slot { 4514400, cfg }.chunk_id() == 209_ull);
-            expect(cardano::slot { 4557600, cfg }.chunk_id() == 211_ull);
+            expect(cardano::slot { 4363200, cfg }.chunk_id() == 202ULL);
+            expect(cardano::slot { 4492840, cfg }.chunk_id() == 208ULL);
+            expect(cardano::slot { 4514400, cfg }.chunk_id() == 209ULL);
+            expect(cardano::slot { 4557600, cfg }.chunk_id() == 211ULL);
         };
         "tx_size"_test = [] {
             for (const auto &[sz, exp_sz]: {

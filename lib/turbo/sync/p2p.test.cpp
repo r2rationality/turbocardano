@@ -798,10 +798,10 @@ suite sync_p2p_suite = [] {
             cardano_client_manager_mock ccm { data };
             sync::p2p::syncer s { cr, ps, ccm };
             s.sync(s.find_peer(), 50'000, validation_mode_t::none);
-            expect(cr.max_slot() == 50'000_ull);
+            expect(cr.max_slot() == 50'000ULL);
             expect_equal(cr.chunks().size(), 3);
             s.sync(s.find_peer(), {}, validation_mode_t::none);
-            expect(cr.max_slot() == 80'000_ull);
+            expect(cr.max_slot() == 80'000ULL);
             expect_equal(cr.chunks().size(), 4);
             expect_equal(cr.num_blocks(), 4);
         };

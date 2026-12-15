@@ -32,7 +32,7 @@ suite indexer_suite = [] {
                 while (reader.read(i)) {
                     ++read_count;
                 }
-                expect(read_count == 244'802_ull) << read_count;
+                expect(read_count == 244'802ULL) << read_count;
                 expect(read_count == reader.size());
             }
         };

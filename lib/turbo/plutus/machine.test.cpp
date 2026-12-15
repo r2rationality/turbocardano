@@ -3,6 +3,7 @@
  * Copyright (c) 2024-2026 R2 Rationality OÜ (info at r2rationality dot com)
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
+#include <source_location>
 #include <turbo/common/scheduler.hpp>
 #include <turbo/common/test.hpp>
 #include <turbo/plutus/conformance-data.hpp>
@@ -115,7 +116,7 @@ namespace {
         return fmt::format("{}", m.evaluate(s.program()).expr);
     }
 
-    void test_script(const std::filesystem::path &path, const optional_budget &budget={}, const reflection::source_location &loc=reflection::source_location::current())
+    void test_script(const std::filesystem::path &path, const optional_budget &budget={}, const std::source_location &loc=std::source_location::current())
     {
         plutus::allocator alloc {};
         const auto exp_path = fmt::format("{}.uplc.expected", (path.parent_path() / path.stem()).string());

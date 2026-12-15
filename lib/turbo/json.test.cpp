@@ -13,7 +13,7 @@ suite json_suite = [] {
     "json"_test = [] {
         "load genesis"_test = [] {
             auto genesis = json::load("./etc/mainnet/shelley-genesis.json");
-            expect(genesis.at("genDelegs").as_object().size() == 7_u);
+            expect(genesis.at("genDelegs").as_object().size() == 7U);
         };
         "save_pretty object"_test = [] {
             file::tmp t { "json-save-pretty-object-test.json" };

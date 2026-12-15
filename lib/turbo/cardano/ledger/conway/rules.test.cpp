@@ -129,12 +129,12 @@ suite cardano_ledger_conway_rules_suite = [] {
                 gap_test_state same {};
                 same._params.protocol_ver.major = major;
                 expect(nothrow([&] { same._process_timed_updates(updates(same, 1)); }));
-                expect(same._proposals.size() == 1_u);
+                expect(same._proposals.size() == 1U);
                 expect(!same._certificate_tx.has_value());
                 gap_test_state next {};
                 next._params.protocol_ver.major = major;
                 expect(nothrow([&] { next._process_timed_updates(updates(next, 2)); }));
-                expect(next._proposals.size() == 1_u);
+                expect(next._proposals.size() == 1U);
                 expect(!next._certificate_tx.has_value());
 
                 gap_test_state retired {};
@@ -290,10 +290,10 @@ suite cardano_ledger_conway_rules_suite = [] {
                 st.seed(id, 25);
                 if (major == 9 || major == 12) {
                     expect(nothrow([&] { st._process_timed_updates(updates(reward)); }));
-                    expect(st._accounts.at(id).reward == 0_u);
+                    expect(st._accounts.at(id).reward == 0U);
                 } else {
                     expect(throws([&] { st._process_timed_updates(updates(reward)); }));
-                    expect(st._accounts.at(id).reward == 25_u);
+                    expect(st._accounts.at(id).reward == 25U);
                 }
 
                 gap_test_state delegated {};
@@ -301,7 +301,7 @@ suite cardano_ledger_conway_rules_suite = [] {
                 delegated.seed(id, 25);
                 delegated.delegate_vote(id, drep_t {}, {});
                 expect(nothrow([&] { delegated._process_timed_updates(updates(reward)); }));
-                expect(delegated._accounts.at(id).reward == 0_u);
+                expect(delegated._accounts.at(id).reward == 0U);
 
                 auto script_reward = reward;
                 script_reward[0] = 0xF1;
@@ -310,7 +310,7 @@ suite cardano_ledger_conway_rules_suite = [] {
                 script._params.protocol_ver.major = major;
                 script.seed(script_id, 25);
                 expect(nothrow([&] { script._process_timed_updates(updates(script_reward)); }));
-                expect(script._accounts.at(script_id).reward == 0_u);
+                expect(script._accounts.at(script_id).reward == 0U);
             }
         };
 
@@ -322,9 +322,9 @@ suite cardano_ledger_conway_rules_suite = [] {
             expect(throws([&] { st.withdraw_reward(id, 25); }));
             st.seed(id, 25);
             expect(throws([&] { st.withdraw_reward(id, 24); }));
-            expect(st._accounts.at(id).reward == 25_u);
+            expect(st._accounts.at(id).reward == 25U);
             expect(nothrow([&] { st.withdraw_reward(id, 25); }));
-            expect(st._accounts.at(id).reward == 0_u);
+            expect(st._accounts.at(id).reward == 0U);
         };
 
         "CIP-181 permits undelegated withdrawals at the PV12 boundary"_test = [] {
@@ -337,7 +337,7 @@ suite cardano_ledger_conway_rules_suite = [] {
                 expect_equal(st._accounts.at(id).reward, amount);
                 st._params.protocol_ver = { 12, 0 };
                 expect(nothrow([&] { st.withdraw_reward(id, amount); }));
-                expect(st._accounts.at(id).reward == 0_u);
+                expect(st._accounts.at(id).reward == 0U);
                 expect(!st._accounts.at(id).vote_deleg.has_value());
             }
         };
@@ -354,12 +354,12 @@ suite cardano_ledger_conway_rules_suite = [] {
                 // Cached account data does not establish stake registration.
                 st._accounts[id].reward = 25;
                 expect(throws([&] { st.withdraw_reward(id, 25); }));
-                expect(st._accounts.at(id).reward == 25_u);
+                expect(st._accounts.at(id).reward == 25U);
                 st.seed(id, 25);
                 expect(throws([&] { st.withdraw_reward(id, 26); }));
-                expect(st._accounts.at(id).reward == 25_u);
+                expect(st._accounts.at(id).reward == 25U);
                 expect(nothrow([&] { st.withdraw_reward(id, 25); }));
-                expect(st._accounts.at(id).reward == 0_u);
+                expect(st._accounts.at(id).reward == 0U);
             }
         };
 
@@ -417,7 +417,7 @@ suite cardano_ledger_conway_rules_suite = [] {
             auto &proposal = st._proposals[gov_action_id_t {}];
             proposal.proposal.return_addr = id;
             proposal.proposal.deposit = 7;
-            expect(st._compute_pool_voting_power().get(pool_hash {}) == 7_u);
+            expect(st._compute_pool_voting_power().get(pool_hash {}) == 7U);
         };
 
         "PV11 DRep snapshots count returned and pending proposal deposits once"_test = [] {
@@ -806,19 +806,19 @@ suite cardano_ledger_conway_rules_suite = [] {
             expect(!rules::ratify::withdrawals_can_withdraw(action, st));
             expect(!static_cast<bool>(rules::enact::treasury_withdrawal(st, {}, wdrl)));
             expect(st.withdrawals.empty());
-            expect(st.treasury == 0_u);
+            expect(st.treasury == 0U);
             wdrl.withdrawals.clear();
             wdrl.withdrawals.emplace(gap_reward(1), 4);
             st.treasury = 4;
             expect(static_cast<bool>(rules::enact::treasury_withdrawal(st, {}, wdrl)));
-            expect(st.treasury == 0_u);
-            expect(st.withdrawals.at(static_cast<stake_ident>(gap_reward(1))) == 4_u);
+            expect(st.treasury == 0U);
+            expect(st.withdrawals.at(static_cast<stake_ident>(gap_reward(1))) == 4U);
             expect(!static_cast<bool>(rules::enact::treasury_withdrawal(st, {}, wdrl)));
             st.treasury = 1;
             st.withdrawals[static_cast<stake_ident>(gap_reward(1))] = UINT64_MAX;
             wdrl.withdrawals.begin()->second = 1;
             expect(!static_cast<bool>(rules::enact::treasury_withdrawal(st, {}, wdrl)));
-            expect(st.treasury == 1_u);
+            expect(st.treasury == 1U);
             expect(st.withdrawals.at(static_cast<stake_ident>(gap_reward(1))) == UINT64_MAX);
         };
 
@@ -849,14 +849,14 @@ suite cardano_ledger_conway_rules_suite = [] {
             st.seed(id, 1);
             expect(throws([&] { st.process_cert(unreg_cert { id, 10 }, {}); }));
             expect(st._accounts.at(id).ptr.has_value());
-            expect(st._accounts.at(id).reward == 1_u);
+            expect(st._accounts.at(id).reward == 1U);
             st._accounts.at(id).reward = 0;
             expect(throws([&] { st.process_cert(unreg_cert { id, 9 }, {}); }));
-            expect(st._accounts.at(id).deposit == 10_u);
+            expect(st._accounts.at(id).deposit == 10U);
             st._params.key_deposit = 20;
             st.process_cert(stake_dereg_cert { id }, {});
             expect(!st._accounts.at(id).ptr.has_value());
-            expect(st._deposited == 0_u);
+            expect(st._deposited == 0U);
             expect(throws([&] { st.process_cert(stake_dereg_cert { id }, {}); }));
         };
 
@@ -866,10 +866,10 @@ suite cardano_ledger_conway_rules_suite = [] {
             expect(throws([&] { st.process_cert(reg_cert { id, 9 }, {}); }));
             expect(!st.has_stake(id));
             st.process_cert(stake_reg_cert { id }, {});
-            expect(st._accounts.at(id).deposit == 10_u);
+            expect(st._accounts.at(id).deposit == 10U);
             expect(throws([&] { st.process_cert(reg_cert { id, 10 }, {}); }));
             st._register_delegating_stake(id, 0, {});
-            expect(st._accounts.at(id).deposit == 10_u);
+            expect(st._accounts.at(id).deposit == 10U);
             expect(throws([&] { st._register_delegating_stake(id, 10, {}); }));
         };
 

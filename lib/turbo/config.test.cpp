@@ -101,7 +101,7 @@ suite config_suite = [] {
             });
             configs_mock cfg { std::move(cfg_data) };
             expect(cfg.at("turbo").at("vkey").as_string() == std::string_view { "F961D8754397FA2C39D69C97D598566A5E03C34E40FF71DB792E103380E7C105" });
-            expect(cfg.at("cardano").at("networkMagic").as_int64() == 764824073_ll);
+            expect(cfg.at("cardano").at("networkMagic").as_int64() == 764824073LL);
         };
         "consider_bin_dir"_test = [] {
             const std::string test_file { "tmp/file.txt" };

@@ -14,6 +14,7 @@
 #include <vector>
 #include <nanobench.h>
 #include <turbo/common/file.hpp>
+#include <turbo/common/text.hpp>
 #include <turbo/plutus/flat.hpp>
 #include <turbo/plutus/machine.hpp>
 #include "common.hpp"
@@ -53,7 +54,7 @@ namespace turbo::cli::plutus_vm_benchmark {
             const auto min_iterations = parse_positive_size(opts, "iterations");
             const auto min_time = parse_duration(opts.at("min-time").value());
             const auto max_iterations = parse_positive_size(opts, "max-iterations");
-            const auto warmup = from_str<size_t>(opts.at("warmup").value());
+            const auto warmup = from_text<size_t>(opts.at("warmup").value());
             if (max_iterations < min_iterations) [[unlikely]]
                 throw error("--max-iterations must be greater than or equal to --iterations");
             auto paths = file::files_with_ext_path(args.at(0), ".flat");
@@ -97,7 +98,7 @@ namespace turbo::cli::plutus_vm_benchmark {
     private:
         static size_t parse_positive_size(const options &opts, const std::string_view name)
         {
-            const auto value = from_str<size_t>(opts.at(std::string { name }).value());
+            const auto value = from_text<size_t>(opts.at(std::string { name }).value());
             if (value == 0) [[unlikely]]
                 throw error{"--{} must be greater than zero", name};
             return value;

@@ -731,13 +731,13 @@ suite validator_suite = [] {
             const auto chain1 = gen_chain();
             zstd::write(chunk1_path, chain1.data);
             chunk_registry cr { data_dir, chunk_registry_settings_t { .ccfg=cardano::config { chain1.cfg } } };
-            expect(cr.valid_end_offset() == 0_ull);
+            expect(cr.valid_end_offset() == 0ULL);
             const auto ex_ptr = cr.accept_progress({}, *chain1.tip, [&] {
                 throw error("some failure, rollback now");
                 cr.add_file(0, chunk1_path);
             });
             expect(static_cast<bool>(ex_ptr));
-            expect(cr.valid_end_offset() == 0_ull);
+            expect(cr.valid_end_offset() == 0ULL);
         };
         "progress_despite_failure"_test = [&] {
             std::filesystem::remove_all(data_dir);
@@ -746,7 +746,7 @@ suite validator_suite = [] {
             const auto chain1 = gen_chain();
             zstd::write(chunk1_path, chain1.data);
             chunk_registry cr { data_dir, chunk_registry_settings_t { .ccfg=cardano::config { chain1.cfg } } };
-            expect(cr.valid_end_offset() == 0_ull);
+            expect(cr.valid_end_offset() == 0ULL);
             const auto ex_ptr = cr.accept_progress({}, *chain1.tip, [&] {
                 cr.add_file(0, chunk1_path);
                 throw error("some failure, rollback now");
@@ -762,7 +762,7 @@ suite validator_suite = [] {
             const auto chain1 = gen_chain({ .failure_height=failure_height });
             zstd::write(chunk1_path, chain1.data);
             chunk_registry cr { data_dir, chunk_registry_settings_t { .ccfg=cardano::config { chain1.cfg } } };
-            expect(cr.valid_end_offset() == 0_ull);
+            expect(cr.valid_end_offset() == 0ULL);
             const auto ex_ptr = cr.accept_progress({}, *chain1.tip, [&] {
                 cr.add_file(0, chunk1_path);
             });

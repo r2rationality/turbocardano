@@ -876,9 +876,9 @@ suite chunk_registry_suite = [] {
         "empty"_test = [&] {
             std::filesystem::remove_all(tmp_data_dir);
             chunk_registry cr { tmp_data_dir };
-            expect(cr.num_bytes() == 0_ull);
-            expect(cr.num_compressed_bytes() == 0_ull);
-            expect(cr.max_slot() == 0_ull);
+            expect(cr.num_bytes() == 0ULL);
+            expect(cr.num_compressed_bytes() == 0ULL);
+            expect(cr.max_slot() == 0ULL);
             expect(cr.empty());
             expect(!cr.has_epoch(0));
             expect(cr.epochs().empty());
@@ -893,22 +893,22 @@ suite chunk_registry_suite = [] {
             chunk_registry cr { data_dir, chunk_registry_settings_t { .mode=chunk_registry::mode::store } };
             "create chunk registry"_test = [&cr] {
                 expect(!cr.empty());
-                expect(cr.num_bytes() == 175'115'499_u) << cr.num_bytes();
+                expect(cr.num_bytes() == 175'115'499U) << cr.num_bytes();
             };
             "find"_test = [&cr] {
                 expect(!cr.empty());
                 const auto rel_path = cr.find_offset(100'000'000).rel_path();
                 expect_equal(rel_path, "chunk/47F62675C9B0161211B9261B7BB1CF801EDD4B9C0728D9A6C7A910A1581EED41.zstd");
                 expect(throws([&cr] { cr.find_offset(200'000'000); }));
-                expect(cr.find_block_by_offset(100'000'000).offset == 99'936'542_ull);
+                expect(cr.find_block_by_offset(100'000'000).offset == 99'936'542ULL);
                 expect(throws([&cr] { cr.find_block_by_offset(200'000'000); }));
-                expect(cr.find_last_block_hash(cardano::block_hash::from_hex("EF282E85A8EF8A9C31D255C736F52AA0D52BEA260276BF2FB4AF3ADB700D0F1B")).offset == 84'430'954_ull);
+                expect(cr.find_last_block_hash(cardano::block_hash::from_hex("EF282E85A8EF8A9C31D255C736F52AA0D52BEA260276BF2FB4AF3ADB700D0F1B")).offset == 84'430'954ULL);
                 expect(throws([&cr] { cr.find_last_block_hash(cardano::block_hash {}); }));
                 expect(cr.find_block_by_offset(100'000'000).slot == 71420546ULL) << fmt::format("{}", cr.find_block_by_offset(100'000'000).slot);
                 expect(throws([&cr] { cr.find_block_by_offset(200'000'000); }));
-                expect(cr.find_block_by_slot(71431152).offset == 120'772'796_ull);
+                expect(cr.find_block_by_slot(71431152).offset == 120'772'796ULL);
                 expect(throws([&cr] { cr.find_block_by_slot(72'000'000); }));
-                expect(cr.find_offset_it(100'000'000)->second.offset == 84'430'954_ull);
+                expect(cr.find_offset_it(100'000'000)->second.offset == 84'430'954ULL);
                 expect(throws([&cr] { cr.find_offset_it(200'000'000); }));
             };
             "latest_block_after_slot"_test = [&] {

@@ -63,10 +63,10 @@ suite conway_validation_suite = [] {
         tx.parse_witnesses(witness_value.get());
         conway_validation checks {};
         checks.collect(tx, {});
-        expect(tx.votes().size() == 6_u);
-        expect(checks.credentials.keys.size() == 1_u);
-        expect(checks.credentials.scripts.size() == 1_u);
-        expect(checks.credentials.purposes.size() == 1_u);
+        expect(tx.votes().size() == 6U);
+        expect(checks.credentials.keys.size() == 1U);
+        expect(checks.credentials.scripts.size() == 1U);
+        expect(checks.credentials.purposes.size() == 1U);
         const redeemer_id pointer { redeemer_tag::vote, 1 };
         expect(checks.credentials.purposes.contains(pointer));
         if (const auto it = checks.credentials.purposes.find(pointer); it != checks.credentials.purposes.end())
@@ -98,14 +98,14 @@ suite conway_validation_suite = [] {
         conway_validation checks {};
         checks.collect(tx, {});
         expect(checks.credentials.keys.empty());
-        expect(checks.credentials.scripts.size() == 1_u);
-        expect(checks.credentials.purposes.size() == 2_u);
+        expect(checks.credentials.scripts.size() == 1U);
+        expect(checks.credentials.purposes.size() == 2U);
         expect(checks.credentials.purposes.contains({ redeemer_tag::cert, 0 }));
         expect(!checks.credentials.purposes.contains({ redeemer_tag::cert, 1 }));
         expect(checks.credentials.purposes.contains({ redeemer_tag::reward, 0 }));
         checks.credentials.observe_collateral(output().addr());
-        expect(checks.credentials.keys.size() == 1_u);
-        expect(checks.credentials.purposes.size() == 2_u);
+        expect(checks.credentials.keys.size() == 1U);
+        expect(checks.credentials.purposes.size() == 2U);
     };
 
     "UTXOW collateral requires key witnesses but never script witnesses"_test = [] {
@@ -120,7 +120,7 @@ suite conway_validation_suite = [] {
         expect(throws([&] { collateral.add(script); }));
         const auto key = output();
         needed.observe_collateral(key.addr());
-        expect(needed.keys.size() == 1_u);
+        expect(needed.keys.size() == 1U);
         expect(needed.keys.contains(key.addr().pay_id().hash));
         expect(needed.scripts.empty());
         expect(needed.purposes.empty());
@@ -188,7 +188,7 @@ suite conway_validation_suite = [] {
         expect(throws([&] { empty.add(output(true)); }));
         collateral_balance ada {};
         ada.add(output(false, 150));
-        expect(ada.validate({}, 150, 100, 150) == 150_u);
+        expect(ada.validate({}, 150, 100, 150) == 150U);
         expect(throws([&] { ada.validate({}, {}, 101, 150); }));
         expect(throws([&] { ada.validate({}, 149, 100, 150); }));
         expect(throws([&] { ada.validate(output(false, 151), {}, 0, 150); }));
@@ -199,7 +199,7 @@ suite conway_validation_suite = [] {
         tokens.add(input);
         expect(throws([&] { tokens.validate({}, {}, 100, 150); }));
         input.coin = 50;
-        expect(tokens.validate(input, 150, 100, 150) == 150_u);
+        expect(tokens.validate(input, 150, 100, 150) == 150U);
         input.assets[script_hash {}][asset_name_t {}] = 2;
         expect(throws([&] { tokens.validate(input, 150, 100, 150); }));
         input.assets.clear();

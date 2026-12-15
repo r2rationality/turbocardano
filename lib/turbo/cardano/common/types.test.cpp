@@ -224,7 +224,7 @@ suite cardano_type_test = [] {
         };
         "address_buf"_test = [] {
             address_buf addr1 { "0xDEADBEAF" };
-            expect(addr1.size() == 4_u);
+            expect(addr1.size() == 4U);
             expect(addr1[0] == 0xDE);
             expect(addr1[1] == 0xAD);
             expect(addr1[2] == 0xBE);
@@ -236,7 +236,7 @@ suite cardano_type_test = [] {
             };
             address_buf addr2 { "stake178phkx6acpnf78fuvxn0mkew3l0fd058hzquvz7w36x4gtcccycj5" };
             expect(addr2.size() == sizeof(exp));
-            expect(memcmp(addr2.data(), exp, sizeof(exp)) == 0_i);
+            expect(memcmp(addr2.data(), exp, sizeof(exp)) == 0);
         };
         "address pointer"_test = [] {
             auto buf = uint8_vector::from_hex("4186880a8bb19ec8742db9076795c5107f7ffc65a889e7b0980ffeaca20c0c0c");
@@ -245,9 +245,9 @@ suite cardano_type_test = [] {
             expect(addr.pay_id() == cardano::pay_ident { cardano::key_hash::from_hex("86880a8bb19ec8742db9076795c5107f7ffc65a889e7b0980ffeaca2") });
             expect(addr.has_pointer());
             auto ptr = addr.pointer();
-            expect(ptr.slot == 12_u);
-            expect(ptr.tx_idx == 12_u);
-            expect(ptr.cert_idx == 12_u);
+            expect(ptr.slot == 12U);
+            expect(ptr.tx_idx == 12U);
+            expect(ptr.cert_idx == 12U);
         };
         "address pointer 2"_test = [] {
             auto buf = uint8_vector::from_hex("41fbfce15acccb420982704c9e591f83ab3315c3314a18ecf65346e0858292b3380b00");
@@ -256,9 +256,9 @@ suite cardano_type_test = [] {
             expect(addr.pay_id() == cardano::pay_ident { cardano::key_hash::from_hex("fbfce15acccb420982704c9e591f83ab3315c3314a18ecf65346e085") });
             expect(addr.has_pointer());
             auto ptr = addr.pointer();
-            expect(ptr.slot == 4495800_u);
-            expect(ptr.tx_idx == 11_u);
-            expect(ptr.cert_idx == 0_u);
+            expect(ptr.slot == 4495800U);
+            expect(ptr.tx_idx == 11U);
+            expect(ptr.cert_idx == 0U);
         };
         "address pointer extra data"_test = [] {
             const auto orig = uint8_vector::from_hex("411134F9ACC87389270CBE27BB0988D6B532CD705C9919719804D3E800FFFFFFFE808080808089CAC3640200");

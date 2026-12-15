@@ -13,6 +13,7 @@
 #include <fmt/chrono.h>
 #include <turbo/common/cli.hpp>
 #include <turbo/common/file.hpp>
+#include <turbo/common/text.hpp>
 #include <turbo/json.hpp>
 #include <turbo/plutus/costs-config.hpp>
 #include <turbo/plutus/flat.hpp>
@@ -49,7 +50,7 @@ namespace turbo::cli::test_plutus_dataset {
         constexpr std::string_view prefix = "protocol-version-";
         if (!folder.starts_with(prefix))
             throw error { "unsupported protocol directory: {}", folder };
-        return from_str<uint64_t>(folder.substr(prefix.size()));
+        return from_text<uint64_t>(folder.substr(prefix.size()));
     }
 
     static std::map<scenario_key, vector_info> index_vectors(const fs::path &root)

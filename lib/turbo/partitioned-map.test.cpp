@@ -33,7 +33,7 @@ suite partitioned_map_suite = [] {
                 local_successor.hash.back() = 1;
                 actual.try_emplace(local_successor, 1);
                 expected.try_emplace(local_successor, 1);
-                expect(actual.size() == 5_ul);
+                expect(actual.size() == 5UL);
                 const auto check_order = [&] {
                     const auto &view = actual;
                     auto it = view.begin();
@@ -113,23 +113,23 @@ suite partitioned_map_suite = [] {
         rl.emplace(reward_type::member, pool1, 12345);
         pm.partition(pm.partition_idx(stake1), std::move(part));
         expect(!pm.empty());
-        expect(pm.size() == 1_ul);
+        expect(pm.size() == 1UL);
         expect(pm.contains(stake1));
-        expect(pm.at(stake1).size() == 1_ul);
-        expect(pm[stake2].size() == 0_ul);
-        expect(pm.size() == 2_ul);
+        expect(pm.at(stake1).size() == 1UL);
+        expect(pm[stake2].size() == 0UL);
+        expect(pm.size() == 2UL);
         expect(pm.contains(stake2));
-        expect(pm.at(stake2).size() == 0_ul);
+        expect(pm.at(stake2).size() == 0UL);
         expect(pm.partition(pm.partition_idx(stake1)).get_allocator()
             != pm.partition(pm.partition_idx(stake2)).get_allocator());
         "iterate"_test = [&] {
             auto it = pm.begin();
             expect(it != pm.end());
             expect(it->first == stake2);
-            expect(it->second.size() == 0_ul);
+            expect(it->second.size() == 0UL);
             ++it;
             expect(it->first == stake1);
-            expect(it->second.size() == 1_ul);
+            expect(it->second.size() == 1UL);
             ++it;
             expect(it == pm.end());
         };
@@ -137,34 +137,34 @@ suite partitioned_map_suite = [] {
             {
                 auto [it, created] = pm.try_emplace(stake3);
                 expect(it->first == stake3);
-                expect(it->second.size() == 0_ul);
+                expect(it->second.size() == 0UL);
                 expect(created);
             }
             {
                 auto [it, created] = pm.try_emplace(stake3);
                 expect(it->first == stake3);
-                expect(it->second.size() == 0_ul);
+                expect(it->second.size() == 0UL);
                 expect(!created);
             }
-            expect(pm.size() == 3_ul);
+            expect(pm.size() == 3UL);
         };
         "range"_test = [&] {
             size_t cnt = 0;
             for (auto it = pm.begin(); it != pm.end(); ++it)
                 cnt++;
-            expect(cnt == 3_ul);
+            expect(cnt == 3UL);
         };
         "erase"_test = [&] {
             {
                 expect(pm.erase(stake_missing) == 0);
-                expect(pm.size() == 3_ul);
+                expect(pm.size() == 3UL);
             }
             {
                 auto it = pm.find(stake3);
                 it = pm.erase(it);
                 expect(it != pm.end());
                 expect(it == pm.find(stake1));
-                expect(pm.size() == 2_ul);
+                expect(pm.size() == 2UL);
             }
         };
         "find"_test = [&] {
@@ -172,7 +172,7 @@ suite partitioned_map_suite = [] {
             auto it = pm.find(stake1);
             expect(pm.find(stake1) != pm.end());
             expect(it->first == stake1);
-            expect(it->second.size() == 1_ul);
+            expect(it->second.size() == 1UL);
         };
         "clear and reuse"_test = [&] {
             const auto old_alloc = pm.partition(pm.partition_idx(stake1)).get_allocator();

@@ -228,10 +228,10 @@ suite index_common_suite = [] {
             {
                 std::array<std::string, 2> paths { idx_path_1, idx_path_2 };
                 reader_multi<index_item> reader { paths };
-                expect(reader.size() == 6_u);
+                expect(reader.size() == 6U);
                 index_item search_item { 0xDEADBEAF };
                 auto [ found_cnt, found_item ] = reader.find(search_item);
-                expect(found_cnt == 2_u);
+                expect(found_cnt == 2U);
                 expect(found_item == search_item);
                 expect(reader.read(found_item));
                 expect(found_item == search_item);

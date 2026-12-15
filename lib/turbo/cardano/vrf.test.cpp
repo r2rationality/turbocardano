@@ -169,7 +169,7 @@ suite cardano_vrf_suite = [] {
 
         "vrf leader-eligibility"_test = [&] {
             auto result = file::read("./data/vrf2-leader-result.bin"sv);
-            expect(result.size() == 64_u);
+            expect(result.size() == 64U);
             rational_u64 leader_stake_rel { 124'225'808'029'661, 17'260'167'504'454'384 };
             expect(vrf_leader_is_eligible(result, { 1, 20 }, leader_stake_rel));
             vrf_result maximum {};

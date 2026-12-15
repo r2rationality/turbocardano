@@ -286,12 +286,12 @@ suite plutus_builtins_suite = [] {
             };
             "mk_cons"_test = [&] {
                 {
-                    expect(mk_cons(alloc, { alloc, 22 }, value::make_list(alloc, constant_type { alloc, type_tag::integer })).as_list().size() == 1_u);
+                    expect(mk_cons(alloc, { alloc, 22 }, value::make_list(alloc, constant_type { alloc, type_tag::integer })).as_list().size() == 1U);
                 }
                 {
                     constant_list cl { alloc, constant_type { alloc, type_tag::integer }, { { constant { alloc, bint_type(alloc, 0) } } } };
                     const auto res = mk_cons(alloc, value { alloc, 22 }, value { alloc, constant { alloc, std::move(cl) } }).as_list();
-                    expect(res.size() == 2_u);
+                    expect(res.size() == 2U);
                     expect(res.front().as_int() == 22);
                     expect(res.back().as_int() == 0);
                 }
@@ -349,7 +349,7 @@ suite plutus_builtins_suite = [] {
                     vals.emplace_back(alloc, bint_type(alloc, 44));
                     constant_list cl{ alloc, constant_type { alloc, type_tag::integer }, std::move(vals) };
                     const auto res = tail_list(alloc, value { alloc, constant { alloc, std::move(cl) } }).as_list();
-                    expect(res.size() == 2_u);
+                    expect(res.size() == 2U);
                     expect(res.front().as_int() == 33);
                     expect(res.back().as_int() == 44);
                 }

@@ -66,7 +66,7 @@ suite cardano_block_producer_suite = [] {
                 const auto block_data = bp.cbor();
                 auto block_tuple = cbor::zero2::parse(block_data);
                 const block_container blk { chain.size(), block_tuple.get() };
-                expect(blk->era() == 6_ull);
+                expect(blk->era() == 6ULL);
                 expect(blk.offset() == chain.size());
                 expect(blk->height() == height);
                 expect(blk->slot() == slot);

@@ -13,8 +13,8 @@ suite storage_chunk_info_suite = [] {
     "storage::chunk_info"_test = [] {
         "construct default"_test = [] {
             storage::chunk_info chunk {};
-            expect(chunk.offset == 0_ull);
-            expect(chunk.data_size == 0_ull);
+            expect(chunk.offset == 0ULL);
+            expect(chunk.data_size == 0ULL);
             expect(chunk.compression_level == 0);
             expect(chunk.data_hash == cardano::block_hash::from_hex("0000000000000000000000000000000000000000000000000000000000000000"));
         };
@@ -53,11 +53,11 @@ suite storage_chunk_info_suite = [] {
         };
         "end_offset"_test = [] {
             storage::chunk_info chunk {};
-            expect(chunk.end_offset() == 0_ull);
+            expect(chunk.end_offset() == 0ULL);
             chunk.data_size = 22;
-            expect(chunk.end_offset() == 22_ull);
+            expect(chunk.end_offset() == 22ULL);
             chunk.offset = 78;
-            expect(chunk.end_offset() == 100_ull);
+            expect(chunk.end_offset() == 100ULL);
         };
     };
 };

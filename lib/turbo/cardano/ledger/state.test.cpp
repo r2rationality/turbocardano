@@ -251,8 +251,8 @@ suite cardano_ledger_state_suite = [] {
         };
         "empty"_test = [] {
             state st {};
-            expect(st.epoch() == 0_ull);
-            expect(st.end_offset() == 0_ull);
+            expect(st.epoch() == 0ULL);
+            expect(st.end_offset() == 0ULL);
             expect(st.pool_stake_dist().empty());
             expect(!st.utxos().empty());
 

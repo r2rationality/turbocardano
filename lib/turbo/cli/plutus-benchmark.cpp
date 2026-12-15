@@ -6,6 +6,7 @@
 #include <turbo/common/mutex.hpp>
 #include <turbo/common/progress.hpp>
 #include <turbo/common/scheduler.hpp>
+#include <turbo/common/text.hpp>
 #include <turbo/json.hpp>
 #include <turbo/plutus/context.hpp>
 #include <turbo/plutus/cost-model-history.hpp>
@@ -99,7 +100,7 @@ namespace turbo::cli::plutus_benchmark {
         static uint64_t parse_field(const std::string_view text, const char prefix)
         {
             if (text.size() > 1 && text.front() == prefix)
-                return from_str<uint64_t>(text.substr(1));
+                return from_text<uint64_t>(text.substr(1));
             throw error{"invalid '{}' field in script name: {}", prefix, text};
         }
 
@@ -130,7 +131,7 @@ namespace turbo::cli::plutus_benchmark {
             if (items.size() != 7) [[unlikely]]
                 throw error{"script name must encode 8 fields: {}", stem};
             return {
-                .epoch = from_str<uint64_t>(dir_items[0]),
+                .epoch = from_text<uint64_t>(dir_items[0]),
                 .protocol = parse_field(dir_items[1], 'p'),
                 .tx_id = tx_hash::from_hex(items[0]),
                 .redeemer_idx = numeric_cast<uint16_t>(std::stoul(items[1])),

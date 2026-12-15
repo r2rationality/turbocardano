@@ -40,7 +40,7 @@ suite conway_witness_requirements_suite = [] {
         expect(input.is_byron());
         expect(input.byron().root() == hash);
         signer_set verified {};
-        expect(tx.witnesses_ok_vkey(verified).vkey == 1_u);
+        expect(tx.witnesses_ok_vkey(verified).vkey == 1U);
         expect(verified.contains(hash));
         flat_set<required_signer_t> supplied {};
         tx.foreach_witness_shelley_vkey([&](const auto &w) {
@@ -52,7 +52,7 @@ suite conway_witness_requirements_suite = [] {
         expect(missing_required_witness(needed, supplied, no_native) == nullptr);
         cardano::ledger::rules::credential_requirements credentials {};
         credentials.observe_payment(input);
-        expect(credentials.keys.size() == 1_u);
+        expect(credentials.keys.size() == 1U);
         expect(credentials.keys.contains(hash));
         expect(has_key_witness(supplied, hash));
         supplied.clear();
@@ -91,7 +91,7 @@ suite conway_witness_requirements_suite = [] {
         conway::tx tx { block, 0, body_value.get() };
         tx.parse_witnesses(witness_value.get());
         signer_set native_keys {};
-        expect(tx.witnesses_ok_vkey(native_keys).vkey == 1_u);
+        expect(tx.witnesses_ok_vkey(native_keys).vkey == 1U);
         expect(native_keys.empty());
     };
 

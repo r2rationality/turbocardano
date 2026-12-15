@@ -31,11 +31,11 @@ suite static_map_suite = [] {
         "get construct"_test = [&] {
             static_map<uint64_t, uint64_t> dst {};
             dst = src;
-            expect(dst.get(0) == 5_ull);
-            expect(dst.get(22) == 4_ull);
-            expect(dst.get(21) == 7_ull);
-            expect(dst.get(1) == 0_ull);
-            expect(dst.get(23) == 0_ull);
+            expect(dst.get(0) == 5ULL);
+            expect(dst.get(22) == 4ULL);
+            expect(dst.get(21) == 7ULL);
+            expect(dst.get(1) == 0ULL);
+            expect(dst.get(23) == 0ULL);
         };
         "find construct"_test = [&] {
             static_map<uint64_t, uint64_t> dst {};
@@ -44,19 +44,19 @@ suite static_map_suite = [] {
                 auto it = dst.find(0);
                 expect(it != dst.end());
                 if (it != dst.end())
-                    expect(it->second == 5_ull);
+                    expect(it->second == 5ULL);
             }
             {
                 auto it = dst.find(22);
                 expect(it != dst.end());
                 if (it != dst.end())
-                    expect(it->second == 4_ull);
+                    expect(it->second == 4ULL);
             }
             {
                 auto it = dst.find(21);
                 expect(it != dst.end());
                 if (it != dst.end())
-                    expect(it->second == 7_ull);
+                    expect(it->second == 7ULL);
             }
             expect(dst.find(1) == dst.end());
             expect(dst.find(23) == dst.end());

@@ -13,6 +13,6 @@ suite ledger_amount_sum_suite = [] {
         inputs += 3;
         expect(inputs == outputs); // valid aggregates above a single quantity's range
         inputs += outputs;
-        expect(inputs.high == 2_u && inputs.low == 2_u);
+        expect(inputs.high == 2U && inputs.low == 2U);
     };
 };

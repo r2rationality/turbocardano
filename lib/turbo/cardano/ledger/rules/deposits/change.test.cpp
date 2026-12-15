@@ -52,8 +52,8 @@ suite deposit_change_suite = [] {
         certificate_deposits(reg_drep_cert { id, UINT64_MAX }, params, view);
         certificate_deposits(reg_drep_cert { id, 1 }, params, view);
         const auto refund = certificate_deposits(unreg_drep_cert { id, 0 }, params, view);
-        expect(refund.in_coin.low == 0_u);
-        expect(refund.in_coin.high == 1_u);
+        expect(refund.in_coin.low == 0U);
+        expect(refund.in_coin.high == 1U);
         expect(view.drep(id) == amount_sum {});
     };
 };

@@ -57,7 +57,7 @@ suite cardano_ledger_subchain_suite = [] {
             subchain sc1 { 100, 200, 1, 0, 5, hash1, 5, hash1 };
             expect(nothrow([&]{ sc1.check_coherency(); }));
             expect(!sc1);
-            expect(sc1.end_offset() == 300_ull);
+            expect(sc1.end_offset() == 300ULL);
             subchain sc2 { 300, 200, 1, 1, 10, hash2, 10, hash2 };
             expect(!!sc2);
             expect(sc1 < sc2);
@@ -108,7 +108,7 @@ suite cardano_ledger_subchain_suite = [] {
                 sl.add(subchain { 0, 200, 2, 2, 0, hash1, 900, hash2 });
                 expect_equal( 400, sl.valid_size());
                 expect_equal(cardano::optional_point { cardano::point { hash4, 1'500 } }, sl.max_valid_point());
-                expect(sl.size() == 2_ull);
+                expect(sl.size() == 2ULL);
             };
             "find"_test = [&] {
                 subchain_list sl {};

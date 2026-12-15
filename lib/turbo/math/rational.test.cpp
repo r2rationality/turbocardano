@@ -90,7 +90,7 @@ suite rational_suite = [] {
             cpp_rational x = (pool_s - pledge_s * y) / z0;
             cpp_rational max_reward = reward_s * (pool_s + pledge_s * a0 * x);
             auto max_reward_u = static_cast<uint64_t>(max_reward);
-            expect(max_reward_u == 72924591476_ull);
+            expect(max_reward_u == 72924591476ULL);
         };
         "leader reward #1"_test = [&] {
             uint64_t cost = 340000000;
@@ -99,8 +99,8 @@ suite rational_suite = [] {
             uint64_t pool_reward_pot = 1620341316;
             cpp_rational margin { 1, 40 };
             expect(pool_stake == owner_stake);
-            expect(leader_reward_f64(pool_reward_pot, pool_stake, owner_stake, cost, margin) == 1620341315_ull);
-            expect(leader_reward_rat(pool_reward_pot, pool_stake, owner_stake, cost, margin) == 1620341316_ull);
+            expect(leader_reward_f64(pool_reward_pot, pool_stake, owner_stake, cost, margin) == 1620341315ULL);
+            expect(leader_reward_rat(pool_reward_pot, pool_stake, owner_stake, cost, margin) == 1620341316ULL);
         };
 
         "member reward #1"_test = [&] {
@@ -120,8 +120,8 @@ suite rational_suite = [] {
             uint64_t pool_stake = 61139181786687;
             uint64_t pool_reward_pot = 43128231125;
             cpp_rational margin { 1, 100 };
-            expect(member_reward_f64(pool_reward_pot, pool_stake, deleg_stake, cost, margin) == 5988076627_ull);
-            expect(member_reward_rat(pool_reward_pot, pool_stake, deleg_stake, cost, margin) == 5988076626_ull);
+            expect(member_reward_f64(pool_reward_pot, pool_stake, deleg_stake, cost, margin) == 5988076627ULL);
+            expect(member_reward_rat(pool_reward_pot, pool_stake, deleg_stake, cost, margin) == 5988076626ULL);
         };
 
         "member reward #3"_test = [&] {
@@ -130,8 +130,8 @@ suite rational_suite = [] {
             uint64_t pool_stake = 150103776586505;
             uint64_t pool_reward_pot = 87679113050;
             cpp_rational margin { 6, 100 };
-            expect(member_reward_f64(pool_reward_pot, pool_stake, deleg_stake, cost, margin) == 82094066267_ull);
-            expect(member_reward_rat(pool_reward_pot, pool_stake, deleg_stake, cost, margin) == 82094066267_ull);
+            expect(member_reward_f64(pool_reward_pot, pool_stake, deleg_stake, cost, margin) == 82094066267ULL);
+            expect(member_reward_rat(pool_reward_pot, pool_stake, deleg_stake, cost, margin) == 82094066267ULL);
         };
 
         "pool reward pot"_test = [&] {
@@ -141,8 +141,8 @@ suite rational_suite = [] {
             cpp_rational treasury_growth_rate { 1, 5 };
             cpp_rational decentralization { 1, 2 };
             uint64_t num_blocks = 10375;
-            expect(reward_pot_f64(reserves, fees, num_blocks, expansion_rate, treasury_growth_rate, decentralization) == 29891175711619_ull);
-            expect(reward_pot_rat(reserves, fees, num_blocks, expansion_rate, treasury_growth_rate, decentralization) == 29891175711619_ull);
+            expect(reward_pot_f64(reserves, fees, num_blocks, expansion_rate, treasury_growth_rate, decentralization) == 29891175711619ULL);
+            expect(reward_pot_rat(reserves, fees, num_blocks, expansion_rate, treasury_growth_rate, decentralization) == 29891175711619ULL);
         };
 
         "comparison"_test = [] {
