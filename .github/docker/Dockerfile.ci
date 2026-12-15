@@ -20,18 +20,20 @@ USER dev
 # Keep sources and fixtures at their build-time paths for LLVM coverage and
 # the Plutus conformance tests, without depending on a runner-specific volume.
 COPY --chown=dev:dev 3rdparty /home/dev/tada/3rdparty
+COPY --chown=dev:dev data /home/dev/tada/data
+COPY --chown=dev:dev etc /home/dev/tada/etc
 COPY --chown=dev:dev lib /home/dev/tada/lib
 COPY --chown=dev:dev src /home/dev/tada/src
-COPY --chown=dev:dev etc /home/dev/tada/etc
-COPY --chown=dev:dev data /home/dev/tada/data
 COPY --chown=dev:dev test /home/dev/tada/test
 COPY --chown=dev:dev CMakeLists.txt /home/dev/tada/CMakeLists.txt
 
 WORKDIR /home/dev/tada
-RUN cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Coverage \
+RUN cmake -B build/cmake -G Ninja -DCMAKE_BUILD_TYPE=Coverage \
         -DCMAKE_C_COMPILER=clang-21 -DCMAKE_CXX_COMPILER=clang++-21 \
+        -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$PWD/build" -DTURBO_COPY_RUNTIME_DATA=OFF \
         -DSANITIZER=address,undefined \
-    && cmake --build build -t tada-test tada
+    && cmake --build build/cmake -t tada-test tada \
+    && rm -rf build/cmake
 
 ENV LLVM_PROFDATA=llvm-profdata-21 \
     LLVM_COV=llvm-cov-21 \
