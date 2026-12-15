@@ -28,6 +28,18 @@ suite plutus_uplc_suite = [] {
             const script s { alloc, uint8_vector { std::string_view { "(program 1.0.0 x)" } } };
             expect_equal("v0", fmt::format("{}", s.program()));
         };
+        "legacy verifySignature alias"_test = [] {
+            plutus::allocator alloc {};
+            const script s { alloc, uint8_vector { std::string_view { "(program 1.0.0 (builtin verifySignature))" } },
+                cardano::script_type::plutus_v3, 10 };
+            expect_equal("(builtin verifyEd25519Signature)", fmt::format("{}", s.program()));
+        };
+        "DEL escape and literal backslash"_test = [] {
+            plutus::allocator alloc {};
+            const script s { alloc, uint8_vector { std::string_view { R"((program 1.0.0 (con string "[\DEL]\\DEL")))" } } };
+            const str_type expected { alloc, std::string_view { "[\x7F]\\DEL" } };
+            expect_equal(term { alloc, plutus::constant { alloc, expected } }, s.program());
+        };
         "conformance scripts"_test = [&] {
             const auto paths = file::files_with_ext_path(conformance_data_dir().string(), ".uplc");
             size_t ok = 0;
