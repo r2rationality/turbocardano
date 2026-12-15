@@ -10,8 +10,9 @@
 
 namespace turbo::plutus::uplc {
     struct script {
-        explicit script(allocator &alloc, uint8_vector &&bytes);
-        script(allocator &alloc, uint8_vector &&bytes, cardano::script_type, uint64_t protocol_major);
+        explicit script(allocator &alloc, uint8_vector &&bytes, term_mode mode=term_mode::generic);
+        script(allocator &alloc, uint8_vector &&bytes, cardano::script_type, uint64_t protocol_major,
+            term_mode mode=term_mode::generic);
         script(script &&);
         ~script();
 	    plutus::version version() const;

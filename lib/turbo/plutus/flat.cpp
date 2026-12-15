@@ -6,9 +6,9 @@
 #include <turbo/cardano/common/types.hpp>
 #include <turbo/cbor/zero2.hpp>
 #include <turbo/crypto/blake2b.hpp>
-#include <turbo/plutus/builtins.hpp>
 #include <turbo/plutus/flat.hpp>
 #include <turbo/plutus/script-validation.hpp>
+#include <turbo/plutus/term-builder.hpp>
 #include <turbo/util.hpp>
 #include <array>
 #include <bit>
@@ -29,12 +29,13 @@ namespace turbo::plutus::flat {
         {
         }
 
-        decoded decode()
+        decoded decode(const term_mode mode)
         {
             if (_bytes.empty()) [[unlikely]]
                 throw error("a flat script cannot be empty!");
             _ver = _decode_version();
-            return { _ver, _decode_term() };
+            return { _ver, mode == term_mode::optimized
+                ? _decode_term<term_mode::optimized>() : _decode_term<term_mode::generic>() };
         }
     private:
         static constexpr size_t max_script_size = 1 << 16;
@@ -405,19 +406,16 @@ namespace turbo::plutus::flat {
             throw turbo::error{"De Bruijn index is out of range: {} num_vars: {}", rel_idx, _num_vars};
         }
 
-        t_delay _decode_delay()
-        {
-            return { _decode_term() };
-        }
-
+        template<term_mode Mode>
         t_lambda _decode_lambda()
         {
             ++_num_vars;
-            auto body = _decode_term();
+            auto body = _decode_term<Mode>();
             --_num_vars;
             return { std::move(body) };
         }
 
+        template<term_mode Mode>
         term _decode_apply()
         {
             // Flat uses prefix encoding, so a left-associated application spine
@@ -435,95 +433,67 @@ namespace turbo::plutus::flat {
                 head_tag = static_cast<term_tag>(_decode_fixed_uint<4>());
             }
 
-            if (head_tag == term_tag::builtin) {
-                const auto builtin = _decode_builtin();
-                const auto &descriptor = builtins::descriptor(builtin.tag);
-                if (num_forces == descriptor.polymorphic_args && descriptor.num_args > 0
-                        && descriptor.num_args <= builtin_args::max_size) [[likely]] {
-                    const auto num_fused_args = std::min(
-                        num_applies, static_cast<size_t>(descriptor.num_args));
-                    boost::container::static_vector<term, builtin_args::max_size> args {};
-                    for (size_t i = 0; i < num_fused_args; ++i)
-                        args.emplace_back(_decode_term());
-                    auto fun = term::builtin_spine(_alloc, builtin.tag,
-                        static_cast<uint8_t>(num_forces), { args.data(), args.size() });
-                    for (size_t i = num_fused_args; i < num_applies; ++i)
-                        fun = term { _alloc, apply { std::move(fun), _decode_term() } };
-                    return fun;
-                }
-
-                auto fun = term { _alloc, t_builtin { builtin.tag } };
-                for (size_t i = 0; i < num_forces; ++i)
-                    fun = term { _alloc, force { std::move(fun) } };
-                for (size_t i = 0; i < num_applies; ++i)
-                    fun = term { _alloc, apply { std::move(fun), _decode_term() } };
-                return fun;
-            }
-
-            auto fun = _decode_term(head_tag);
-            for (size_t i = 0; i < num_forces; ++i)
-                fun = term { _alloc, force { std::move(fun) } };
-            for (size_t i = 0; i < num_applies; ++i)
-                fun = term { _alloc, apply { std::move(fun), _decode_term() } };
-            return fun;
+            const term_builder<Mode> builder { _alloc };
+            const auto has_arg = [&] { return num_applies > 0; };
+            const auto read_arg = [&] {
+                --num_applies;
+                return _decode_term<Mode>();
+            };
+            if (head_tag == term_tag::builtin)
+                return builder.application(_decode_builtin(), num_forces, has_arg, read_arg);
+            return builder.application(_decode_term<Mode>(head_tag), num_forces, has_arg, read_arg);
         }
 
-        force _decode_force()
-        {
-            return { _decode_term() };
-        }
-
-        failure _decode_error()
-        {
-            return {};
-        }
-
+        template<term_mode Mode>
         t_constr _decode_constr()
         {
             const auto tag = _decode_varlen_uint64("constructor tag");
             term_list::value_type args { _alloc };
             while (_next_bit()) {
-                args.emplace_back(_decode_term());
+                args.emplace_back(_decode_term<Mode>());
             }
             if (_validation)
                 _validation->check_constr(args.size());
             return { tag, { _alloc, std::move(args) } };
         }
 
+        template<term_mode Mode>
         t_case _decode_case()
         {
-            const auto arg = _decode_term();
+            const auto arg = _decode_term<Mode>();
             term_list::value_type cases { _alloc };
             while (_next_bit()) {
-                cases.emplace_back(_decode_term());
+                cases.emplace_back(_decode_term<Mode>());
             }
             return { arg, { _alloc, std::move(cases) } };
         }
 
+        template<term_mode Mode>
         term _decode_term(const term_tag typ)
         {
             switch (typ) {
                 case term_tag::variable: return { _alloc, _decode_variable() };
-                case term_tag::delay: return { _alloc, _decode_delay() };
-                case term_tag::lambda: return { _alloc, _decode_lambda() };
-                case term_tag::apply: return _decode_apply();
+                case term_tag::delay: return { _alloc, t_delay { _decode_term<Mode>() } };
+                case term_tag::lambda: return { _alloc, _decode_lambda<Mode>() };
+                case term_tag::apply: return _decode_apply<Mode>();
                 case term_tag::constant: return { _alloc, _decode_constant() };
-                case term_tag::force: return { _alloc, _decode_force() };
-                case term_tag::error: return { _alloc, _decode_error() };
+                case term_tag::force: return { _alloc, force { _decode_term<Mode>() } };
+                case term_tag::error: return { _alloc, failure {} };
                 case term_tag::builtin: return { _alloc, _decode_builtin() };
                 case term_tag::constr:
                     script_validation::check_term_version(_ver, typ);
-                    return { _alloc, _decode_constr() };
+                    return { _alloc, _decode_constr<Mode>() };
                 case term_tag::acase:
                     script_validation::check_term_version(_ver, typ);
-                    return { _alloc, _decode_case() };
+                    return { _alloc, _decode_case<Mode>() };
                 [[unlikely]] default: throw error{"unexpected term: {}", static_cast<int>(typ)};
             }
         }
 
+        template<term_mode Mode>
         term _decode_term()
         {
-            return _decode_term(static_cast<term_tag>(_decode_fixed_uint<4>()));
+            return _decode_term<Mode>(static_cast<term_tag>(_decode_fixed_uint<4>()));
         }
 
         plutus::version _decode_version()
@@ -544,14 +514,14 @@ namespace turbo::plutus::flat {
     {
     }
 
-    script::script(allocator &alloc, const buffer bytes, const bool cbor):
-        script { decoder { alloc, bytes, cbor }.decode() }
+    script::script(allocator &alloc, const buffer bytes, const bool cbor, const term_mode mode):
+        script { decoder { alloc, bytes, cbor }.decode(mode) }
     {
     }
 
     script::script(allocator &alloc, const buffer bytes, const cardano::script_type typ,
-            const uint64_t protocol_major, const bool cbor):
-        script { decoder { alloc, bytes, cbor, script_validation { typ, protocol_major } }.decode() }
+            const uint64_t protocol_major, const bool cbor, const term_mode mode):
+        script { decoder { alloc, bytes, cbor, script_validation { typ, protocol_major } }.decode(mode) }
     {
     }
 

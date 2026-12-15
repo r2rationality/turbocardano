@@ -44,6 +44,8 @@ namespace turbo::plutus {
         }
     };
 
+    enum class term_mode { generic, optimized };
+
     enum class term_tag: uint8_t {
         variable = 0,
         delay    = 1,

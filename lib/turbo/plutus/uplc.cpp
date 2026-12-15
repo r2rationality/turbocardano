@@ -6,15 +6,16 @@
 #include <turbo/common/numeric-cast.hpp>
 #include <turbo/file.hpp>
 #include <turbo/plutus/script-validation.hpp>
+#include <turbo/plutus/term-builder.hpp>
 #include <turbo/plutus/uplc.hpp>
 #include <utfcpp/utf8.h>
 
 namespace turbo::plutus::uplc {
     struct script::impl {
-        impl(allocator &alloc, uint8_vector &&bytes, std::optional<script_validation> validation={}):
+        impl(allocator &alloc, uint8_vector &&bytes, const term_mode mode, std::optional<script_validation> validation={}):
             _alloc { alloc }, _validation { std::move(validation) }, _bytes { std::move(bytes) }
         {
-            _decode_program();
+            _decode_program(mode);
             if (!_term || !_version) [[unlikely]]
                 throw error("the script instance is invalid!");
         }
@@ -609,6 +610,7 @@ namespace turbo::plutus::uplc {
             return { _alloc, _decode_constant_value(std::move(typ)) };
         }
 
+        template<term_mode Mode>
         term _decode_constr()
         {
             script_validation::check_term_version(*_version, term_tag::constr);
@@ -617,128 +619,144 @@ namespace turbo::plutus::uplc {
             _eat_space();
             term_list::value_type args { _alloc };
             while (!_next_is(')')) {
-                args.emplace_back(_decode_term());
+                args.emplace_back(_decode_term<Mode>());
             }
             if (_validation)
                 _validation->check_constr(args.size());
             return { _alloc, t_constr { tag, term_list { _alloc, std::move(args) } } };
         }
 
+        template<term_mode Mode>
         term _decode_case()
         {
             script_validation::check_term_version(*_version, term_tag::acase);
             _eat_space();
-            auto arg = _decode_term();
+            auto arg = _decode_term<Mode>();
             _eat_space();
             term_list::value_type cases { _alloc };
             while (!_next_is(')')) {
-                cases.emplace_back(_decode_term());
+                cases.emplace_back(_decode_term<Mode>());
             }
             return { _alloc, t_case { std::move(arg), { _alloc, std::move(cases) } } };
         }
 
-        term _decode_builtin()
+        t_builtin _decode_builtin()
         {
             const auto name = _eat_name();
             auto builtin = t_builtin::from_name(name);
             if (_validation)
                 _validation->check_builtin(builtin);
-            return { _alloc, std::move(builtin) };
+            return builtin;
         }
 
+        template<term_mode Mode>
         term _decode_lambda() {
             auto name = _eat_name();
             _eat_space_must();
             _vars.emplace_back(name);
-            const auto body = _decode_term();
+            const auto body = _decode_term<Mode>();
             if (_vars.empty() || _vars.back() != name) [[unlikely]]
                 throw error{"internal error: expected variable {} is missing!", name};
             _vars.pop_back();
             return { _alloc, t_lambda { body } };
         }
 
-        term _decode_force()
-        {
-            return { _alloc, force { _decode_term() } };
-        }
-
-        term _decode_delay()
-        {
-            return { _alloc, t_delay { _decode_term() } };
-        }
-
-        term _decode_error()
-        {
-            return { _alloc, failure {} };
-        }
-
+        template<term_mode Mode>
         term _decode_term_tag(const str_type::value_type &tag)
         {
             switch (tag[0]) {
                 case 'b':
                     if (tag != "builtin") [[unlikely]]
                         throw error{"unexpected token '{}' at pos: {}", tag, _pos};
-                    return _decode_builtin();
+                    return { _alloc, _decode_builtin() };
                 case 'c':
                     if (tag == "con") [[likely]]
                         return _decode_constant();
                     if (tag == "constr")
-                        return _decode_constr();
+                        return _decode_constr<Mode>();
                     if (tag == "case")
-                        return _decode_case();
+                        return _decode_case<Mode>();
                     throw error{"unexpected token '{}' at pos: {}", tag, _pos};
                 case 'd':
                     if (tag != "delay") [[unlikely]]
                         throw error{"unexpected token '{}' at pos: {}", tag, _pos};
-                    return _decode_delay();
+                    return { _alloc, t_delay { _decode_term<Mode>() } };
                 case 'e':
                     if (tag != "error") [[unlikely]]
                         throw error{"unexpected token '{}' at pos: {}", tag, _pos};
-                    return _decode_error();
+                    return { _alloc, failure {} };
                 case 'f':
                     if (tag != "force") [[unlikely]]
                         throw error{"unexpected token '{}' at pos: {}", tag, _pos};
-                    return _decode_force();
+                    return { _alloc, force { _decode_term<Mode>() } };
                 case 'l':
                     if (tag != "lam") [[unlikely]]
                         throw error{"unexpected token '{}' at pos: {}", tag, _pos};
-                    return _decode_lambda();
+                    return _decode_lambda<Mode>();
                 [[unlikely]] default:
                     throw error{"unexpected token '{}' at pos: {}", tag, _pos};
             }
         }
 
-        term _decode_term_par()
+        str_type::value_type _read_term_tag()
         {
             _eat_lpar();
-            const auto tag = _eat_all([](char k) { return std::isalnum(k); });
+            auto tag = _eat_all([](char k) { return std::isalnum(k); });
             _eat_space();
-            term t = _decode_term_tag(tag);
-            _eat_rpar();
-            return t;
+            return tag;
         }
 
+        template<term_mode Mode>
         term _decode_term_apply()
         {
-            _eat_lbr();
-            const auto func = _decode_term();
-            auto arg = _decode_term();
-            term appl { _alloc, apply { func, arg } };
-            _eat_space();
-            while (!_next_is(']')) {
-                arg = _decode_term();
-                appl = { _alloc, apply { appl, arg } };
+            size_t brackets = 0;
+            do {
+                _eat_lbr();
+                ++brackets;
+            } while (_next_is('['));
+
+            size_t forces = 0;
+            const auto application = [&](auto head) {
+                for (size_t i = 0; i < forces; ++i)
+                    _eat_rpar();
+                const auto read_arg = [&] {
+                    auto arg = _decode_term<Mode>();
+                    if (_next_is(']')) {
+                        _eat_rbr();
+                        --brackets;
+                    }
+                    return arg;
+                };
+                return term_builder<Mode> { _alloc }.application(head, forces, [&] { return brackets > 0; }, read_arg);
+            };
+            while (_next_is('(')) {
+                const auto tag = _read_term_tag();
+                if (tag == "force") {
+                    ++forces;
+                    continue;
+                }
+                if (tag == "builtin") {
+                    const auto builtin = _decode_builtin();
+                    _eat_rpar();
+                    return application(builtin);
+                }
+                const auto head = _decode_term_tag<Mode>(tag);
+                _eat_rpar();
+                return application(head);
             }
-            _eat_rbr();
-            return appl;
+            return application(_decode_term<Mode>());
         }
 
+        template<term_mode Mode>
         term _decode_term_inner()
         {
-            if (_next_is('('))
-                return _decode_term_par();
+            if (_next_is('(')) {
+                auto result = _decode_term_tag<Mode>(_read_term_tag());
+                _eat_rpar();
+                return result;
+            }
             if (_next_is('['))
-                return _decode_term_apply();
+                return _decode_term_apply<Mode>();
             const auto name = _eat_name();
             const auto it = std::find(_vars.rbegin(), _vars.rend(), name);
             // Textual UPLC is a named representation and may contain open terms.
@@ -749,32 +767,34 @@ namespace turbo::plutus::uplc {
             return { _alloc, variable { numeric_cast<size_t>(std::distance(_vars.rbegin(), it)) } };
         }
 
+        template<term_mode Mode>
         term _decode_term()
         {
             _eat_space();
-            term t = _decode_term_inner();
+            term t = _decode_term_inner<Mode>();
             _eat_space();
             return t;
         }
 
-        void _decode_program()
+        void _decode_program(const term_mode mode)
         {
             _eat_lpar();
             _eat("program");
             _eat_space();
             _decode_version();
-            _term = _decode_term();
+            _term = mode == term_mode::optimized ? _decode_term<term_mode::optimized>() : _decode_term<term_mode::generic>();
             _eat_rpar();
         }
     };
 
-    script::script(allocator &alloc, uint8_vector &&bytes): _impl { std::make_unique<impl>(alloc, std::move(bytes)) }
+    script::script(allocator &alloc, uint8_vector &&bytes, const term_mode mode):
+        _impl { std::make_unique<impl>(alloc, std::move(bytes), mode) }
     {
     }
 
     script::script(allocator &alloc, uint8_vector &&bytes, const cardano::script_type typ,
-            const uint64_t protocol_major):
-        _impl { std::make_unique<impl>(alloc, std::move(bytes), script_validation { typ, protocol_major }) }
+            const uint64_t protocol_major, const term_mode mode):
+        _impl { std::make_unique<impl>(alloc, std::move(bytes), mode, script_validation { typ, protocol_major }) }
     {
     }
 

@@ -290,8 +290,8 @@ suite plutus_machine_bench_suite = [] {
             const auto lookup_depth_8 = make_lookup_batch(term_alloc, primitive_batch_size, 8, 7);
             const auto builtin_partial = make_partial_builtin_batch(term_alloc, primitive_batch_size);
             const auto builtin_complete = make_complete_builtin_batch(term_alloc, primitive_batch_size);
-            const auto builtin_partial_bytes = flat::encode(version { 1, 0, 0 }, builtin_partial);
-            const auto builtin_complete_bytes = flat::encode(version { 1, 0, 0 }, builtin_complete);
+            const auto builtin_partial_bytes = flat::encode(version { 1, 1, 0 }, builtin_partial);
+            const auto builtin_complete_bytes = flat::encode(version { 1, 1, 0 }, builtin_complete);
             allocator spine_term_alloc {};
             const flat::script builtin_partial_script {
                 spine_term_alloc, buffer { builtin_partial_bytes }, false
@@ -360,7 +360,7 @@ suite plutus_machine_bench_suite = [] {
         "Flat builtin spine one-shot pipeline"_test = [] {
             allocator source_alloc {};
             const auto expr = make_complete_builtin_batch(source_alloc, primitive_batch_size);
-            const auto bytes = flat::encode(version { 1, 0, 0 }, expr);
+            const auto bytes = flat::encode(version { 1, 1, 0 }, expr);
 
             ankerl::nanobench::Bench bench {};
             bench.title("Flat builtin spine one-shot pipeline")
@@ -373,17 +373,20 @@ suite plutus_machine_bench_suite = [] {
                 .minEpochTime(std::chrono::milliseconds { 20 })
                 .batch(primitive_batch_size);
 
-            bench.run("Flat decode", [&] {
-                allocator alloc {};
-                const flat::script decoded { alloc, buffer { bytes }, false };
-                ankerl::nanobench::doNotOptimizeAway(decoded.program());
-            });
-            bench.run("Flat decode + evaluate", [&] {
-                allocator alloc {};
-                const flat::script decoded { alloc, buffer { bytes }, false };
-                machine m { alloc, cardano::script_type::plutus_v3 };
-                m.evaluate_no_res(decoded.program());
-            });
+            for (const auto mode: { term_mode::generic, term_mode::optimized }) {
+                const auto name = mode == term_mode::generic ? "Generic Flat" : "Optimized Flat";
+                bench.run(fmt::format("{} decode", name), [&] {
+                    allocator alloc {};
+                    const flat::script decoded { alloc, buffer { bytes }, false, mode };
+                    ankerl::nanobench::doNotOptimizeAway(decoded.program());
+                });
+                bench.run(fmt::format("{} decode + evaluate", name), [&] {
+                    allocator alloc {};
+                    const flat::script decoded { alloc, buffer { bytes }, false, mode };
+                    machine m { alloc, cardano::script_type::plutus_v3 };
+                    m.evaluate_no_res(decoded.program());
+                });
+            }
         };
         "immutable list storage"_test = [] {
             static constexpr size_t list_extent = 64;

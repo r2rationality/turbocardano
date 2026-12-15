@@ -157,57 +157,61 @@ suite plutus_machine_suite = [] {
     using plutus::allocator;
     using boost::ext::ut::v2_1_0::nothrow;
     "plutus::machine"_test = [] {
-        "Flat builtin spines preserve evaluation and costing"_test = [] {
-            allocator source_alloc {};
-            const uplc::script source {
-                source_alloc,
-                uint8_vector { std::string_view {
-                    "(program 1.0.0 [[(builtin addInteger) (con integer 1)] (con integer 2)])"
-                } }
+        "UPLC and Flat application modes preserve evaluation and costing"_test = [] {
+            constexpr auto typ = cardano::script_type::plutus_v3;
+            const auto check = [&](const std::string_view text, const bool fuse_head) {
+                allocator alloc {};
+                const uplc::script source { alloc, uint8_vector { text }, typ, 11, term_mode::generic };
+                const auto bytes = flat::encode(source.version(), source.program());
+                machine baseline { alloc, typ, {}, 11, source.version() };
+                const auto reference = baseline.evaluate(source.program());
+                for (const auto mode: { term_mode::generic, term_mode::optimized }) {
+                    const uplc::script uplc_input { alloc, uint8_vector { text }, typ, 11, mode };
+                    const flat::script flat_input { alloc, bytes, typ, 11, false, mode };
+                    for (const auto &expr: { uplc_input.program(), flat_input.program() }) {
+                        expect_equal(source.program(), expr, text);
+                        const auto fused = expr.visit([](const auto &v) {
+                            return std::is_same_v<std::decay_t<decltype(v)>, t_builtin_spine>;
+                        });
+                        expect_equal(fuse_head && mode == term_mode::optimized, fused, text);
+                        machine exact { alloc, typ, reference.cost, 11, source.version() };
+                        expect(exact.evaluate(expr) == reference) << text;
+                        auto budget = reference.cost;
+                        --budget.steps;
+                        machine insufficient { alloc, typ, budget, 11, source.version() };
+                        expect(throws<budget_exceeded>([&] { insufficient.evaluate(expr); })) << text;
+                    }
+                }
             };
-            const auto bytes = flat::encode(source.version(), source.program());
-            allocator decode_alloc {};
-            const flat::script decoded { decode_alloc, buffer { bytes }, false };
+            check("(program 1.0.0 [(builtin addInteger) (con integer 1)])", true);
+            check("(program 1.0.0 [[(builtin addInteger) (con integer 1)] (con integer 2)])", true);
+            check("(program 1.0.0 [(builtin addInteger) (con integer 1) (con integer 2)])", true);
+            check("(program 1.0.0 [(force (builtin chooseUnit)) (con unit ()) (con integer 1)])", true);
+            check("(program 1.0.0 [[(force (builtin ifThenElse)) (con bool True) (lam x x) (lam y y)] (con integer 1)])", false);
+            check("(program 1.0.0 [(force (delay (builtin addInteger))) (con integer 1) (con integer 2)])", false);
+            check("(program 1.0.0 [(lam x (delay [(builtin addInteger) x (con integer 1)])) (con integer 2)])", false);
 
-            allocator generic_eval_alloc {};
-            machine generic { generic_eval_alloc, cardano::script_type::plutus_v3 };
-            const auto generic_result = generic.evaluate(source.program());
-            allocator spine_eval_alloc {};
-            machine spine { spine_eval_alloc, cardano::script_type::plutus_v3 };
-            const auto spine_result = spine.evaluate(decoded.program());
-            expect_equal(generic_result.expr, spine_result.expr);
-            expect_equal(generic_result.cost, spine_result.cost);
-
-            allocator partial_source_alloc {};
-            const uplc::script partial_source {
-                partial_source_alloc,
-                uint8_vector { std::string_view {
-                    "(program 1.0.0 [(builtin addInteger) (con integer 1)])"
-                } }
-            };
-            const auto partial_bytes = flat::encode(
-                partial_source.version(), partial_source.program());
-            allocator partial_decode_alloc {};
-            const flat::script partial_decoded {
-                partial_decode_alloc, buffer { partial_bytes }, false
-            };
-            allocator partial_generic_eval_alloc {};
-            machine partial_generic { partial_generic_eval_alloc, cardano::script_type::plutus_v3 };
-            const auto partial_generic_result = partial_generic.evaluate(partial_source.program());
-            allocator partial_spine_eval_alloc {};
-            machine partial_spine { partial_spine_eval_alloc, cardano::script_type::plutus_v3 };
-            const auto partial_spine_result = partial_spine.evaluate(partial_decoded.program());
-            expect_equal(partial_generic_result.expr, partial_spine_result.expr);
-            expect_equal(partial_generic_result.cost, partial_spine_result.cost);
-
-            allocator budget_eval_alloc {};
-            machine exact_budget { budget_eval_alloc, cardano::script_type::plutus_v3,
-                spine_result.cost };
-            expect(nothrow([&] { exact_budget.evaluate(decoded.program()); }));
-            allocator low_budget_eval_alloc {};
-            machine low_budget { low_budget_eval_alloc, cardano::script_type::plutus_v3,
-                cardano::ex_units { spine_result.cost.mem, spine_result.cost.steps - 1 } };
-            expect(throws([&] { low_budget.evaluate(decoded.program()); }));
+            std::string batch = "(program 1.1.0 (constr 0 (con unit ()) (con unit ()) (con unit ())";
+            for (size_t i = 0; i < 40; ++i)
+                batch += " [(builtin addInteger) (con integer 1) (con integer 2)]";
+            check(batch + "))", false);
+        };
+        "wrong builtin force counts retain ordinary applications"_test = [] {
+            for (const std::string_view text: {
+                    "(program 1.0.0 [(builtin ifThenElse) (con bool True)])",
+                    "(program 1.0.0 [(force (builtin addInteger)) (con integer 1)])" }) {
+                allocator alloc {};
+                const uplc::script source { alloc, uint8_vector { text }, term_mode::optimized };
+                const auto bytes = flat::encode(source.version(), source.program());
+                const flat::script decoded { alloc, bytes, false };
+                for (const auto &expr: { source.program(), decoded.program() }) {
+                    expect(expr.visit([](const auto &v) {
+                        return std::is_same_v<std::decay_t<decltype(v)>, plutus::apply>;
+                    }));
+                    machine m { alloc, cardano::script_type::plutus_v3 };
+                    expect(throws([&] { m.evaluate(expr); }));
+                }
+            }
         };
         "discharge updates variable indices"_test = [] {
             const std::string_view uplc { "(program 1.0.0 [(lam v0 (lam v1 v1)) (con bool True)])" };

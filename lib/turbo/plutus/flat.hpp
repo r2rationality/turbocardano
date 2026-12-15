@@ -11,8 +11,9 @@ namespace turbo::plutus::flat {
     struct script {
         // Input is borrowed only for the duration of construction. The decoded
         // program and all surviving payloads are stored in alloc.
-        explicit script(allocator &alloc, const buffer bytes, bool cbor=true);
-        script(allocator &alloc, const buffer bytes, cardano::script_type, uint64_t protocol_major, bool cbor=true);
+        explicit script(allocator &alloc, const buffer bytes, bool cbor=true, term_mode mode=term_mode::optimized);
+        script(allocator &alloc, const buffer bytes, cardano::script_type, uint64_t protocol_major,
+            bool cbor=true, term_mode mode=term_mode::optimized);
         plutus::version version() const;
         term program() const;
     private:
