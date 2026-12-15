@@ -255,6 +255,13 @@ namespace turbo::plutus::uplc {
                 case '8':
                 case '9':
                     _decode_dec_char(s, k - '0'); break;
+                case 'D':
+                    if (_next_is('E') && _next_is('L', 1)) {
+                        _pos += 2;
+                        s += '\x7F';
+                        break;
+                    }
+                    [[fallthrough]];
                 default: s += k; break;
             }
         }
