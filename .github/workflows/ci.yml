@@ -135,24 +135,32 @@ jobs:
           path: ./_site/cbor-conformance
           if-no-files-found: error
 
+      - name: Check out Plutus dataset
+        id: plutus_checkout
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/checkout@v4
+        with:
+          repository: r2rationality/cardano-plutus-dataset
+          path: plutus-dataset
+          persist-credentials: false
+
+      - name: Prepare Plutus conformance container
+        id: plutus_prepare
+        if: ${{ !cancelled() && steps.plutus_checkout.outcome == 'success' }}
+        run: |
+          docker create -i --name "$CI_PLUTUS_CONTAINER" "$CI_TEST_IMAGE" bash -euo pipefail -s
+          git -C plutus-dataset archive --prefix=dataset/ HEAD | docker cp - "$CI_PLUTUS_CONTAINER:/"
+
       - name: Run Plutus conformance and coverage
         id: plutus
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.plutus_prepare.outcome == 'success' }}
         run: |
-          docker run -i --name "$CI_PLUTUS_CONTAINER" "$CI_TEST_IMAGE" bash -euo pipefail -s <<'EOF'
-          mkdir -p tmp/plutus-dataset
-          curl --fail --location --retry 3 \
-            https://pub-2239d82d9a074482b2eb2c886191cb4e.r2.dev/uplc-conformance.tar.zst \
-            -o tmp/uplc-conformance.tar.zst
-          tar --zstd -xf tmp/uplc-conformance.tar.zst -C tmp/plutus-dataset
-          curl --fail --location --retry 3 \
-            https://raw.githubusercontent.com/pragma-org/node-diversity-conformance/main/scenarios/uplc-conformance/expectations.json \
-            -o tmp/plutus-expectations.json
+          docker start -ai "$CI_PLUTUS_CONTAINER" <<'EOF'
           bash test/gen-coverage.sh \
             --scope=plutus --out-dir=tmp/plutus-conformance/coverage --build-dir=build \
             cli -- test-plutus-dataset \
             --results-file=tmp/plutus-conformance/latest.json \
-            tmp/plutus-dataset tmp/plutus-expectations.json
+            /dataset /dataset/expectations.json
           EOF
 
       - name: Copy Plutus reports
