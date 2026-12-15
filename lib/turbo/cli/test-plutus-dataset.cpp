@@ -169,8 +169,7 @@ namespace turbo::cli::test_plutus_dataset {
 
     struct observation {
         json::object result;
-        bool matches;
-        bool consistent;
+        bool success;
     };
 
     static observation observe(const json::object &expected, const vector_info &info, const costs::runtime_model &model)
@@ -294,22 +293,29 @@ namespace turbo::cli::test_plutus_dataset {
             }
         };
         const auto reference = parse_reference(expected_text, false);
-        const bool matches = reference && actual == *reference;
+        bool matches = reference && actual == *reference;
         if (reference && !matches)
             diagnose("Evaluation outcome differs from expectations.json");
+        result["evaluation"] = matches ? std::string { expected_text } : describe(actual);
         if (const auto flat_expected = read_optional(".flat.expected")) {
-            if (const auto flat_reference = parse_reference(*flat_expected, true)) {
-                if (reference && *reference != *flat_reference)
-                    diagnose("Expected UPLC and Flat outcomes differ");
-                if (actual != *flat_reference)
-                    diagnose("Evaluation outcome differs from expected Flat");
+            const auto flat_reference = parse_reference(*flat_expected, true);
+            const bool flat_matches = flat_reference && actual == *flat_reference;
+            if (flat_reference && !flat_matches)
+                diagnose("Evaluation outcome differs from expected Flat");
+            matches = matches && flat_matches;
+        }
+        if (!expected_budget.is_null()) {
+            const cardano::ex_units budget {
+                .mem = expected_budget.at("mem").to_number<uint64_t>(),
+                .steps = expected_budget.at("cpu").to_number<uint64_t>()
+            };
+            if (generic.cost != budget) {
+                diagnose(generic.cost ? fmt::format("Expected budget {}, got {}", budget, *generic.cost)
+                                      : fmt::format("Expected budget {}, got no cost", budget));
+                matches = false;
             }
         }
-        result["evaluation"] = matches ? std::string { expected_text } : describe(actual);
-        const bool budget_matches = expected_budget.is_null() || (generic.cost
-            && expected_budget.at("cpu").to_number<uint64_t>() == generic.cost->steps
-            && expected_budget.at("mem").to_number<uint64_t>() == generic.cost->mem);
-        return { std::move(result), matches && budget_matches, consistent };
+        return { std::move(result), matches && consistent };
     }
 
     struct cmd: command {
@@ -335,7 +341,6 @@ namespace turbo::cli::test_plutus_dataset {
             json::array observations {};
             observations.reserve(expected.size());
             size_t successful_cases = 0;
-            size_t inconsistent_cases = 0;
             for (const auto &item: expected) {
                 const auto &entry = item.as_object();
                 scenario_key key { std::string { entry.at("id").as_string() },
@@ -349,9 +354,8 @@ namespace turbo::cli::test_plutus_dataset {
                 auto model = models.find(model_key);
                 if (model == models.end())
                     model = models.emplace(model_key, load_cost_model(root, info)).first;
-                auto [result, matches, consistent] = observe(entry, info, model->second);
-                successful_cases += matches && consistent;
-                inconsistent_cases += !consistent;
+                auto [result, success] = observe(entry, info, model->second);
+                successful_cases += success;
                 observations.emplace_back(std::move(result));
             }
             const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
@@ -367,8 +371,8 @@ namespace turbo::cli::test_plutus_dataset {
             json::save_pretty(output.string(), report);
             logger::info("Plutus conformance: {}/{} successful ({:.3f}%); report: {}",
                 successful_cases, expected.size(), 100.0 * successful_cases / expected.size(), output);
-            if (inconsistent_cases)
-                throw error { "Plutus execution paths disagree in {} scenarios", inconsistent_cases };
+            if (successful_cases != expected.size())
+                throw error { "Plutus conformance failed in {} scenarios", expected.size() - successful_cases };
         }
     };
 

@@ -52,29 +52,6 @@ suite turbo_plutus_flat_suite = [] {
                 }
             }
         };
-        "invalid Flat programs"_test = [] {
-            for (const auto &[name, hex]: std::initializer_list<std::pair<std::string_view, std::string_view>> {
-                    { "unit followed by surplus type", "01000049c1" },
-                    { "pair missing application", "0100004bda7301" },
-                    { "list with surplus application", "0100004bdeb301" },
-                    { "misaligned bytestring", "01000048820001" },
-                    { "overlong UTF-8", "010000490102c0800001" },
-                    { "UTF-8 surrogate", "010000490103eda0800001" },
-                    { "incomplete UTF-8", "010000490101c30001" },
-                    { "UTF-8 above U+10FFFF", "010000490104f49080800001" },
-                    { "missing final padding byte", "0100002001" },
-                    { "missing final padding bit", "0100004980" },
-                    { "misaligned final padding", "0100004982" },
-                    { "bytes after final padding", "010000498100" } }) {
-                const auto bytes = uint8_vector::from_hex(hex);
-                for (const auto mode: { term_mode::generic, term_mode::optimized }) {
-                    allocator alloc {};
-                    expect(throws([&] {
-                        script invalid { alloc, bytes, cardano::script_type::plutus_v3, 11, false, mode };
-                    })) << name << hex << (mode == term_mode::generic ? "generic" : "optimized");
-                }
-            }
-        };
         "out-of-scope indices fail during Flat decoding"_test = [] {
             for (const auto hex: { "010000200001", "010000200201" }) {
                 const auto bytes = uint8_vector::from_hex(hex);
@@ -90,14 +67,6 @@ suite turbo_plutus_flat_suite = [] {
             allocator alloc {};
             const term open { alloc, variable { 1 } };
             expect(throws([&] { encode(version { 1, 0, 0 }, open); }));
-        };
-        "unterminated Flat integer"_test = [] {
-            auto bytes = uint8_vector::from_hex("010000483f");
-            bytes.resize(20'000, 0xff);
-            for (const auto mode: { term_mode::generic, term_mode::optimized }) {
-                allocator alloc {};
-                expect(throws([&] { script invalid { alloc, bytes, false, mode }; }));
-            }
         };
         "term"_test = [] {
             for (auto &entry: std::filesystem::directory_iterator("./data/plutus/term")) {

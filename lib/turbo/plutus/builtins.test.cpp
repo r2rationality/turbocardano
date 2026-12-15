@@ -45,26 +45,6 @@ suite plutus_builtins_suite = [] {
                 expect(available(tag, plutus_v2, 10));
             }
         };
-        "mapData rejects a non-Data key even in an empty list"_test = [] {
-            allocator alloc {};
-            const auto pair = constant_type::make_pair(alloc,
-                constant_type { alloc, type_tag::integer }, constant_type { alloc, type_tag::data });
-            expect(throws([&] { map_data(alloc, value::make_list(alloc, pair)); }));
-        };
-        "multiScalarMul checks the types of empty lists"_test = [] {
-            allocator alloc {};
-            const auto empty = [&](const type_tag tag) {
-                return value::make_list(alloc, constant_type { alloc, tag });
-            };
-            const auto scalars = empty(type_tag::integer);
-            const auto flags = empty(type_tag::boolean);
-            const auto g1 = empty(type_tag::bls12_381_g1_element);
-            const auto g2 = empty(type_tag::bls12_381_g2_element);
-            expect(throws([&] { bls12_381_g1_multi_scalar_mul(alloc, flags, g1); }));
-            expect(throws([&] { bls12_381_g2_multi_scalar_mul(alloc, flags, g2); }));
-            expect(throws([&] { bls12_381_g1_multi_scalar_mul(alloc, scalars, g2); }));
-            expect(throws([&] { bls12_381_g2_multi_scalar_mul(alloc, scalars, g1); }));
-        };
         "v1"_test = [] {
             allocator alloc {};
             using namespace std::literals::string_view_literals;

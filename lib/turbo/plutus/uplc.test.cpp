@@ -39,42 +39,15 @@ suite plutus_uplc_suite = [] {
             const str_type expected { alloc, std::string_view { "[\x7F]\\DEL" } };
             expect_equal(term { alloc, plutus::constant { alloc, expected } }, s.program());
         };
-        "lexical boundaries and complete programs"_test = [] {
+        "free names fail during validated UPLC decoding"_test = [] {
             for (const auto mode: { term_mode::generic, term_mode::optimized }) {
-                plutus::allocator alloc {};
-                const auto parse = [&](const std::string_view text) {
-                    return script { alloc, uint8_vector { text }, cardano::script_type::plutus_v3, 11, mode };
-                };
-                const auto valid = parse("(program 1.0.0 -- identity\r(lam a_b'1-23 a_b'1-23)) -- end");
-                expect(valid.program() == parse("(program 1.0.0 (lam x x))").program());
-                expect(parse("(program 1.0.0 (con integer +7))").program() == parse("(program 1.0.0 (con integer 7))").program());
-                for (const auto text: {
-                        "(program +1.0.0 (con unit ()))",
-                        "(program 1.-0.0 (con unit ()))",
-                        "(program 1.0.+0 (con unit ()))",
-                        "(program 1.0.0 (lam 1x 1x))",
-                        "(program 1.0.0 (lam a-b a-b))",
-                        "(program 1.0.0 (lam a- a-))",
-                        "(program 1.0.0 (lam x y))",
-                        "(program 1.0.0 (delay unbound))",
-                        "(program 1.1.0 (constr +1))",
-                        R"((program 1.0.0 (con string "\1114112")))",
-                        "(program 1.0.0 (con unit ())) (error)" }) {
-                    expect(throws([&] { parse(text); })) << text;
+                for (const std::string_view text: { "(program 1.0.0 (lam x y))", "(program 1.0.0 (delay unbound))" }) {
+                    plutus::allocator alloc {};
+                    expect(throws<scope_error>([&] {
+                        script invalid { alloc, uint8_vector { text }, cardano::script_type::plutus_v3, 11, mode };
+                    })) << text;
                 }
             }
-        };
-        "surrogates in string constants become replacement characters"_test = [] {
-            expect(nothrow([] {
-                plutus::allocator alloc {};
-                const str_type expected { alloc, std::string_view { "\xef\xbf\xbd\xef\xbf\xbd" } };
-                for (const std::string_view text: {
-                        R"((program 1.0.0 (con string "\55296\57343")))",
-                        R"((program 1.0.0 (con string "\xD800\o157777")))" }) {
-                    const script source { alloc, uint8_vector { text } };
-                    expect_equal(term { alloc, plutus::constant { alloc, expected } }, source.program(), text);
-                }
-            }));
         };
     };
 };

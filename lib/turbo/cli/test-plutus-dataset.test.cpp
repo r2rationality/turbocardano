@@ -33,19 +33,43 @@ suite plutus_dataset_suite = [] {
             "(program 1.0.0 [(force (builtin chooseUnit)) (con unit ()) (con unit ())])" });
         const auto definitions = (root / "expectations.json").string();
         const auto report = (root / "results.json").string();
-        const json::object expected {
+        json::object expected {
             { "id", "choose_v3" }, { "title", "choose" }, { "group", "" },
             { "protocol_version", "11.0" }, { "plutus_version", "V3" },
             { "evaluation", "(program 1.0.0 (con unit ()))" }, { "budget", nullptr }
         };
-        json::save_pretty(definitions, json::object {
-            { "version", "1" }, { "scenario", "uplc-conformance" }, { "scenarios", json::array { expected } }
-        });
         const auto run = [&] {
+            json::save_pretty(definitions, json::object {
+                { "version", "1" }, { "scenario", "uplc-conformance" }, { "scenarios", json::array { expected } }
+            });
             (*cmd)->run({ tmp.path(), definitions }, { { "results-file", report } });
+        };
+        const auto check_failure = [&](const std::string_view message) {
+            expect(throws<error>(run));
+            const auto results = json::load(report);
+            const std::string_view diagnostic { results.at("scenarios").as_array().at(0).at("error").as_string() };
+            expect(diagnostic.contains(message)) << diagnostic;
         };
         run();
         expect(json::load(report).at("scenarios").as_array() == json::array { expected });
+
+        expected["evaluation"] = "evaluation failure";
+        check_failure("Evaluation outcome differs from expectations.json");
+        expected["evaluation"] = "(program 1.0.0 (con unit ()))";
+        expected["budget"] = json::object { { "cpu", 8 }, { "mem", 8 } };
+        run();
+        for (const auto key: { "cpu", "mem" }) {
+            expected.at("budget").as_object().at(key) = 7;
+            check_failure("Expected budget");
+            expected.at("budget").as_object().at(key) = 8;
+        }
+        expected["budget"] = nullptr;
+        file::write(input / "choose.flat.expected", std::string_view { "evaluation failure" });
+        check_failure("Evaluation outcome differs from expected Flat");
+        file::write(input / "choose.flat.expected", std::string_view { "ff" });
+        check_failure("Expected Flat decode failed");
+        file::write(input / "choose.flat.expected", std::string_view { "0100004981" });
+        run();
 
         // A bare unit has the same result but a different input and cost, even with no published budget.
         file::write(input / "choose.flat", std::string_view { "0100004981" });
