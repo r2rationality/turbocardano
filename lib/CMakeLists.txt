@@ -17,16 +17,6 @@ list(FILTER LIB_SRCS EXCLUDE REGEX "\\.test\\.cpp$")
 list(FILTER LIB_SRCS EXCLUDE REGEX "\\.bench\\.cpp$")
 list(FILTER LIB_SRCS EXCLUDE REGEX "\\.fuzz\\.cpp$")
 add_library(lib OBJECT ${LIB_SRCS})
-if (CMAKE_BUILD_TYPE STREQUAL "Coverage"
-        AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
-        AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 21
-        AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 22)
-    # Clang 21.1.8 crashes in LICM at -O3 while optimizing an inlined
-    # std::copy in pool-certs.cpp. Retain optimization while avoiding the
-    # affected -O3 pipeline.
-    set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/turbo/cli-debug/pool-certs.cpp"
-        APPEND PROPERTY COMPILE_OPTIONS -O2)
-endif()
 if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
         AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 13
         AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 14
