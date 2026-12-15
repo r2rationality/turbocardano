@@ -5,7 +5,7 @@ ARG DEBIAN_FRONTEND=noninteractive
 # Install dependencies before copying sources so code changes reuse this layer.
 # Match Dockerfile.test's Boost version while installing only the required components.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential ca-certificates cmake curl jq ninja-build pkg-config zstd \
+    build-essential ca-certificates ccache cmake curl jq ninja-build pkg-config zstd \
     libboost-json1.83-dev libboost-url1.83-dev libboost-coroutine1.83-dev \
     libboost-thread1.83-dev libboost-stacktrace1.83-dev \
     libbotan-3-dev libfmt-dev libsecp256k1-dev libsodium-dev \
@@ -13,7 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     clang-21 clang-tools-21 llvm-21 libclang-rt-21-dev libstdc++-15-dev \
     && rm -rf /var/lib/apt/lists/*
 
-RUN useradd --create-home --shell /bin/bash --home-dir /home/dev dev \
+RUN useradd --uid 10001 --create-home --shell /bin/bash --home-dir /home/dev dev \
     && install -d -o dev -g dev /home/dev/tada /home/dev/tada/log
 USER dev
 
@@ -28,11 +28,17 @@ COPY --chown=dev:dev test /home/dev/tada/test
 COPY --chown=dev:dev CMakeLists.txt /home/dev/tada/CMakeLists.txt
 
 WORKDIR /home/dev/tada
-RUN cmake -B build/cmake -G Ninja -DCMAKE_BUILD_TYPE=Coverage \
+RUN --mount=type=cache,id=turbocardano-clang-21,target=/ccache,uid=10001 \
+    export CCACHE_DIR=/ccache CCACHE_STATSLOG="$PWD/build/cmake/ccache.log" \
+    && cmake -B build/cmake -G Ninja -DCMAKE_BUILD_TYPE=Coverage \
         -DCMAKE_C_COMPILER=clang-21 -DCMAKE_CXX_COMPILER=clang++-21 \
+        -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+        -DCMAKE_CXX_COMPILER_LAUNCHER="ccache;sloppiness=pch_defines,time_macros" \
+        -DCMAKE_CXX_FLAGS="-Xclang -fno-pch-timestamp" \
         -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$PWD/build" -DTURBO_COPY_RUNTIME_DATA=OFF \
         -DSANITIZER=address,undefined \
     && cmake --build build/cmake -t tada-test tada \
+    && ccache --show-log-stats --verbose \
     && rm -rf build/cmake
 
 ENV LLVM_PROFDATA=llvm-profdata-21 \
