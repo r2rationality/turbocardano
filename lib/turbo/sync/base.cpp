@@ -3,6 +3,7 @@
  * Copyright (c) 2024-2026 R2 Rationality OÜ (info at r2rationality dot com)
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
+#include <thread>
 #include <turbo/sync/base.hpp>
 #include <turbo/common/scope-exit.hpp>
 
@@ -91,7 +92,7 @@ namespace turbo::sync {
                     }
                     if (num_retries > 1) {
                         logger::info("retrying after a failure, attempts left: {}", num_retries - 1);
-                        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+                        _parent.wait_before_retry(std::chrono::seconds { 1 });
                     }
                 }
             }
@@ -171,6 +172,11 @@ namespace turbo::sync {
             }
         }
         return failure;
+    }
+
+    void syncer::wait_before_retry(const std::chrono::milliseconds delay)
+    {
+        std::this_thread::sleep_for(delay);
     }
 
     void syncer::on_progress(const std::string_view name, const uint64_t rel_pos, const uint64_t rel_target)

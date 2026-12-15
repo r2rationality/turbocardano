@@ -10,6 +10,28 @@
 using namespace turbo;
 using namespace turbo::storage;
 
+namespace {
+    chunk_registry traversal_registry(const chunk_registry &source, const std::string &path)
+    {
+        chunk_fixture_t fixture { path, source.config() };
+        uint8_vector data {};
+        uint64_t offset = 0;
+        for (const auto &[last_byte, chunk]: source.chunks()) {
+            zstd::read(source.full_path(chunk.rel_path()), data);
+            uint64_t begin = 0;
+            for (const auto count: { 4U, 8U }) {
+                const auto end = chunk.blocks.at(count - 1).end_offset() - chunk.offset;
+                const auto fragment = static_cast<buffer>(data).subbuf(begin, end - begin);
+                fixture.add(offset, fragment);
+                offset += fragment.size();
+                begin = end;
+            }
+        }
+        fixture.save();
+        return chunk_registry { path, chunk_registry_settings_t { .mode=chunk_registry::mode::store, .ccfg=source.config() } };
+    }
+}
+
 suite storage_partition_suite = [] {
     using boost::ext::ut::v2_1_0::nothrow;
     "storage::partition"_test = [] {
@@ -63,9 +85,12 @@ suite storage_partition_suite = [] {
             expect(throws([&] { partition_map { cr, { .first_epoch=last_epoch + 1, .last_epoch=last_epoch, .num_parts=1 } }; }));
         };
 
+        const file::tmp_directory dir { cr.data_dir().filename().string() + "-partition-traversal" };
+        const auto sample = traversal_registry(cr, dir.path());
         "parse_parallel"_test = [&] {
             std::atomic_uint64_t num_parsed { 0 };
-            parse_parallel<uint64_t>(cr, 4,
+            std::atomic_size_t num_parts { 0 };
+            parse_parallel<uint64_t>(sample, 4,
                 [&](auto &part, const auto &blk) {
                     part += blk.size();
                 },
@@ -74,9 +99,11 @@ suite storage_partition_suite = [] {
                 },
                 [&](auto &&tmp, const size_t, const auto &) {
                     num_parsed.fetch_add(tmp, std::memory_order_relaxed);
+                    num_parts.fetch_add(1, std::memory_order_relaxed);
                 }
             );
-            expect_equal(cr.num_bytes(), num_parsed.load(std::memory_order_relaxed));
+            expect_equal(sample.num_bytes(), num_parsed.load(std::memory_order_relaxed));
+            expect_equal(4, num_parts.load(std::memory_order_relaxed));
         };
 
         "parse_parallel_slot_range"_test = [&] {
@@ -98,7 +125,7 @@ suite storage_partition_suite = [] {
         "parse_parallel_epoch"_test = [&] {
             std::atomic_uint64_t num_parsed { 0 };
             std::atomic_size_t num_epochs { 0 };
-            parse_parallel_epoch<uint64_t>(cr,
+            parse_parallel_epoch<uint64_t>(sample,
                 [&](auto &part, const auto &blk) {
                     part += blk.size();
                 },
@@ -110,7 +137,7 @@ suite storage_partition_suite = [] {
                     num_epochs.fetch_add(1, std::memory_order_relaxed);
                 }
             );
-            expect_equal(cr.num_bytes(), num_parsed.load(std::memory_order_relaxed));
+            expect_equal(sample.num_bytes(), num_parsed.load(std::memory_order_relaxed));
             expect_equal(8, num_epochs.load(std::memory_order_relaxed));
         };
     };

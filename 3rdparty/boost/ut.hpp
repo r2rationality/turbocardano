@@ -1496,6 +1496,8 @@ class printer {
 template <class TPrinter = printer>
 class reporter {
  public:
+  inline static void (*run_started)(){};
+  inline static void (*suite_finished)(std::size_t, std::size_t){};
   inline static void (*test_started)(std::string_view, std::size_t, std::size_t){};
   inline static void (*test_finished)(std::size_t, std::size_t){};
 
@@ -1503,7 +1505,13 @@ class reporter {
     printer_ = static_cast<TPrinter&&>(printer);
   }
 
-  auto on(events::run_begin) -> void {}
+  auto on(events::run_begin) -> void {
+    if (run_started) run_started();
+  }
+
+  auto on(events::suite_end) -> void {
+    if (suite_finished) suite_finished(tests_.pass + tests_.fail, asserts_.pass + asserts_.fail);
+  }
 
   auto on(events::test_begin test_begin) -> void {
     printer_ << "Running \"" << test_begin.name << "\"...";

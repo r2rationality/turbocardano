@@ -23,7 +23,6 @@
 
 namespace turbo::cardano::network {
     using boost::asio::ip::tcp;
-    static constexpr auto response_timeout = std::chrono::seconds { 10 };
 
     void client::fetch_blocks(const point2 &from, const point2 &to, const block_handler &handler)
     {
@@ -31,12 +30,15 @@ namespace turbo::cardano::network {
     }
 
     struct client_connection::impl {
-        impl(const address &addr, const version_config_t &versions, const config &cfg, const asio::worker_ptr &asio_worker):
+        impl(const address &addr, const version_config_t &versions, const config &cfg, const asio::worker_ptr &asio_worker,
+                const client_timing_t timing):
             _cfg { cfg },
             _version_cfg { versions },
             _addr { addr },
             _protocol_magic { cfg.byron_protocol_magic },
-            _asio_worker { asio_worker }
+            _response_timeout { timing.response_timeout },
+            _asio_worker { asio_worker },
+            _stats { timing.speed_report_interval }
         {
         }
 
@@ -142,6 +144,7 @@ namespace turbo::cardano::network {
         }
     private:
         struct perf_stats {
+            const std::chrono::milliseconds report_interval;
             std::atomic<std::chrono::system_clock::time_point> last_report_time = std::chrono::system_clock::now();
             std::atomic_size_t bytes = 0;
 
@@ -151,7 +154,7 @@ namespace turbo::cardano::network {
                 for (;;) {
                     const auto now = std::chrono::system_clock::now();
                     auto prev_time = last_report_time.load(std::memory_order_relaxed);
-                    if (prev_time + std::chrono::seconds { 5 } > now)
+                    if (prev_time + report_interval > now)
                         break;
                     if (last_report_time.compare_exchange_strong(prev_time, now, std::memory_order_relaxed, std::memory_order_relaxed)) {
                         const double duration = std::chrono::duration_cast<std::chrono::duration<double>>(now - prev_time).count();
@@ -167,6 +170,7 @@ namespace turbo::cardano::network {
         const version_config_t _version_cfg;
         const address _addr;
         const uint64_t _protocol_magic;
+        const std::chrono::milliseconds _response_timeout;
         asio::worker_ptr _asio_worker;
         boost::asio::strand<boost::asio::io_context::executor_type> _strand { boost::asio::make_strand(_asio_worker->io_context()) };
         std::shared_ptr<tcp::resolver> _resolver = std::make_shared<tcp::resolver>(_strand);
@@ -175,7 +179,7 @@ namespace turbo::cardano::network {
         size_t _block_message_limit = 2'500'000;
         std::stop_token _stop {};
         std::atomic_bool _request_active { false };
-        perf_stats _stats {};
+        perf_stats _stats;
         std::mutex _futures_mutex alignas(mutex::alignment) {};
         std::vector<std::future<void>> _futures {};
 
@@ -246,7 +250,7 @@ namespace turbo::cardano::network {
             for (;;) {
                 if (const auto message = messages.next(limit))
                     co_return *message;
-                const auto deadline = std::chrono::steady_clock::now() + response_timeout;
+                const auto deadline = std::chrono::steady_clock::now() + _response_timeout;
                 segment_info recv_info {};
                 co_await _wait_with_deadline(boost::asio::async_read(socket, boost::asio::buffer(&recv_info, sizeof(recv_info)), boost::asio::use_awaitable),
                     deadline - std::chrono::steady_clock::now());
@@ -261,7 +265,7 @@ namespace turbo::cardano::network {
             }
         }
 
-        static boost::asio::awaitable<void> _write_request(tcp::socket &socket, const mini_protocol mp_id, const buffer &data)
+        boost::asio::awaitable<void> _write_request(tcp::socket &socket, const mini_protocol mp_id, const buffer &data)
         {
             if (data.size() >= (1 << 16)) [[unlikely]]
                 throw error{"payload is larger than allowed: {}!", data.size()};
@@ -271,7 +275,8 @@ namespace turbo::cardano::network {
             segment_info send_info { micros, channel_mode::initiator, mp_id, static_cast<uint16_t>(data.size()) };
             segment << buffer::from(send_info);
             segment << data;
-            co_await _wait_with_deadline(async_write(socket, boost::asio::const_buffer { segment.data(), segment.size() }, boost::asio::use_awaitable));
+            co_await _wait_with_deadline(async_write(socket, boost::asio::const_buffer { segment.data(), segment.size() }, boost::asio::use_awaitable),
+                _response_timeout);
         }
 
         boost::asio::awaitable<buffer> _send_request(tcp::socket &socket, const mini_protocol mp_id, const buffer &data)
@@ -286,11 +291,11 @@ namespace turbo::cardano::network {
             _responses.clear();
             auto socket = std::make_shared<tcp::socket>(_strand);
             auto cancel = _cancel_on_stop(_stop, socket, _resolver);
-            auto results = co_await _wait_with_deadline(_resolver->async_resolve(_addr.host, _addr.port, boost::asio::use_awaitable));
+            auto results = co_await _wait_with_deadline(_resolver->async_resolve(_addr.host, _addr.port, boost::asio::use_awaitable), _response_timeout);
             _check_stop(_stop);
             if (results.empty()) [[unlikely]]
                 throw error{"DNS resolve for {}:{} returned no results!", _addr.host, _addr.port};
-            co_await _wait_with_deadline(socket->async_connect(*results.begin(), boost::asio::use_awaitable));
+            co_await _wait_with_deadline(socket->async_connect(*results.begin(), boost::asio::use_awaitable), _response_timeout);
             _check_stop(_stop);
             if (!socket->is_open()) [[unlikely]] {
                 throw transient_error{"failed to connect to {} within the allotted timeframe", _addr};
@@ -378,7 +383,7 @@ namespace turbo::cardano::network {
         }
 
         template<typename T>
-        static boost::asio::awaitable<T> _wait_with_deadline(boost::asio::awaitable<T> action, const std::chrono::steady_clock::duration deadline=response_timeout)
+        static boost::asio::awaitable<T> _wait_with_deadline(boost::asio::awaitable<T> action, const std::chrono::steady_clock::duration deadline)
         {
             using namespace boost::asio::experimental::awaitable_operators;
             if (deadline <= std::chrono::steady_clock::duration::zero())
@@ -538,11 +543,11 @@ namespace turbo::cardano::network {
                 if (result && !keepalive_pending)
                     co_return *result;
                 const auto now = std::chrono::steady_clock::now();
-                if (!awaiting && now - request_started >= response_timeout)
+                if (!awaiting && now - request_started >= _response_timeout)
                     throw transient_error{"ChainSync response timed out"};
-                if (keepalive_pending && now - last_keepalive >= response_timeout)
+                if (keepalive_pending && now - last_keepalive >= _response_timeout)
                     throw transient_error{"KeepAlive response timed out"};
-                if (!result && awaiting && !keepalive_pending && now - last_keepalive >= response_timeout) {
+                if (!result && awaiting && !keepalive_pending && now - last_keepalive >= _response_timeout) {
                     cbor::encoder enc {};
                     enc.array(2).uint(0).uint(0);
                     co_await _write_request(*_conn, mini_protocol::keep_alive, enc.cbor());
@@ -558,11 +563,11 @@ namespace turbo::cardano::network {
                     if (ready.index() != 0)
                         continue;
                 }
-                auto deadline = std::chrono::steady_clock::now() + response_timeout;
+                auto deadline = std::chrono::steady_clock::now() + _response_timeout;
                 if (!awaiting)
-                    deadline = std::min(deadline, request_started + response_timeout);
+                    deadline = std::min(deadline, request_started + _response_timeout);
                 if (keepalive_pending)
-                    deadline = std::min(deadline, last_keepalive + response_timeout);
+                    deadline = std::min(deadline, last_keepalive + _response_timeout);
                 segment_info hdr {};
                 co_await _wait_with_deadline(boost::asio::async_read(*_conn, boost::asio::buffer(&hdr, sizeof(hdr)), boost::asio::use_awaitable),
                     deadline - std::chrono::steady_clock::now());
@@ -622,8 +627,9 @@ namespace turbo::cardano::network {
         }
     };
 
-    client_connection::client_connection(const address &addr, const version_config_t &versions, const cardano::config &cfg, const asio::worker_ptr &asio_worker)
-        : client { addr }, _impl { std::make_unique<impl>(addr, versions, cfg, asio_worker) }
+    client_connection::client_connection(const address &addr, const version_config_t &versions, const cardano::config &cfg,
+            const asio::worker_ptr &asio_worker, const client_timing_t timing)
+        : client { addr }, _impl { std::make_unique<impl>(addr, versions, cfg, asio_worker, timing) }
     {
     }
 

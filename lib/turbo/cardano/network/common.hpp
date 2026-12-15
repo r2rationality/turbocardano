@@ -4,6 +4,7 @@
  * Copyright (c) 2024-2026 R2 Rationality OÜ (info at r2rationality dot com)
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
+#include <chrono>
 #include <turbo/common/scheduler-fwd.hpp>
 #include <turbo/asio.hpp>
 #include <stop_token>
@@ -288,9 +289,15 @@ namespace turbo::cardano::network {
         }
     };
 
+    struct client_timing_t {
+        std::chrono::milliseconds response_timeout { std::chrono::seconds { 10 } };
+        std::chrono::milliseconds speed_report_interval { std::chrono::seconds { 5 } };
+    };
+
     struct client_connection: client {
         // Requests on one connection must not overlap; an overlapping request throws synchronously.
-        explicit client_connection(const address &addr, const version_config_t &, const cardano::config &cfg=cardano::config::get(), const asio::worker_ptr &asio_worker=asio::worker::get());
+        explicit client_connection(const address &addr, const version_config_t &, const cardano::config &cfg=cardano::config::get(),
+            const asio::worker_ptr &asio_worker=asio::worker::get(), client_timing_t timing={});
         ~client_connection() override;
         void set_stop_token(std::stop_token) override;
         chain_update next_header_sync(std::stop_token = {}, const std::function<void()> &idle = {}) override;

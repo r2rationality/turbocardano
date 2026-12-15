@@ -63,6 +63,10 @@ namespace {
         {
         }
 
+        void wait_before_retry(std::chrono::milliseconds) override
+        {
+        }
+
         bool sync_attempt(peer_info &peer, cardano::optional_slot) override
         {
             if (peer.intersection()) {

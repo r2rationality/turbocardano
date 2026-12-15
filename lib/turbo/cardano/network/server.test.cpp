@@ -549,6 +549,11 @@ suite cardano_network_server_suite = [] {
             srv.stop();
         };
         "fragmented BlockFetch renews its deadline for each segment"_test = [&] {
+            using namespace std::chrono_literals;
+            static constexpr client_timing_t timing { .response_timeout=1s, .speed_report_interval=500ms };
+            static constexpr auto fragment_interval = 400ms;
+            static_assert(fragment_interval < timing.response_timeout && 3 * fragment_interval > timing.response_timeout);
+
             struct reporting_worker: asio::worker_manual {
                 size_t speed_reports = 0;
 
@@ -589,7 +594,7 @@ suite cardano_network_server_suite = [] {
                     }(uint8_vector { static_cast<buffer>(pending).subbuf(0, size) }));
                     pending.erase(pending.begin(), pending.begin() + size);
                     ++fragments;
-                    next_send = now + std::chrono::seconds { 4 };
+                    next_send = now + fragment_interval;
                 }
             };
             const auto iow = std::make_shared<reporting_worker>();
@@ -598,17 +603,17 @@ suite cardano_network_server_suite = [] {
             paced_cfg[mini_protocol::block_fetch] = [cr](const auto &) { return std::make_shared<paced_blockfetch>(cr); };
             server srv { listen_addr, std::move(paced_cfg), iow, cr->config() };
             ioc.run_for(std::chrono::milliseconds { 10 });
-            auto c = client_manager_async::get().connect(listen_addr, v14v999, cr->config(), iow);
+            client_connection c { listen_addr, v14v999, cr->config(), iow, timing };
             std::stop_source stop;
-            c->set_stop_token(stop.get_token());
-            boost::asio::steady_timer deadline { ioc, std::chrono::seconds { 20 } };
+            c.set_stop_token(stop.get_token());
+            boost::asio::steady_timer deadline { ioc, 5s };
             deadline.async_wait([&](const auto &ec) {
                 if (!ec)
                     stop.request_stop();
             });
             size_t blocks = 0;
             std::exception_ptr failure;
-            c->fetch_blocks({}, {}, [&](auto response) {
+            c.fetch_blocks({}, {}, [&](auto response) {
                 if (const auto err = std::get_if<client::error_msg>(&response)) {
                     failure = *err;
                 } else {
@@ -617,7 +622,7 @@ suite cardano_network_server_suite = [] {
                 }
                 return true;
             });
-            c->process(nullptr, iow.get());
+            c.process(nullptr, iow.get());
             deadline.cancel();
             ioc.poll();
             srv.stop();

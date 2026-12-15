@@ -4,6 +4,7 @@
  * Copyright (c) 2024-2026 R2 Rationality OÜ (info at r2rationality dot com)
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
+#include <chrono>
 #include <turbo/cardano/network/peer-selection.hpp>
 #include <turbo/cardano/common/types.hpp>
 #include <turbo/chunk-registry.hpp>
@@ -32,6 +33,7 @@ namespace turbo::sync {
         virtual void cancel_tasks(uint64_t max_valid_offset) =0;
         // True when the slot limit was observed, including a limit between blocks.
         virtual bool sync_attempt(peer_info &peer, cardano::optional_slot max_slot) =0;
+        virtual void wait_before_retry(std::chrono::milliseconds delay);
         virtual void on_progress(std::string_view name, uint64_t rel_pos, uint64_t rel_target);
     private:
         struct impl;

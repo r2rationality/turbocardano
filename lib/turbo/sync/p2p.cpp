@@ -319,7 +319,7 @@ namespace turbo::sync::p2p {
                     cr.maintenance();
                     publish(cr.tip());
                     for (size_t i = 0; i < 10 && !stop.stop_requested(); ++i)
-                        std::this_thread::sleep_for(std::chrono::milliseconds { 100 });
+                        _parent.wait_before_retry(std::chrono::milliseconds { 100 });
                 } catch (...) {
                     if (stop.stop_requested())
                         break;

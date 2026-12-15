@@ -14,6 +14,16 @@ namespace {
     using namespace turbo;
     using namespace turbo::sync;
 
+    struct retry_syncer: p2p::syncer {
+        using p2p::syncer::syncer;
+        std::chrono::milliseconds retry_delay {};
+
+        void wait_before_retry(const std::chrono::milliseconds delay) override
+        {
+            retry_delay += delay;
+        }
+    };
+
     struct unexpected_peer_selection: peer_selection {
         size_t selections = 0;
     private:
@@ -399,7 +409,7 @@ suite sync_p2p_suite = [] {
                 seed_registry(cr);
                 state.selected = cr.tip();
                 state.cr = &cr;
-                p2p::syncer syncer { cr, ps, manager };
+                retry_syncer syncer { cr, ps, manager };
                 const auto publish = [&](const auto &) {
                     if (cr.tip() != state.selected) {
                         expect(scenario == rollback_case::replacement) << context << fatal;
@@ -575,7 +585,7 @@ suite sync_p2p_suite = [] {
                 chunk_registry cr { dir.path(), chunk_registry_settings_t { .continuous=continuous, .ccfg=ccfg, .fr=remover } };
                 state.registry = &cr;
                 recovering_manager manager { state, cr };
-                p2p::syncer syncer { cr, ps, manager };
+                retry_syncer syncer { cr, ps, manager };
                 const network::address addr { "mock", "0" };
                 if (continuous) {
                     syncer.follow(state.stop.get_token(), [&](const auto &) {
@@ -649,9 +659,10 @@ suite sync_p2p_suite = [] {
             unexpected_peer_selection peers;
             file_remover remover;
             chunk_registry cr { dir.path(), chunk_registry_settings_t { .continuous=true, .ccfg=ccfg, .fr=remover } };
-            p2p::syncer syncer { cr, peers, manager };
+            retry_syncer syncer { cr, peers, manager };
             syncer.follow(stop.get_token(), [](const auto &) {}, addr);
             expect_equal(manager.addresses.size(), 3);
+            expect_equal(syncer.retry_delay.count(), 2000);
             for (const auto &connected: manager.addresses) expect_equal(connected, addr);
             expect_equal(peers.selections, 0);
         };
@@ -687,8 +698,8 @@ suite sync_p2p_suite = [] {
             } manager { good_chain, attempts, failure };
             unexpected_peer_selection peers;
             chunk_registry cr { dir.path(), chunk_registry_settings_t { .ccfg=ccfg } };
-            p2p::syncer syncer { cr, peers, manager };
             for (const bool transient: { false, true }) {
+                retry_syncer syncer { cr, peers, manager };
                 attempts = 0;
                 const auto sync = [&] { syncer.sync(syncer.find_peer(addr), {}, validation_mode_t::none); };
                 if (transient) {
@@ -699,6 +710,7 @@ suite sync_p2p_suite = [] {
                     expect(throws<std::logic_error>(sync));
                 }
                 expect_equal(attempts, transient ? 3 : 1);
+                expect_equal(syncer.retry_delay.count(), transient ? 2000 : 0);
                 expect(!cr.tx());
             }
             expect_equal(manager.addresses.size(), 2);

@@ -20,6 +20,14 @@
 namespace {
     using test_clock = std::chrono::steady_clock;
 
+    struct run_timing {
+        test_clock::time_point start;
+        std::chrono::duration<double> elapsed {};
+        size_t tests = 0;
+        size_t assertions = 0;
+        size_t suites = 0;
+    };
+
     struct active_test {
         std::string name;
         size_t assertions;
@@ -36,8 +44,18 @@ namespace {
         bool group;
     };
 
+    run_timing total;
     std::vector<active_test> active;
     std::vector<test_result> results;
+
+    void finish_suite(size_t tests, size_t assertions)
+    {
+        total.elapsed = test_clock::now() - total.start;
+        if (tests != total.tests || assertions != total.assertions)
+            ++total.suites;
+        total.tests = tests;
+        total.assertions = assertions;
+    }
 
     void start_test(std::string_view name, size_t passed, size_t failed)
     {
@@ -89,12 +107,23 @@ namespace {
             if (!report)
                 fmt::print(stderr, "Failed to write test timings to {}\n", path);
         }
+        const auto average = [](double elapsed, size_t count, std::string_view unit) {
+            return count ? fmt::format("{:.3f} {}", elapsed / static_cast<double>(count), unit) : "n/a";
+        };
+        const auto seconds = total.elapsed.count();
+        fmt::print(stderr, "\nUnit test time  {:.3f} s total\n"
+            "  Average per assertion   {} (n={})\n"
+            "  Average per test suite  {} (n={})\n",
+            seconds, average(seconds * 1'000'000, total.assertions, "us"), total.assertions,
+            average(seconds * 1'000, total.suites, "ms"), total.suites);
     }
 }
 
 int main(const int argc, const char **argv)
 {
     using reporter = boost::ut::reporter<turbo::test_printer>;
+    reporter::run_started = [] { total.start = test_clock::now(); };
+    reporter::suite_finished = finish_suite;
     reporter::test_started = start_test;
     reporter::test_finished = finish_test;
     const auto status = turbo::run_tests(argc, argv);
