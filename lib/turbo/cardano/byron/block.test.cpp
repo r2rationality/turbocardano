@@ -224,6 +224,7 @@ suite cardano_byron_suite = [] {
                     expect(blk.body_hash_ok()) << blk.slot();
                     expect(blk.signature_ok()) << blk.slot();
                 } else {
+                    expect_equal(0, era);
                     const byron::boundary_block blk { era, 0, 2, block, cardano::config::get() };
                 }
             }
@@ -289,23 +290,6 @@ suite cardano_byron_suite = [] {
                 const auto addr = byron_addr::from_bytes(addr_raw);
                 expect_equal(true, addr.vkey_ok(vk, test.typ), fmt::format("test vector #{}: {}", i, test.addr));
             }
-
-            "body_hash_ok"_test = [] {
-                const auto chunk = zstd::read("./data/chunk-registry/compressed/chunk/526D236112DB8E38E66F37D330C85AFE0C268D81DF853DDDE4E88551EB9B0637.zstd");
-                cbor::zero2::decoder dec { chunk };
-                while (!dec.done()) {
-                    auto &block_tuple = dec.read();
-                    auto &it = block_tuple.array();
-                    const auto era = it.read().uint();
-                    if (era == 1) {
-                        const byron::block blk { era, 0, 2, it.read(), cardano::config::get() };
-                        expect(blk.body_hash_ok());
-                        expect(blk.signature_ok());
-                    } else {
-                        expect_equal(0, era);
-                    }
-                }
-            };
         };
     };  
 };

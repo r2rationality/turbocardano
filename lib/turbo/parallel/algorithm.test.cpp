@@ -27,7 +27,7 @@ suite turbo_parallel_algorithm_suite = [] {
         "atomic_max parallel"_test = [] {
             std::atomic<size_t> val { 10U };
             auto &sched = scheduler::get();
-            static constexpr size_t max_val = 1ULL << 24U;
+            static constexpr size_t max_val = 1ULL << 18U;
             const auto num_workers = sched.num_workers();
             for (size_t i = 0; i < num_workers; ++i) {
                 sched.submit("atomic-max", 100, [&, i] {

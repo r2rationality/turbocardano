@@ -3,6 +3,7 @@
  * Copyright (c) 2024-2026 R2 Rationality OÜ (info at r2rationality dot com)
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
+#include <latch>
 #include <turbo/common/test.hpp>
 #include <turbo/parallel/ordered-consumer.hpp>
 
@@ -32,10 +33,11 @@ suite parallel_ordered_consumer_suite = [] {
         };
         "one worker at a time"_test = [&] {
             std::set<uint64_t> processed {};
+            std::latch initial_pushes_done { 1 };
             ordered_consumer c {
                 [&](const auto idx) {
+                    initial_pushes_done.wait();
                     processed.emplace(idx);
-                    std::this_thread::sleep_for(std::chrono::milliseconds(500));
                 },
                 "my-consumer", 1000, sched
             };
@@ -43,6 +45,7 @@ suite parallel_ordered_consumer_suite = [] {
             expect_equal(true, c.try_push(1));
             expect_equal(false, c.try_push(2));
             expect_equal(false, c.try_push(3));
+            initial_pushes_done.count_down();
             sched.process();
             expect_equal(3, processed.size());
             expect_equal(false, c.try_push(3));
