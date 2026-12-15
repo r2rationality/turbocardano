@@ -44,6 +44,8 @@ namespace turbo::plutus {
 
     t_builtin t_builtin::from_name(const std::string_view name)
     {
+        if (name == "verifySignature") [[unlikely]]
+            return { builtin_tag::verify_ed25519_signature };
         return { builtin_tag_from_name(name) };
     }
 
