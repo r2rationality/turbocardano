@@ -8,8 +8,10 @@
 namespace turbo::cardano::ledger::rules {
     // Fees.minfee: prepared from enacted parameters before workers are started.
     // No ledger state, lazy caches, or transaction-owned data are retained here.
-    struct fee_environment {
-        explicit fee_environment(const protocol_params &params):
+    template<size_t tier_size>
+    struct tiered_fee_environment {
+        static_assert(tier_size > 0);
+        explicit tiered_fee_environment(const protocol_params &params):
             _a { params.min_fee_a }, _b { params.min_fee_b }
         {
             const auto &mem = params.ex_unit_prices.mem;
@@ -59,11 +61,19 @@ namespace turbo::cardano::ledger::rules {
             return fee;
         }
 
+        void validate(uint64_t paid, uint32_t tx_size, uint8_t era, const ex_units &units, size_t ref_bytes) const
+        {
+            const auto required = minimum_fee(tx_size, era, units, ref_bytes);
+            if (cpp_int { paid } < required) [[unlikely]]
+                throw error{"insufficient fee for a tx of size {}: {} < {}", tx_size, paid, required};
+        }
+
     private:
-        static constexpr size_t tier_size = 25'600;
         uint64_t _a, _b;
         cpp_int _mem_num, _steps_num, _execution_den;
         // Includes the exact upper limit of 200 KiB; larger inputs use the fallback.
         std::array<cpp_rational, 9> _prices {}, _prefixes {};
     };
+
+    using fee_environment = tiered_fee_environment<25'600>;
 }

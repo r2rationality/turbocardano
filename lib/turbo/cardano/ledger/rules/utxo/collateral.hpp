@@ -1,6 +1,7 @@
 #pragma once
 /* Copyright (c) 2026 R2 Rationality OÜ. License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 #include "amount.hpp"
+#include <turbo/cardano/ledger/rules/utxos/transition.hpp>
 
 namespace turbo::cardano::ledger::rules {
     struct collateral_balance {
@@ -11,7 +12,7 @@ namespace turbo::cardano::ledger::rules {
         void add(const tx_out_data &out)
         {
             const auto addr = out.addr();
-            if (addr.is_byron() || addr.pay_id().type != pay_ident::ident_type::SHELLEY_KEY)
+            if (addr.pay_id().type == pay_ident::ident_type::SHELLEY_SCRIPT)
                 throw error("collateral must be controlled by a payment key");
             ++count;
             coin += out.coin;
@@ -28,7 +29,7 @@ namespace turbo::cardano::ledger::rules {
             const uint64_t refund = returned ? returned->coin : 0;
             if (refund > coin.low)
                 throw error("collateral return exceeds collateral inputs");
-            const auto collected = coin.low - refund;
+            const auto collected = collateral_fees(coin.low, refund);
             if (!matches_returned_assets(returned))
                 throw error("net collateral must be ADA only");
             if (declared && *declared != collected)

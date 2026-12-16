@@ -24,8 +24,8 @@
                     return !_pbft_pools.contains(pool.first);
                 }))
             _rewards_ready = false;
-        if (_params.protocol_ver.major < 2 || _rewards_ready
-                || _epoch_slot <= _cfg.shelley_randomness_stabilization_window)
+        if (_params.protocol_ver.major < 2
+                || !rules::reward_update_due(_epoch_slot, _cfg.shelley_randomness_stabilization_window, _rewards_ready))
             return;
         _ensure_reward_pulsing_snapshot(cardano::slot::from_epoch(_epoch, _cfg) + _epoch_slot);
         _compute_rewards();
@@ -70,8 +70,8 @@
         const pool_index_map &pool_indices = active_pool_indices;
         std::array<uint64_t, partitioned_reward_update_dist::num_parts> treasury_updates {};
         // all rewards must be already created to ensure no allocation is necessary
-        _sched.wait_all(task_group,
-            [&](const auto &, const auto &submit_f) {
+        _run_partitions(task_group,
+            [&](const auto &submit_f) {
                 for (size_t part_idx = 0; part_idx < _potential_rewards.num_parts; ++part_idx) {
                     submit_f({ 1000, task_group, [this, &pool_indices, &part_pool_updates, &treasury_updates,
                             num_active_pools, part_idx, aggregated, force_active] {

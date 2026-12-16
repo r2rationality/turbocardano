@@ -4,6 +4,7 @@
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
 #include <turbo/cardano/shelley/block.hpp>
+#include <turbo/cardano/ledger/rules/block-body/budget.hpp>
 
 namespace turbo::cardano::shelley {
     tx::tx(const cardano::block_base &blk, const uint64_t blk_off, cbor::zero2::value &tx_raw, const size_t idx, const bool invalid):
@@ -120,7 +121,7 @@ namespace turbo::cardano::shelley {
     bool block_base::body_hash_ok() const
     {
         const auto &hdr = dynamic_cast<const shelley::block_header_base &>(header());
-        return hdr.body_hash() == body_hash();
+        return ledger::rules::body_hash_matches(body_hash(), hdr.body_hash());
     }
 
     bool block_base::signature_ok() const

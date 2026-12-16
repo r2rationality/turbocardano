@@ -39,14 +39,10 @@
         timer tp { fmt::format("validator epoch: {} process {} timed updates", _epoch, timed_updates.size()) };
         std::vector<tx_out_ref> collected_collateral {};
         uint64_t collateral_refund = 0;
-        ::turbo::cardano::ledger::rules::foreach_transaction(timed_updates,
-            [](const auto &upd) { return upd.loc; }, [&](auto transaction) {
-                for (auto &upd: transaction)
-                    _process_timed_update(collected_collateral, collateral_refund, std::move(upd));
-                finish_transaction();
-            });
-        if (timed_updates.empty())
-            finish_transaction();
+        rules::apply_ledger_updates(timed_updates,
+            [](const auto &upd) { return upd.loc; }, [&](auto &upd) {
+                _process_timed_update(collected_collateral, collateral_refund, std::move(upd));
+            }, [&] { finish_transaction(); });
         return { std::move(collected_collateral), collateral_refund };
     }
 

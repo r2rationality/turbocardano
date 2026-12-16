@@ -94,6 +94,8 @@ namespace turbo::index::timed_update {
 
     };
 
+#include <turbo/cardano/ledger/rules/ledger/updates.ipp>
+
     struct chunk_indexer: chunk_indexer_one_epoch<item> {
         using chunk_indexer_one_epoch::chunk_indexer_one_epoch;
     protected:

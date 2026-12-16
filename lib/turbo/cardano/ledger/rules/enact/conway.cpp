@@ -33,10 +33,10 @@ namespace turbo::cardano::ledger::conway::rules::enact {
         }
         if (!state.committee)
             state.committee.emplace();
-        for (const auto &cred: action.members_to_remove)
-            state.committee->members.erase(cred);
         for (const auto &[cred, expire_epoch]: action.members_to_add)
             state.committee->members[cred] = expire_epoch;
+        for (const auto &cred: action.members_to_remove)
+            state.committee->members.erase(cred);
         state.committee->threshold = action.new_threshold;
         state.prev_actions.committee_updates = gid;
         return result::success(rule_id::enact_upd_comm);

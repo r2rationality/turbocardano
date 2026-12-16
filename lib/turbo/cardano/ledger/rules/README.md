@@ -1,8 +1,65 @@
 # Ledger rules used in Conway
 
 This directory owns ledger predicates and effects, including inherited rules and
-batched implementations. Start with the [audit map](../../../../../doc/conway-agda-rule-map.md)
-for rule ownership, state projections and known spec differences.
+batched implementations.
+
+## Conway conformance
+
+The [dataset command](../../../cli/test-ledger-dataset.cpp) writes one actual
+outcome per case. The dataset's verifier reads the expectations. Use a fresh
+output directory on each run. With a coverage build in the CI container and
+the dataset checked out at `/ledger`, run
+
+```sh
+bash test/gen-coverage.sh --scope=ledger --build-dir=build \
+  --out-dir=tmp/ledger-coverage cli -- \
+  test-ledger-dataset /ledger/dataset/conway tmp/ledger-actual
+python3 /ledger/scripts/verify.py /ledger/dataset/conway \
+  --actual tmp/ledger-actual --implementation turbocardano --work tmp/ledger-report --preview
+```
+
+| Processing step | Shared implementation |
+| --- | --- |
+| Spending inputs, creating outputs, collateral returns and fees | [UTXOS](utxos/transition.hpp) and [collateral](utxo/collateral.hpp) |
+| Conservation, deposits and fees | [Balance](utxo/balance.hpp), [deposit changes](deposits/change.hpp) and [fee environment](fees/environment.hpp) |
+| Network, size and witness checks | [UTXO](utxo/validation.hpp) and [UTXOW](utxow/conway-validation.cpp) |
+| Transaction events and certificate effects | [Collection](ledger/updates.ipp), [order](certs/order.ipp) and [Conway dispatch](ledger/conway.ipp) |
+
+The validator stages changes in partitioned batches. Replay uses a per-case
+UTxO and a Conway state shared across transactions in that case. The adapter
+converts the abstract values and supplies the model's sizes, hashes, signature
+verdict and Plutus verdict. A model value can supply an ADA mint or a policy on
+any proposal. The native transaction types exclude those values by construction.
+Coverage of those checks does not demonstrate rejection of malformed wire data.
+Use native tests for codecs, reference joins, parallel batch application,
+cryptographic verification and Plutus execution.
+
+### Mainnet compatibility
+
+The validator and dataset command follow the Haskell ledger for transactions
+that a mainnet node must accept or reject. The verifier scores every case
+against Agda. CI publishes the JSON, Markdown summary and coverage even when
+the verifier reports mismatches. It preserves the failing exit status.
+
+The protocol 10 corpus at `366c8986` has 88 differences in 23,753 cases.
+These counts describe that run. CI does not exclude any cases.
+
+| Rule | Production behavior | Difference from Agda | Cases |
+| --- | --- | --- | ---: |
+| [LEDGER](https://github.com/IntersectMBO/cardano-ledger/blob/a421952868e225edda780cc4b297c69a3843f1d0/eras/conway/impl/src/Cardano/Ledger/Conway/Rules/Ledger.hs#L425-L437) | GOV checks proposal return accounts and treasury recipients after CERTS. | [LEDGER-V](https://github.com/IntersectMBO/formal-ledger-specifications/blob/fdb12c13ab647f4d30959961a88c7f01869f25ef/src/Ledger/Conway/Specification/Ledger.lagda.md#L181-L185) uses the original reward account domain. | 8 |
+| [UTXO](https://github.com/IntersectMBO/cardano-ledger/blob/a421952868e225edda780cc4b297c69a3843f1d0/eras/babbage/impl/src/Cardano/Ledger/Babbage/Rules/Utxo.hs#L222-L227) | Protocols 9 and 10 reject an input used for both spending and reference. From protocol 11, the Plutus V3 restriction applies. | [UTXOW](https://github.com/IntersectMBO/formal-ledger-specifications/blob/fdb12c13ab647f4d30959961a88c7f01869f25ef/src/Ledger/Conway/Specification/Utxow.lagda.md#L133-L150) restricts only Plutus V3. | 34 |
+| [POOL](https://github.com/IntersectMBO/cardano-ledger/blob/a421952868e225edda780cc4b297c69a3843f1d0/eras/shelley/impl/src/Cardano/Ledger/Shelley/Rules/Pool.hs#L307-L324) | Retirement requires a registered pool and a future epoch at most `eMax` epochs away. | [POOL-retirepool](https://github.com/IntersectMBO/formal-ledger-specifications/blob/fdb12c13ab647f4d30959961a88c7f01869f25ef/src/Ledger/Conway/Specification/Certs.lagda.md#L505-L514) records retirement without these checks. All 46 cases involve unregistered pools. | 46 |
+
+The epoch 556 mainnet proposal `BD488931…#0` registers its return credential
+in the same transaction. The [regression test](../conway/rules.test.cpp)
+checks that this succeeds and that deregistration takes effect immediately.
+See `ledger/invalid/governance-00063` and `ledger/valid/governance-00441`.
+
+An isolated ENACT input can add and remove the same committee credential.
+[C++](enact/conway.cpp) follows [Agda](https://github.com/IntersectMBO/formal-ledger-specifications/blob/fdb12c13ab647f4d30959961a88c7f01869f25ef/src/Ledger/Conway/Specification/Enact.lagda.md#L162-L168)
+and removes it. [Haskell ENACT](https://github.com/IntersectMBO/cardano-ledger/blob/a421952868e225edda780cc4b297c69a3843f1d0/eras/conway/impl/src/Cardano/Ledger/Conway/Rules/Enact.hs#L124-L134)
+keeps it. Both implementations reject conflicting proposals in [GOV](gov/conway.cpp)
+before they can reach ENACT on mainnet.
 
 ## Editing rules
 
@@ -19,7 +76,7 @@ for rule ownership, state projections and known spec differences.
 
 ## Coverage
 
-After building Coverage, run from the repository root:
+Run these additional workloads from the repository root after building Coverage.
 
 ```sh
 bash test/gen-coverage.sh --scope=ledger --out-dir=tmp/coverage-ledger test
@@ -33,7 +90,6 @@ covering production `.cpp`, `.hpp` and `.ipp` files under this directory.
 `sources.txt` lists selected sources; `run.txt` records the command, scope,
 profile path and workload exit status.
 
-Use both the full test suite and a separate Conway workload: source filtering
-cannot identify which era exercised inherited code. Coverage measures execution,
-not whether every premise or resulting state was asserted, or whether C++ agrees
-with Agda.
+Compare separate workloads because source filtering cannot identify which era
+exercised inherited code. Branch counts measure execution. The dataset verifier
+checks the transition result against Agda.

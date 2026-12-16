@@ -27,6 +27,7 @@ jobs:
       CI_UNITTEST_CONTAINER: turbocardano-test-${{ github.run_id }}-${{ github.run_attempt }}
       CI_CBOR_CONTAINER: turbocardano-cbor-${{ github.run_id }}-${{ github.run_attempt }}
       CI_PLUTUS_CONTAINER: turbocardano-plutus-${{ github.run_id }}-${{ github.run_attempt }}
+      CI_LEDGER_CONTAINER: turbocardano-ledger-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -73,7 +74,7 @@ jobs:
           path: ./coverage-html
           if-no-files-found: error
 
-      - name: Check out latest Conway dataset
+      - name: Check out Conway CBOR dataset
         id: dataset_checkout
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         uses: actions/checkout@v7
@@ -181,9 +182,69 @@ jobs:
           path: ./_site/plutus-conformance
           if-no-files-found: error
 
+      - name: Check out Conway ledger dataset
+        id: ledger_checkout
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/checkout@v7
+        with:
+          repository: r2rationality/cardano-ledger-dataset
+          path: ledger-dataset
+          sparse-checkout: |
+            dataset/conway
+            cddl/conway
+            scripts
+          persist-credentials: false
+
+      - name: Prepare ledger conformance container
+        id: ledger_prepare
+        if: ${{ !cancelled() && steps.ledger_checkout.outcome == 'success' }}
+        run: |
+          docker create -i --name "$CI_LEDGER_CONTAINER" --network none \
+            -e LEDGER_DATASET_COMMIT="$(git -C ledger-dataset rev-parse HEAD)" \
+            -e LEDGER_IMPLEMENTATION_COMMIT="$(git rev-parse HEAD)" \
+            "$CI_TEST_IMAGE" bash -euo pipefail -s
+          git -C ledger-dataset archive --prefix=ledger/ HEAD dataset/conway cddl/conway scripts \
+            | docker cp - "$CI_LEDGER_CONTAINER:/"
+
+      - name: Run ledger conformance and coverage
+        id: ledger
+        if: ${{ !cancelled() && steps.ledger_prepare.outcome == 'success' }}
+        run: |
+          docker start -ai "$CI_LEDGER_CONTAINER" <<'EOF'
+          report=tmp/ledger-conformance/conway
+          status=0
+          bash test/gen-coverage.sh \
+            --scope=ledger --out-dir="$report/coverage" --build-dir=build \
+            cli -- test-ledger-dataset /ledger/dataset/conway tmp/ledger-actual || status=$?
+          python3 /ledger/scripts/verify.py /ledger/dataset/conway \
+            --actual tmp/ledger-actual --implementation turbocardano --work tmp/ledger-report --preview || status=$?
+          mv tmp/ledger-report/turbocardano/results.json "$report/latest.json"
+          mv tmp/ledger-report/turbocardano/results.md "$report/latest.md"
+          exit "$status"
+          EOF
+
+      - name: Copy ledger reports
+        id: ledger_reports
+        if: ${{ always() && (steps.ledger.outcome == 'success' || steps.ledger.outcome == 'failure') }}
+        run: |
+          mkdir -p _site
+          docker cp "$CI_LEDGER_CONTAINER:/home/dev/tada/tmp/ledger-conformance" _site/
+          echo "copied=true" >> "$GITHUB_OUTPUT"
+          test -s _site/ledger-conformance/conway/latest.json
+          test -s _site/ledger-conformance/conway/coverage/index.html
+          cat _site/ledger-conformance/conway/latest.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload ledger reports
+        if: ${{ always() && steps.ledger_reports.outputs.copied == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ledger-conformance
+          path: ./_site/ledger-conformance
+          if-no-files-found: error
+
       - name: Prepare reports index
         id: reports_index
-        if: ${{ !cancelled() && steps.dataset_reports.outcome == 'success' && steps.plutus_reports.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.dataset_reports.outcome == 'success' && steps.plutus_reports.outcome == 'success' && steps.ledger_reports.outcome == 'success' }}
         run: |
           cat > _site/index.html <<'EOF'
           <!doctype html>
@@ -197,6 +258,11 @@ jobs:
           <h2>Plutus conformance</h2>
           <p><a href="plutus-conformance/latest.json">Latest JSON report</a></p>
           <p><a href="plutus-conformance/coverage/index.html">Code coverage</a></p>
+          <h2>Conway ledger conformance</h2>
+          <p><a href="https://github.com/r2rationality/turbocardano/blob/main/lib/turbo/cardano/ledger/rules/README.md#mainnet-compatibility">Known differences from Agda</a></p>
+          <p><a href="ledger-conformance/conway/latest.md">Summary by rule and test family</a></p>
+          <p><a href="ledger-conformance/conway/latest.json">Latest JSON report</a></p>
+          <p><a href="ledger-conformance/conway/coverage/index.html">Code coverage</a></p>
           </html>
           EOF
 
@@ -210,7 +276,7 @@ jobs:
       - name: Delete the test containers and per-run image tag
         if: always()
         run: |
-          docker rm -f "$CI_UNITTEST_CONTAINER" "$CI_CBOR_CONTAINER" "$CI_PLUTUS_CONTAINER" 2>/dev/null || true
+          docker rm -f "$CI_UNITTEST_CONTAINER" "$CI_CBOR_CONTAINER" "$CI_PLUTUS_CONTAINER" "$CI_LEDGER_CONTAINER" 2>/dev/null || true
           docker image rm "$CI_TEST_IMAGE" 2>/dev/null || true
 
   deploy:

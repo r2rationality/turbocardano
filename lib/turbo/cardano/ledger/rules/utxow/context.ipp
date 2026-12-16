@@ -36,13 +36,7 @@
                     resolve_input(id, data);
                     if (tx.era > 1 && tx.era != 7)
                         tx.required_signers.emplace(redeemer_tag::spend, data.addr());
-                    tx.balances.in_coin += data.coin;
-                    for (const auto &[policy_id, assets]: data.assets) {
-                        for (const auto &[name, coin]: assets) {
-                            if (coin)
-                                tx.balances.in_assets[policy_id][name] += coin;
-                        }
-                    }
+                    tx.balances.consume(data.coin, data.assets);
                     observe_reference_script(data);
                 }
                 for (auto &[id, data]: tx.ref_inputs) {

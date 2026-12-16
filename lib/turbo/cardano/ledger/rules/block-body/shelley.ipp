@@ -24,7 +24,7 @@
     void state::add_pool_blocks(const cardano::pool_hash &pool_id, uint64_t num_blocks)
     {
         if (!_pbft_pools.contains(pool_id)) {
-            if (_operating_stake_dist.contains(pool_id)) {
+            if (_params.protocol_ver.major == 10 || _operating_stake_dist.contains(pool_id)) {
                 _blocks_current.add(pool_id, num_blocks);
             } else {
                 logger::warn("trying to provide the number of generated blocks in epoch {} for an unknown pool {} num_blocks: {}!", _epoch, pool_id, num_blocks);

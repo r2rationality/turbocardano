@@ -163,7 +163,8 @@ namespace turbo::cardano::ledger::conway {
     };
 
     struct state: babbage::state {
-        explicit state(const cardano::config &cfg=cardano::config::get(), scheduler &sched=scheduler::get());
+        explicit state(const cardano::config &cfg=cardano::config::get(), scheduler &sched=scheduler::get(),
+            shelley::state_init_mode mode=shelley::state_init_mode::genesis);
         state(babbage::state &&);
 
         using babbage::state::process_cert;
@@ -300,6 +301,7 @@ namespace turbo::cardano::ledger::conway {
         bool _can_vote(const gov_action_t &, voter_t::type_t) const;
         bool _committee_member_active(const committee_t::member_key_map &, const credential_t &, uint64_t expire_epoch) const;
         void _prune_committee_hot_keys();
+        void _refresh_voting_drep(const credential_t &, uint64_t epoch);
         void _process_tx_prelude(const index::timed_update::conway_tx_prelude &, const cert_loc_t &);
 
         void _account_to_cbor(const account_info &acc, era_encoder &enc, node_format format) const override;

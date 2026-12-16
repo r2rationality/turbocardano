@@ -49,7 +49,7 @@ suite cardano_conway_suite = [] {
             for (const auto &path: file::files_with_ext(install_path("data/conway"), ".zpp")) {
                 plutus::context ctx { path, ccfg };
                 ledger::rules::credential_requirements needed {};
-                needed.collect(dynamic_cast<const conway::tx &>(ctx.tx()));
+                needed.collect(dynamic_cast<const conway::tx &>(ctx.tx()).body(), ccfg.shelley_network_id);
                 uint32_t input_index = 0;
                 for (const auto &input: ctx.inputs())
                     needed.observe_payment(input.data.addr(), redeemer_id { redeemer_tag::spend, input_index++ });

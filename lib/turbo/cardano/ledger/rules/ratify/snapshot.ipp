@@ -11,9 +11,9 @@
         drep_distr_t power {};
         static const std::string task_id { "drep-voting-power" };
         mutex::unique_lock::mutex_type drep_mutex alignas(mutex::alignment) {};
-        _sched.wait_all(task_id, [&](const auto &todo, const auto &submit_f) {
+        _run_partitions(task_id, [&](const auto &submit_f) {
             for (size_t part_no = 0; part_no < _accounts.num_parts; ++part_no) {
-                submit_f({ 1000, task_id, [&, part_no, todo] {
+                submit_f({ 1000, task_id, [&, part_no] {
                     drep_distr_t part_stake {};
                     const auto &account_part = _accounts.partition(part_no);
                     for (const auto &[stake_id, info]: account_part) {

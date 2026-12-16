@@ -17,10 +17,17 @@ namespace turbo::cardano::ledger::rules {
         }
     };
 
+    inline amount_sum refund(std::optional<amount_sum> stored, std::optional<uint64_t> claimed, bool valid)
+    {
+        if (valid && (!stored || (claimed && *stored != *claimed))) [[unlikely]]
+            throw error("certificate refund does not match the stored deposit");
+        return stored.value_or(0);
+    }
+
     // Utxo.updateCertDeposits: the caller supplies either the current certificate
     // input state or a sparse hypothetical view. CERTS premises are separate.
     template<typename Certificate, typename View>
-    deposit_change certificate_deposits(const Certificate &c, const protocol_params &params, View &view)
+    deposit_change certificate_deposits(const Certificate &c, const protocol_params &params, View &view, bool valid=false)
     {
         using T = Certificate;
         deposit_change change {};
@@ -36,21 +43,23 @@ namespace turbo::cardano::ledger::rules {
             view.add_stake(c.stake_id, deposit);
             change.out_coin = deposit;
         } else if constexpr (std::is_same_v<T, stake_dereg_cert> || std::is_same_v<T, unreg_cert>) {
-            auto &deposit = view.stake(c.stake_id);
-            change.in_coin = deposit;
-            deposit = 0;
+            std::optional<uint64_t> claimed;
+            if constexpr (std::is_same_v<T, unreg_cert>)
+                claimed = c.deposit;
+            change.in_coin = refund(view.take_stake(c.stake_id), claimed, valid);
         } else if constexpr (std::is_same_v<T, reg_drep_cert>) {
             view.add_drep(c.drep_id, c.deposit);
             change.out_coin = c.deposit;
+        } else if constexpr (std::is_same_v<T, update_drep_cert>) {
+            view.add_drep(c.drep_id, 0);
         } else if constexpr (std::is_same_v<T, unreg_drep_cert>) {
-            auto &deposit = view.drep(c.drep_id);
-            change.in_coin = deposit;
-            deposit = 0;
+            change.in_coin = refund(view.take_drep(c.drep_id), c.deposit, valid);
         } else if constexpr (std::is_same_v<T, pool_reg_cert>) {
-            auto &present = view.pool(c.pool_id);
-            if (!present)
+            if (view.add_pool(c.pool_id, params.pool_deposit))
                 change.out_coin = params.pool_deposit;
-            present = true;
+        } else if constexpr (std::is_same_v<T, proposal_t>) {
+            view.add_proposal(c.id, params.gov_action_deposit);
+            change.out_coin = params.gov_action_deposit;
         }
         return change;
     }

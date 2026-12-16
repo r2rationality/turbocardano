@@ -2,6 +2,8 @@
 /* Copyright (c) 2026 R2 Rationality OÜ. License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 #include <algorithm>
 #include <turbo/cardano/conway/block.hpp>
+#include <turbo/cardano/ledger/rules/gov/policy.hpp>
+#include <turbo/cardano/ledger/rules/utxo/validation.hpp>
 
 namespace turbo::cardano::ledger::rules {
     inline credential_t voter_credential(const voter_t &voter)
@@ -17,17 +19,6 @@ namespace turbo::cardano::ledger::rules {
             default:
                 throw error("unsupported governance voter type");
         }
-    }
-
-    inline std::optional<script_hash> proposal_policy(const gov_action_t &action)
-    {
-        return std::visit([](const auto &a) -> std::optional<script_hash> {
-            using T = std::decay_t<decltype(a)>;
-            if constexpr (std::is_same_v<T, gov_action_t::parameter_change_t>
-                    || std::is_same_v<T, gov_action_t::treasury_withdrawals_t>)
-                return a.policy_id;
-            return {};
-        }, action.val);
     }
 
     // Projections of Script.Validation.credsNeeded and rdptr. Hashes identify
@@ -68,11 +59,14 @@ namespace turbo::cardano::ledger::rules {
                 keys.emplace(pay.hash);
         }
 
-        void collect(const conway::tx &tx)
+        void collect(const conway::transaction_body_t &tx, uint8_t network_id)
         {
             size_t index = 0;
             std::vector<const cert_t *> script_certificates {};
-            tx.foreach_cert([&](const auto &cert) {
+            for (const auto &cert: tx.certs) {
+                if (const auto *pool = std::get_if<pool_reg_cert>(&cert.val))
+                    for (const auto &owner: pool->params.owners)
+                        keys.emplace(owner);
                 if (const auto cred = cert.signing_cred(); cred) {
                     // rdptr(Cert c) selects the first occurrence of an equal certificate.
                     if (!cred->script || std::none_of(script_certificates.begin(), script_certificates.end(),
@@ -83,21 +77,18 @@ namespace turbo::cardano::ledger::rules {
                     }
                 }
                 ++index;
-            });
+            }
             index = 0;
-            tx.foreach_withdrawal([&](const tx_withdrawal &withdrawal) {
-                if (withdrawal.address.network() != tx.block().config().shelley_network_id)
-                    throw error("withdrawal network does not match the ledger");
-                observe(withdrawal.address.stake_id(),
-                    redeemer_id { redeemer_tag::reward, numeric_cast<uint32_t>(index++) });
-            });
+            for (const auto &[id, coin]: tx.withdrawals) {
+                validate_network(id.network_id(), network_id);
+                observe(static_cast<credential_t>(id), redeemer_id { redeemer_tag::reward, numeric_cast<uint32_t>(index++) });
+            }
             index = 0;
-            tx.foreach_mint([&](const auto &policy, const auto &) {
+            for (const auto &[policy, assets]: tx.mints)
                 observe({ policy, true }, redeemer_id { redeemer_tag::mint, numeric_cast<uint32_t>(index++) });
-            });
             const voter_t *previous_voter = nullptr;
             index = 0;
-            for (const auto &vote: tx.votes()) {
+            for (const auto &vote: tx.votes) {
                 const auto &voter = vote.voter;
                 if (previous_voter && (voter <=> *previous_voter) == std::strong_ordering::equal)
                     continue;
@@ -105,12 +96,13 @@ namespace turbo::cardano::ledger::rules {
                 observe(voter_credential(voter), redeemer_id { redeemer_tag::vote, numeric_cast<uint32_t>(index++) });
             }
             index = 0;
-            for (const auto &proposal: tx.proposals()) {
+            for (const auto &proposal: tx.proposals) {
                 if (const auto policy = proposal_policy(proposal.procedure.action))
                     observe({ *policy, true }, redeemer_id { redeemer_tag::propose, numeric_cast<uint32_t>(index) });
                 ++index;
             }
-            tx.foreach_required_signer([&](const auto &hash) { keys.emplace(hash); });
+            for (const auto &hash: tx.required_signers)
+                keys.emplace(hash);
         }
     };
 }

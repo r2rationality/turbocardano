@@ -62,11 +62,11 @@
 
     void state::retire_pool(const pool_hash &pool_id, uint64_t epoch)
     {
-        if (_active_pool_params.contains(pool_id)) {
-            _pools_retiring[pool_id] = epoch;
-        } else {
-            logger::warn("retirement of an unknown pool: {}", pool_id);
-        }
+        if (!_active_pool_params.contains(pool_id)) [[unlikely]]
+            throw error{"retirement of an unknown pool: {}", pool_id};
+        if (epoch <= _epoch || epoch - _epoch > _params.e_max) [[unlikely]]
+            throw error{"invalid retirement epoch {} for pool {} at epoch {} with eMax {}", epoch, pool_id, _epoch, _params.e_max};
+        _pools_retiring[pool_id] = epoch;
     }
 
     void state::process_cert(const pool_reg_cert &c, const cert_loc_t &)

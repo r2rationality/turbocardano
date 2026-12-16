@@ -5,6 +5,7 @@
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
 #include <turbo/index/common.hpp>
+#include <turbo/cardano/ledger/rules/utxos/transition.hpp>
 
 namespace turbo::index::utxo {
     struct chunk_indexer: chunk_indexer_one_epoch_base<cardano::txo_map> {

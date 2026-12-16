@@ -14,6 +14,8 @@ namespace {
     using namespace ledger::conway;
 
     struct test_state: state {
+        using state::state;
+
         void prepare_credential_order(const std::initializer_list<credential_t> ids)
         {
             _utxo.clear();
@@ -390,20 +392,21 @@ suite cardano_ledger_conway_suite = [] {
             expect(st._ratify_state.new_state.prev_params == st._params_prev);
         };
         "rewards follow the delegation at the epoch boundary"_test = [] {
-            test_state st {};
             const stake_ident stake_id {
                 crypto::blake2b::digest<key_hash>(std::string_view { "stake" }),
                 false
             };
             const auto reward_time_pool = crypto::blake2b::digest<pool_hash>(std::string_view { "old-pool" });
             const auto boundary_pool = crypto::blake2b::digest<pool_hash>(std::string_view { "new-pool" });
-            st.prepare_redelegated_reward(stake_id, reward_time_pool, boundary_pool, 100, 45);
-
-            st.start_epoch({ 1 });
-
-            const auto &pool_power = st.pulser_data().pool_voting_power;
-            expect_equal(0, pool_power.get(reward_time_pool));
-            expect_equal(145, pool_power.get(boundary_pool));
+            scheduler serial { 1 };
+            for (auto *sched: { &serial, &scheduler::get() }) {
+                test_state st { cardano::config::get(), *sched, ledger::shelley::state_init_mode::empty };
+                st.prepare_redelegated_reward(stake_id, reward_time_pool, boundary_pool, 100, 45);
+                st.start_epoch({ 1 });
+                const auto &pool_power = st.pulser_data().pool_voting_power;
+                expect_equal(0, pool_power.get(reward_time_pool));
+                expect_equal(145, pool_power.get(boundary_pool));
+            }
         };
         "proposal resets dormant epochs and extends active dreps"_test = [&] {
             const auto &cfg = cardano::config::get();

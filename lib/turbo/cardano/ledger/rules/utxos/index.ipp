@@ -8,13 +8,9 @@
 
         void index_tx(const cardano::tx_base &tx) override
         {
-            size_t txo_idx = 0;
-            tx.foreach_output([&](const auto &tx_out) {
-                _add_utxo(_data, tx, tx_out, txo_idx++);
-            });
-            tx.foreach_input([&](const auto &txi) {
-                _del_utxo(_data, txi);
-            });
+            cardano::ledger::rules::apply_utxos(tx, static_cast<const cardano::tx_output *>(nullptr),
+                [&](const auto &input) { _del_utxo(_data, input); },
+                [&](const auto &out, size_t i) { _add_utxo(_data, tx, out, i); });
         }
 
         void _del_utxo(data_type &idx, const cardano::tx_out_ref &txo_id)

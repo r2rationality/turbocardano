@@ -39,11 +39,16 @@ namespace turbo::cardano::ledger::rules {
 
         void observe(const tx_out_data &out, uint32_t encoded_size)
         {
+            observe(out.coin, encoded_size, conway_value_size(out));
+        }
+
+        void observe(uint64_t coin, uint32_t encoded_size, uint32_t value_size)
+        {
             // coin >= entry_size * parameter iff parameter <= floor(coin / entry_size).
             // Only these two scalars cross the batch boundary; no output re-encoding.
             max_coins_per_utxo_byte = std::min(max_coins_per_utxo_byte,
-                out.coin / (uint64_t { 160 } + encoded_size));
-            max_value_size = std::max(max_value_size, conway_value_size(out));
+                coin / (uint64_t { 160 } + encoded_size));
+            max_value_size = std::max(max_value_size, value_size);
         }
 
         void validate(const protocol_params &params) const

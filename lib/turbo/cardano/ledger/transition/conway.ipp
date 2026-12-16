@@ -19,8 +19,8 @@
         // Conway governance proposals can exist before the era starts.
         _num_dormant_epochs = 1;
         static const std::string task_name { "conway-update-utxos" };
-        _sched.wait_all(task_name,
-            [&](const auto &, const auto &submit_f) {
+        _run_partitions(task_name,
+            [&](const auto &submit_f) {
                 for (size_t part_idx = 0; part_idx < txo_map::num_parts; ++part_idx) {
                     submit_f({1000, task_name, [this, part_idx] {
                         auto &utxo_part = _utxo.partition(part_idx);

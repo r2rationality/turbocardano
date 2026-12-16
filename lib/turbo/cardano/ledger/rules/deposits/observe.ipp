@@ -6,14 +6,10 @@
 // Audit: Ledger.Conway.Specification.Utxo.
 // Included at class scope by lib/turbo/txwit/validator.cpp.
 
-            // A single-key scratch value suffices for valid transactions: CERTS
-            // applies each update before the next observation. Invalid transactions
-            // need a sparse overlay because their certificates never reach CERTS.
+            // Valid updates read the ordered CERTS state. Only invalid transactions need a sparse overlay.
             struct deposit_observation_view {
                 const state &ledger;
                 batch_info::invalid_deposit_view *overlay = nullptr;
-                cardano::ledger::rules::amount_sum scratch {};
-                bool pool_present = false;
 
                 void add_stake(const stake_ident &id, uint64_t amount)
                 {
@@ -27,41 +23,50 @@
                         drep(id) += amount;
                 }
 
-                cardano::ledger::rules::amount_sum &stake(const stake_ident &id)
+                std::optional<rules::amount_sum> take_stake(const stake_ident &id)
                 {
-                    const auto initial = [&] { return ledger.has_stake(id) ? ledger.stake_deposit(id) : 0; };
-                    if (overlay) {
-                        auto [it, added] = overlay->stake.try_emplace(id);
-                        if (added)
-                            it->second = initial();
-                        return it->second;
-                    }
-                    scratch = initial();
-                    return scratch;
+                    if (overlay)
+                        return std::exchange(stake(id), 0);
+                    if (ledger.has_stake(id))
+                        return ledger.stake_deposit(id);
+                    return {};
                 }
 
-                cardano::ledger::rules::amount_sum &drep(const credential_t &id)
+                std::optional<rules::amount_sum> take_drep(const credential_t &id)
                 {
-                    if (overlay) {
-                        auto [it, added] = overlay->drep.try_emplace(id);
-                        if (added)
-                            it->second = ledger.drep_deposit(id);
-                        return it->second;
-                    }
-                    scratch = ledger.drep_deposit(id);
-                    return scratch;
+                    if (overlay)
+                        return std::exchange(drep(id), 0);
+                    const auto amount = ledger.drep_deposit(id);
+                    if (amount || ledger.has_drep(id))
+                        return amount;
+                    return {};
                 }
 
-                bool &pool(const pool_hash &id)
+                bool add_pool(const pool_hash &id, uint64_t)
                 {
-                    if (overlay) {
-                        auto [it, added] = overlay->pools.try_emplace(id, false);
-                        if (added)
-                            it->second = ledger.has_pool(id);
-                        return it->second;
-                    }
-                    pool_present = ledger.has_pool(id);
-                    return pool_present;
+                    if (!overlay)
+                        return !ledger.has_pool(id);
+                    const auto [it, added] = overlay->pools.try_emplace(id, true);
+                    return added && !ledger.has_pool(id);
+                }
+
+                void add_proposal(const gov_action_id_t &, uint64_t) {}
+
+            private:
+                rules::amount_sum &stake(const stake_ident &id)
+                {
+                    auto [it, added] = overlay->stake.try_emplace(id);
+                    if (added && ledger.has_stake(id))
+                        it->second = ledger.stake_deposit(id);
+                    return it->second;
+                }
+
+                rules::amount_sum &drep(const credential_t &id)
+                {
+                    auto [it, added] = overlay->drep.try_emplace(id);
+                    if (added)
+                        it->second = ledger.drep_deposit(id);
+                    return it->second;
                 }
             };
 
@@ -80,14 +85,7 @@
                 }
                 deposit_observation_view view { _st, upd.apply ? nullptr : &overlay };
                 const auto change = std::visit([&](const auto &c) -> deposit_info_t {
-                    using T = std::decay_t<decltype(c)>;
-                    if constexpr (std::is_same_v<T, proposal_t>) {
-                        // Valid proposal charges are already part of the preprocessed
-                        // output balance and are checked against govActionDeposit by GOV.
-                        return upd.apply ? deposit_info_t {} : deposit_info_t { {}, _st.params().gov_action_deposit };
-                    } else {
-                        return cardano::ledger::rules::certificate_deposits(c, _st.params(), view);
-                    }
+                    return rules::certificate_deposits(c, _st.params(), view, upd.apply);
                 }, upd.update.update);
                 if (!change.empty())
                     part.tx_deposits[upd.tx_loc] += change;

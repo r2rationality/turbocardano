@@ -62,7 +62,6 @@ namespace turbo::cardano::ledger::conway::rules::gov {
         const protocol_params &params;
         const enact_state_t &enact_state;
         const proposal_map &proposals;
-        // Production Conway registration after this transaction's certificates.
         bool return_account_registered = false;
         bool withdrawal_accounts_registered = false;
     };
@@ -105,6 +104,7 @@ namespace turbo::cardano::ledger::conway::rules::gov {
     bool prev_action_as_expected(const gov_action_t &, const enact_state_t &);
     std::string action_label(const gov_action_t &);
     bool action_well_formed(const gov_action_t &, const protocol_version &, uint8_t network_id);
+    bool policy_valid(const gov_action_t &, const std::optional<script_hash> &declared, const std::optional<script_hash> &constitution);
     bool action_valid(const gov_action_t &, const enact_state_t &, uint64_t current_epoch);
     bool has_valid_parent(const gov_action_t &, const enact_state_t &, const proposal_map &);
     bool valid_hard_fork(const gov_action_t &, const enact_state_t &, const proposal_map &);

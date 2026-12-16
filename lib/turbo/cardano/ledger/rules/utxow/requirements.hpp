@@ -143,4 +143,24 @@ namespace turbo::txwit {
                 return false;
         return true;
     }
+    template<typename Checks, typename References, typename Supplied, typename KeyAvailable, typename NativeAvailable>
+    void validate_witnesses(const Checks &checks, const References &references, const Supplied &supplied,
+        KeyAvailable &&key_available, NativeAvailable &&native_available)
+    {
+        const auto &needed = checks.credentials;
+        if (!exact_script_witnesses(needed.scripts, references, supplied)) [[unlikely]]
+            throw error{"script witness domain differs from needed minus reference scripts: needed: {} references: {} supplied: {}",
+                needed.scripts, references, supplied};
+        for (const auto &hash: needed.keys)
+            if (!key_available(hash)) [[unlikely]]
+                throw error{"missing required key witness: {}", hash};
+        for (const auto &hash: needed.scripts) {
+            if (checks.scripts.at(hash) == script_type::native) {
+                if (!native_available(hash)) [[unlikely]]
+                    throw error{"missing required native script: {}", hash};
+            } else if (checks.redeemers.empty()) {
+                throw error("required Plutus script has no invocation");
+            }
+        }
+    }
 }

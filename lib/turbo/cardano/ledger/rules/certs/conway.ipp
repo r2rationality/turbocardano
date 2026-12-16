@@ -15,6 +15,12 @@
         }, cert.val);
     }
 
+    void state::_refresh_voting_drep(const credential_t &id, uint64_t epoch)
+    {
+        if (auto it = _drep_state.find(id); it != _drep_state.end())
+            it->second.expire_epoch = drep_info_t::compute_expire_epoch(_params, epoch, _num_dormant_epochs);
+    }
+
     void state::_process_tx_prelude(
         const index::timed_update::conway_tx_prelude &prelude,
         const cert_loc_t &loc)
@@ -32,14 +38,8 @@
             }
             _num_dormant_epochs = 0;
         }
-        for (const auto &drep_id: prelude.voting_dreps) {
-            if (auto it = _drep_state.find(drep_id); it != _drep_state.end()) {
-                it->second.expire_epoch = drep_info_t::compute_expire_epoch(
-                    _params,
-                    current_epoch,
-                    _num_dormant_epochs);
-            }
-        }
+        for (const auto &drep_id: prelude.voting_dreps)
+            _refresh_voting_drep(drep_id, current_epoch);
         for (const auto &withdrawal: prelude.withdrawals)
             _withdraw_reward(withdrawal.reward_id, withdrawal.amount);
     }

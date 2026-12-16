@@ -10,14 +10,11 @@
             {
                 auto &stats = part.stats;
                 auto &max = part.max_stats;
-                uint64_t fees = 0;
-                uint64_t donations = 0;
+                rules::transaction_pots pots;
                 const auto body_size = blk->body_size();
                 if (blk->era() >= 2) {
                     const auto declared_size = dynamic_cast<const cardano::shelley::block_header_base &>(blk->header()).body_size();
-                    if (body_size != declared_size) [[unlikely]]
-                        throw error{"block at slot {} hash {} has body size {} but its header declares {}",
-                            blk->slot(), blk->hash(), body_size, declared_size};
+                    rules::validate_body_size(blk->slot(), body_size, declared_size);
                 }
                 if (!max.max_block_body_size || *max.max_block_body_size < body_size)
                     max.max_block_body_size = body_size;
@@ -52,10 +49,7 @@
                             .pos=pos
                         };
 
-                        flat_set<tx_out_ref> inputs {};
-                        tx.foreach_input([&](const tx_input &input) {
-                            inputs.emplace(input.hash, input.idx);
-                        });
+                        const auto &inputs = tx.inputs();
                         auto referenced = inputs;
                         tx.foreach_referenced_input([&](const tx_input &input) {
                             const tx_out_ref id { input.hash, input.idx };
@@ -87,27 +81,15 @@
                                     : 0
                             });
                         };
+                        const tx_output *returned = nullptr;
                         if (tx.invalid()) {
-                            tx.foreach_collateral([&](const tx_input &input) {
-                                add_consumption(tx_out_ref { input.hash, input.idx });
-                            });
-                            if (const auto *babbage_tx = dynamic_cast<const cardano::babbage::tx_base *>(&tx); babbage_tx) {
-                                if (const auto &collateral_return = babbage_tx->collateral_return(); collateral_return) {
-                                    add_production(
-                                        tx_out_ref { tx.hash(), tx_out_idx { tx.outputs().size() } },
-                                        *collateral_return);
-                                }
-                            }
-                        } else {
-                            for (const auto &id: inputs)
-                                add_consumption(id);
-                            size_t output_idx = 0;
-                            tx.foreach_output([&](const tx_output &output) {
-                                add_production(
-                                    tx_out_ref { tx.hash(), tx_out_idx { output_idx++ } },
-                                    output);
-                            });
+                            const auto &refund = dynamic_cast<const cardano::babbage::tx_base &>(tx).collateral_return();
+                            if (refund)
+                                returned = &*refund;
                         }
+                        rules::apply_utxos(tx, returned, add_consumption, [&](const tx_output &output, size_t i) {
+                            add_production(tx_out_ref { tx.hash(), tx_out_idx { i } }, output);
+                        });
                     }
                     ref_block.num_txs = numeric_cast<uint32_t>(part.ref_script_txs.size() - ref_block.first_tx_idx);
                 }
@@ -149,7 +131,7 @@
                         const auto &conway_block = dynamic_cast<const cardano::conway::block &>(*blk);
                         const auto auxiliary = conway_block.auxiliary_bytes(tx.index());
                         tx_checks.tx_size = cardano::ledger::rules::conway_tx_size(tx, auxiliary);
-                        tx_checks.conway.collect(*conway_tx, auxiliary);
+                        tx_checks.conway.collect(*conway_tx, auxiliary, part.ref_script_blocks.back().budget);
                         tx_checks.collateral_return = conway_tx->collateral_return();
                         tx_checks.total_collateral = conway_tx->collateral_value();
                     } else if (const auto *dijkstra_tx = dynamic_cast<const cardano::dijkstra::tx *>(&tx)) {
@@ -159,23 +141,19 @@
                     tx_checks.signers.reserve(witness_count);
                     tx_checks.native_scripts.reserve(witness_count);
                     tx_checks.byron_signers.reserve(witness_count);
-                    if (tx.block().era() > 1) {
-                        if (!tx.invalid())
-                            fees += tx.fee();
-                        tx_checks.balances.out_coin += tx.fee();
-                    }
+                    const auto donation = tx.donation();
+                    pots.add(tx_checks.phase2_valid, tx_checks.fee, donation);
+                    tx_checks.balances.charge(tx_checks.fee, donation);
                     if (!max.max_tx_size || *max.max_tx_size < tx_checks.tx_size)
                         max.max_tx_size = tx_checks.tx_size;
                     const auto num_redeemers = tx.redeemers().size();
-                    if (const auto start_slot = tx.validity_start(); start_slot) {
-                        if (*start_slot > blk->slot()) [[unlikely]]
-                            throw error{"tx {} validity start interval: {} starts after the block's slot: {}",
-                                tx.hash(), *start_slot, blk->slot()};
+                    const auto &[lower, upper] = tx_checks.interval;
+                    if (tx_checks.era == 7) {
+                        if (!cardano::ledger::rules::in_interval(blk->slot(), lower, upper)) [[unlikely]]
+                            throw error{"tx {} outside its validity interval at slot {}", tx.hash(), blk->slot()};
+                    } else if ((lower && *lower > blk->slot()) || (upper && *upper < blk->slot())) [[unlikely]] {
+                        throw error{"tx {} outside its validity interval at slot {}", tx.hash(), blk->slot()};
                     }
-                    // Utxo.inInterval uses an inclusive upper bound, with or without a lower bound.
-                    if (const auto end_slot = tx.validity_end(); end_slot && *end_slot < blk->slot()) [[unlikely]]
-                        throw error{"tx {} validity end interval: {} ends before the block's slot: {}",
-                            tx.hash(), *end_slot, blk->slot()};
                     if (num_redeemers) {
                         tx_checks.plutus_ctx.emplace(stored_tx_context {
                             .tx_id=tx.hash(),
@@ -194,18 +172,30 @@
                         if (const auto txo_it = part.utxos.find(txo.id); txo_it != part.utxos.end())
                             txo.data = txo_it->second;
                     });
-                    size_t cert_idx = 0;
-                    tx.foreach_cert([&](const auto &cert) {
-                        if (std::holds_alternative<instant_reward_cert>(cert.val))
-                            tx_checks.reqires_genesis_delegs_quorum = true;
-                        const cert_loc_t loc { blk->slot(), tx.index(), cert_idx++ };
-                        std::visit([&](const auto &c) {
-                            part.timed_updates.emplace_back(make_timed_update(loc, c, tx_loc, true, !tx.invalid()));
-                        }, cert.val);
-                        if (tx_checks.era != 7)
-                            if (const auto cred = cert.signing_cred())
-                                tx_checks.required_signers.emplace(*cred);
-                    });
+                    index::timed_update::collect_ledger_updates(tx, dynamic_cast<const cardano::conway::tx_base *>(&tx),
+                        { blk->slot(), tx.index(), 0 },
+                        [&](const auto &loc, auto &&update, bool deposits, bool apply) {
+                            part.timed_updates.emplace_back(make_timed_update(loc, std::forward<decltype(update)>(update),
+                                tx_loc, deposits, apply));
+                        }, [&](const auto &item) {
+                            using T = std::decay_t<decltype(item)>;
+                            if constexpr (std::is_same_v<T, index::timed_update::stake_withdraw>) {
+                                tx_checks.balances.in_coin += item.amount;
+                                if (tx_checks.era != 7)
+                                    tx_checks.required_signers.emplace(withdrawal_signer(item.stake_id));
+                            } else if constexpr (std::is_same_v<T, cert_t>) {
+                                if (std::holds_alternative<instant_reward_cert>(item.val))
+                                    tx_checks.reqires_genesis_delegs_quorum = true;
+                                if (tx_checks.era != 7)
+                                    if (const auto cred = item.signing_cred())
+                                        tx_checks.required_signers.emplace(*cred);
+                            } else if (tx_checks.era != 7) {
+                                if constexpr (std::is_same_v<T, proposal_t>)
+                                    add_proposal_signer(tx_checks.required_signers, item.procedure.action);
+                                else
+                                    tx_checks.required_signers.emplace(voter_signer(item.voter));
+                            }
+                        });
                     if (tx_checks.era == 7) {
                         // collect() has already hashed the supplied scripts. Reference
                         // scripts are added only later, during input resolution.
@@ -222,19 +212,6 @@
                                 tx_checks.native_scripts.emplace(s.hash());
                         });
                     }
-                    // CERTS checks the registered reward balance in the ordered phase.
-                    // Authorization is required even when the withdrawn amount is zero.
-                    tx.foreach_withdrawal([&](const tx_withdrawal &withdr) {
-                        const auto stake_id = withdr.address.stake_id();
-                        if (!tx.invalid())
-                            part.timed_updates.emplace_back(make_timed_update(
-                                cert_loc_t { blk->slot(), tx.index(), 0 },
-                                index::timed_update::stake_withdraw { stake_id, withdr.amount }
-                            ));
-                        tx_checks.balances.in_coin += withdr.amount.coins;
-                        if (tx_checks.era != 7)
-                            tx_checks.required_signers.emplace(withdrawal_signer(stake_id));
-                    });
                     tx.foreach_collateral([&](const tx_input &input) {
                         auto &txo = tx_checks.collateral_inputs.emplace_back(input);
                         if (const auto it = part.utxos.find(txo.id); it != part.utxos.end()) {
@@ -243,92 +220,43 @@
                             txo.data = it->second;
                         }
                     });
-                    size_t txo_idx = 0;
-                    tx.foreach_output([&](const tx_output &txo) {
-                        tx_checks.balances.out_coin += txo.coin;
-                        if (const auto addr = txo.addr(); !addr.is_byron()) {
-                            if (addr.network() != blk->config().shelley_network_id) [[unlikely]]
-                                throw error{"the network id of a shelley address: {} does not match the config: {}", addr, blk->config().shelley_network_id};
-                        }
-                        for (const auto &[policy_id, p_assets]: txo.assets) {
-                            for (const auto &[name, coin]: p_assets) {
-                                if (coin)
-                                    tx_checks.balances.out_assets[policy_id][name] += coin;
-                            }
-                        }
-                        if (!tx.invalid())
-                            _add_utxo(part.utxos, tx, txo, txo_idx);
-                        ++txo_idx;
-                    });
-                    if (tx_checks.era != 7) {
-                        tx.foreach_required_signer([&](const auto vkey) {
-                            tx_checks.required_signers.emplace(vkey_signer_t { vkey });
-                        });
-                    }
-                    size_t num_inputs = 0;
-                    tx.foreach_input([&](const tx_input &txin) {
-                        auto &txo = tx_checks.inputs.emplace_back(txin);
-                        if (tx.invalid()) {
+                    const auto observe_output = [&](const tx_output &out) {
+                        tx_checks.balances.produce(out.coin, out.assets);
+                        const auto addr = out.addr();
+                        if (tx_checks.era == 7)
+                            rules::validate_output_address(addr, blk->config().shelley_network_id);
+                        else if (!addr.is_byron())
+                            rules::validate_network(addr.network(), blk->config().shelley_network_id);
+                    };
+                    if (tx.invalid()) {
+                        ++stats.num_invalid_txs;
+                        tx.foreach_input([&](const tx_input &input) {
+                            auto &txo = tx_checks.inputs.emplace_back(input);
                             if (const auto it = part.utxos.find(txo.id); it != part.utxos.end())
                                 txo.data = it->second;
-                        } else {
+                        });
+                        tx.foreach_output(observe_output);
+                    }
+                    rules::apply_utxos(tx, tx_checks.collateral_return ? &*tx_checks.collateral_return : nullptr,
+                        [&](const tx_input &input) {
+                            if (tx.invalid())
+                                return _del_utxo(part, input);
+                            auto &txo = tx_checks.inputs.emplace_back(input);
                             const auto [it, created] = part.utxos.try_emplace(txo.id);
                             if (!created)
                                 txo.data = it->second;
                             _del_utxo(part, it, created);
-                        }
-                        ++num_inputs;
-                    });
-                    if (!num_inputs) [[unlikely]]
-                        throw error{"tx {} does not have any inputs!", tx.hash()};
-                    const auto donation = tx.donation();
-                    if (!tx.invalid())
-                        donations += donation;
-                    tx_checks.balances.out_coin += donation;
-                    if (const auto *c_tx = dynamic_cast<const cardano::conway::tx_base *>(&tx); c_tx) {
-                        index::timed_update::conway_tx_prelude prelude {
-                            .has_proposals=!c_tx->proposals().empty()
-                        };
-                        for (const auto &v: c_tx->votes()) {
-                            if (v.voter.type == voter_t::type_t::drep_key
-                                    || v.voter.type == voter_t::type_t::drep_script) {
-                                prelude.voting_dreps.emplace(
-                                    v.voter.hash,
-                                    v.voter.type == voter_t::type_t::drep_script);
-                            }
-                        }
-                        tx.foreach_withdrawal([&](const tx_withdrawal &withdr) {
-                            prelude.withdrawals.push_back({ reward_id_t { withdr.address.bytes() }, withdr.amount });
+                        },
+                        [&](const tx_output &out, size_t i) {
+                            if (!tx.invalid())
+                                observe_output(out);
+                            _add_utxo(part.utxos, tx, out, i);
                         });
-                        if (!tx.invalid() && (prelude.has_proposals || !prelude.voting_dreps.empty() || !prelude.withdrawals.empty())) {
-                            part.timed_updates.emplace_back(make_timed_update(
-                                cert_loc_t { blk->slot(), tx.index(), 0 },
-                                std::move(prelude)
-                            ));
-                        }
-                        size_t prop_idx = 0;
-                        for (const auto &p: c_tx->proposals()) {
-                            if (tx_checks.era != 7)
-                                add_proposal_signer(tx_checks.required_signers, p.procedure.action);
-                            if (!tx.invalid())
-                                part.timed_updates.emplace_back(make_timed_update(
-                                    cert_loc_t { blk->slot(), tx.index(), prop_idx }, p));
-                            else
-                                part.timed_updates.emplace_back(make_timed_update(
-                                    cert_loc_t { blk->slot(), tx.index(), prop_idx }, p, tx_loc, true, false));
-                            ++prop_idx;
-                            if (!tx.invalid())
-                                tx_checks.balances.out_coin += p.procedure.deposit;
-                        }
-                        size_t vote_idx = 0;
-                        for (const auto &v: c_tx->votes()) {
-                            if (tx_checks.era != 7)
-                                tx_checks.required_signers.emplace(voter_signer(v.voter));
-                            if (!tx.invalid())
-                                part.timed_updates.emplace_back(make_timed_update(
-                                    cert_loc_t { blk->slot(), tx.index(), vote_idx }, v));
-                            ++vote_idx;
-                        }
+                    rules::validate_inputs(tx_checks.inputs.size());
+                    if (tx_checks.era != 7) {
+                        tx.foreach_required_signer([&](const auto vkey) {
+                            tx_checks.required_signers.emplace(vkey_signer_t { vkey });
+                        });
                     }
                     tx.foreach_witness_byron_vkey([&](const auto &w) {
                         tx_checks.byron_signers.emplace_back(w);
@@ -359,15 +287,8 @@
                         if (minted && tx_checks.era != 7)
                             tx_checks.required_signers.emplace(script_signer_t { policy_id, redeemer_tag::mint });
                     });
-                    if (tx.invalid()) {
-                        ++stats.num_invalid_txs;
-                        for (const auto &input: tx_checks.collateral_inputs)
-                            _del_utxo(part, input.id);
-                        if (tx_checks.collateral_return)
-                            _add_utxo(part.utxos, tx, *tx_checks.collateral_return, tx.outputs().size());
-                    }
                     part.txs[tx_part_idx].emplace_back(std::move(tx_checks));
                 }
-                part.block_updates.emplace_back(blk->slot(), blk->issuer_hash(), fees, donations,
+                part.block_updates.emplace_back(blk->slot(), blk->issuer_hash(), pots.fees, pots.donations,
                     blk.end_offset(), numeric_cast<uint8_t>(blk->era()));
             }

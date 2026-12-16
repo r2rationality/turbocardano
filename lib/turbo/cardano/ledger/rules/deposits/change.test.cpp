@@ -13,7 +13,10 @@ namespace {
         std::map<pool_hash, bool> pools {};
         amount_sum &stake(const credential_t &id) { return stake_values[id]; }
         amount_sum &drep(const credential_t &id) { return drep_values[id]; }
-        bool &pool(const pool_hash &id) { return pools[id]; }
+        amount_sum take_stake(const credential_t &id) { return std::exchange(stake(id), 0); }
+        amount_sum take_drep(const credential_t &id) { return std::exchange(drep(id), 0); }
+        bool add_pool(const pool_hash &id, uint64_t) { return pools.try_emplace(id, true).second; }
+        void add_proposal(const gov_action_id_t &, uint64_t) {}
         void add_stake(const credential_t &id, uint64_t value) { stake(id) += value; }
         void add_drep(const credential_t &id, uint64_t value) { drep(id) += value; }
     };
@@ -37,6 +40,25 @@ suite deposit_change_suite = [] {
         total += certificate_deposits(stake_reg_cert { id }, params, view);
         expect(view.stake(id) == amount_sum { 10 });
         expect(total.out_coin == amount_sum { 30 });
+    };
+
+    "Deposits check declared refunds only on the valid path"_test = [] {
+        protocol_params params {};
+        params.gov_action_deposit = 11;
+        deposit_view view;
+        const credential_t id {};
+        view.stake(id) = 7;
+        view.drep(id) = 4;
+        expect(throws([&] { certificate_deposits(unreg_cert { id, 8 }, params, view, true); }));
+        expect(throws([&] { certificate_deposits(unreg_drep_cert { id, 5 }, params, view, true); }));
+        view.stake(id) = 7;
+        view.drep(id) = 4;
+        expect(throws([] { refund({}, {}, true); }));
+        expect(refund({}, {}, false) == amount_sum {});
+        expect(certificate_deposits(unreg_cert { id, 8 }, params, view, false).in_coin == 7);
+        expect(certificate_deposits(unreg_drep_cert { id, 5 }, params, view, false).in_coin == 4);
+        expect(certificate_deposits(proposal_t {}, params, view, false).out_coin == 11);
+        expect(certificate_deposits(proposal_t {}, params, view, true).out_coin == 11);
     };
 
     "Deposits pool registration is charged once and DRep refunds retain wide sums"_test = [] {

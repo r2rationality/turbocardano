@@ -378,11 +378,26 @@ suite cardano_ledger_conway_rules_suite = [] {
             expect(st._pool_default_vote(pool_hash {}) == pool_default_vote_t::no_confidence);
         };
 
+        "POOL requires a registered pool and a retirement within the next eMax epochs"_test = [] {
+            gap_test_state st {};
+            st._params.protocol_ver.major = 10;
+            st._params.e_max = 2;
+            st._epoch = 20;
+            const pool_hash pool {};
+            expect(throws([&] { st.retire_pool(pool, 21); }));
+            st.register_pool({ pool, {} });
+            expect(throws([&] { st.retire_pool(pool, 20); }));
+            expect(nothrow([&] { st.retire_pool(pool, 21); }));
+            expect(nothrow([&] { st.retire_pool(pool, 22); }));
+            expect(throws([&] { st.retire_pool(pool, 23); }));
+        };
+
         "Conway DRep snapshots include pool deposit refunds"_test = [] {
             for (const auto major: { 9U, 10U, 11U }) {
                 gap_test_state st {};
                 st._params.protocol_ver.major = major;
                 st._params.pool_deposit = 500'000'000;
+                st._params.e_max = 1;
                 st._ratify_state.new_state.params = st._params;
                 const auto reward_id = gap_reward(1);
                 const stake_ident id = reward_id;

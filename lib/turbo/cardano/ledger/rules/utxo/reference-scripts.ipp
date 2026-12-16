@@ -145,6 +145,8 @@
                         throw error{
                             "invalid reference-script block transaction range: {}..{} (number of transactions: {})",
                             block.first_tx_idx, block_tx_end, num_txs};
+                    if (_cfg.mode == validation_mode::block)
+                        block.budget.validate(_st.params().max_block_ex_units);
                     size_t block_script_size = 0;
                     for (size_t ti = block.first_tx_idx; ti < block_tx_end; ++ti) {
                         const auto &tx = part.ref_script_txs[ti];
@@ -152,31 +154,14 @@
                             throw error{
                                 "reference-script transaction height {} does not match block height {}",
                                 tx.pos.block_height, block.height};
-                        if (protocol_major < 11 && tx.regular_ref_overlap) [[unlikely]] {
-                            throw error{
-                                "slot {} tx {} uses TXO {} as both a regular and a reference input",
-                                block.slot, tx.tx_id, *tx.regular_ref_overlap
-                            };
-                        }
                         const auto ledger_tx_script_size = ledger_script_sizes[ti].load(std::memory_order_relaxed);
-                        if (ledger_tx_script_size > max_ref_script_size_per_tx) [[unlikely]] {
-                            throw error{
-                                "slot {} tx {} reference scripts have size {} exceeding the per-transaction limit {}",
-                                block.slot,
-                                tx.tx_id,
-                                ledger_tx_script_size,
-                                max_ref_script_size_per_tx};
-                        }
+                        rules::validate_reference_inputs(protocol_major, tx.regular_ref_overlap.has_value(),
+                            ledger_tx_script_size, max_ref_script_size_per_tx);
                         block_script_size += block_script_sizes[ti].load(std::memory_order_relaxed);
                         part.ref_script_sizes[ti] = ledger_tx_script_size;
                     }
-                    if (_cfg.mode == validation_mode::block && block_script_size > max_ref_script_size_per_block) [[unlikely]] {
-                        throw error{
-                            "slot {} reference scripts have total size {} exceeding the per-block limit {}",
-                            block.slot,
-                            block_script_size,
-                            max_ref_script_size_per_block};
-                    }
+                    if (_cfg.mode == validation_mode::block)
+                        rules::validate_block_references(block.slot, block_script_size, max_ref_script_size_per_block);
                 }
                 logger::debug(
                     "txwit reference-script diagnostics batch: {} epoch: {} blocks: {} txs: {} uses: {} produced: {} consumed: {} "

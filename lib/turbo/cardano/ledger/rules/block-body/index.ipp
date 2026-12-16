@@ -8,12 +8,9 @@
 
         void _index_epoch(const cardano::block_container &blk, data_type &idx) override
         {
-            uint64_t fees = 0;
-            uint64_t donations = 0;
+            cardano::ledger::rules::transaction_pots pots;
             blk->foreach_tx([&](const auto &tx) {
-                if (blk->era() > 1) // byron era validation does not require access to fees, which itself are harder to compute
-                    fees += tx.fee();
-                donations += tx.donation();
+                pots.add(!tx.invalid(), blk->era() > 1 ? tx.fee() : 0, tx.donation());
             });
-            idx.emplace_back(blk->slot(), blk->issuer_hash(), fees, donations, blk.offset() + blk.size(), numeric_cast<uint8_t>(blk->era()));
+            idx.emplace_back(blk->slot(), blk->issuer_hash(), pots.fees, pots.donations, blk.offset() + blk.size(), numeric_cast<uint8_t>(blk->era()));
         }

@@ -15,7 +15,8 @@ namespace turbo::cardano::ledger::conway {
         logger::debug("conway::vrf_state created max_epoch_slot: {}", _max_epoch_slot);
     }
 
-    state::state(const cardano::config &cfg, scheduler &sched): state { babbage::state { shelley::state { cfg, sched } } }
+    state::state(const cardano::config &cfg, scheduler &sched, const shelley::state_init_mode mode):
+        state { babbage::state { shelley::state { cfg, sched, mode } } }
     {
         const protocol_version pv { 9, 0 };
         _params.protocol_ver = pv;

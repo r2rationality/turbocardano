@@ -17,7 +17,7 @@
             else
                 new_epoch = 0;
         }
-        if (*new_epoch < _epoch || *new_epoch > _epoch + 1) [[unlikely]]
+        if (*new_epoch != _epoch && !rules::next_epoch(_epoch, *new_epoch)) [[unlikely]]
             throw error{"unexpected new epoch value: {} the current epoch: {}", *new_epoch, _epoch};;
         _epoch = *new_epoch;
         _epoch_slot = 0;
@@ -85,8 +85,8 @@
         _reward_pulsing_snapshot_ready = false;
         if (potential_rewards_size) {
             const std::string task_group = fmt::format("ledger-state:clean-potential-rewards:epoch-{}", _epoch);
-            _sched.wait_all(task_group,
-                [&](const auto &, const auto &submit_f) {
+            _run_partitions(task_group,
+                [&](const auto &submit_f) {
                     for (size_t part_idx = 0; part_idx < _potential_rewards.num_parts; ++part_idx) {
                         submit_f({1000, task_group, [this, part_idx] {
                             _potential_rewards.partition(part_idx).clear();

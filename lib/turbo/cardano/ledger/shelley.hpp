@@ -269,6 +269,14 @@ namespace turbo::cardano::ledger::shelley {
         virtual void retire_stake(uint64_t slot, const stake_ident &stake_id, std::optional<uint64_t> deposit);
         virtual void delegate_stake(const stake_ident &stake_id, const pool_hash &pool_id);
 
+        void _run_partitions(const std::string &group, const auto &run) const
+        {
+            if (_sched.num_workers() < 4) [[unlikely]]
+                run(scheduler::submit_func_t { [](scheduled_task task) { task.task(); } });
+            else
+                _sched.wait_all(group, [&](const auto &, const auto &submit) { run(submit); });
+        }
+
         virtual void _initialize_genesis();
         void _apply_shelley_params(protocol_params &p) const;
         virtual void _add_encode_task(cbor_encoder &, const encode_cbor_func &) const;
@@ -276,6 +284,9 @@ namespace turbo::cardano::ledger::shelley {
         virtual std::optional<param_update> _prep_param_update() const;
         virtual void _parse_protocol_params(protocol_params &params, cbor::zero2::value &values) const;
         virtual void _compute_rewards();
+        template<bool update_likelihoods>
+        void _compute_rewards(uint64_t total_stake);
+        std::pair<uint64_t, uint64_t> _retire_pools();
 
         virtual void _account_to_cbor(const account_info &acc, era_encoder &enc, node_format format) const;
         virtual void _donations_to_cbor(era_encoder &) const;
@@ -342,13 +353,14 @@ namespace turbo::cardano::ledger::shelley {
         uint64_t _total_stake(uint64_t reserves) const;
         void _rewards_prepare_pool_params(uint64_t &total, uint64_t &filtered, const rational_u64 &z0,
             uint64_t staking_reward_pot, uint64_t total_stake, const pool_hash &pool_id, pool_info &info, uint64_t pool_blocks);
+        template<bool update_likelihoods>
         std::pair<uint64_t, uint64_t> _rewards_prepare_pools(const pool_block_dist &pools_active, uint64_t staking_reward_pot, uint64_t total_stake);
         std::pair<uint64_t, uint64_t> _rewards_compute_part(size_t part_idx);
+        template<bool update_likelihoods>
         uint64_t _compute_pool_rewards_parallel(const pool_block_dist &pools_active, uint64_t staking_reward_pot, uint64_t total_stake);
         void _clean_old_epoch_data();
         protocol_params _apply_param_updates();
         void _transfer_potential_rewards(const protocol_params &params_prev);
-        std::pair<uint64_t, uint64_t> _retire_pools();
     };
 }
 

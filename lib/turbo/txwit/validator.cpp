@@ -10,7 +10,9 @@
 #include <turbo/cardano/ledger/rules/deposits/change.hpp>
 #include <turbo/cardano/ledger/rules/ledger/transaction.hpp>
 #include <turbo/cardano/ledger/rules/utxow/requirements.hpp>
-#include <turbo/cardano/ledger/rules/utxo/amount.hpp>
+#include <turbo/cardano/ledger/rules/utxo/balance.hpp>
+#include <turbo/cardano/ledger/rules/utxo/validation.hpp>
+#include <turbo/cardano/ledger/rules/utxos/transition.hpp>
 #include <turbo/cardano/ledger/rules/utxo/collateral.hpp>
 #include <turbo/cardano/ledger/rules/utxos/phase2.hpp>
 #include <turbo/cardano/ledger/rules/utxow/conway-validation.hpp>
@@ -153,14 +155,6 @@ namespace turbo::txwit {
 
     using byron_witness_t = std::variant<tx_wit_byron_vkey, tx_wit_byron_redeemer>;
 
-    struct balances_t {
-        cardano::ledger::rules::amount_sum in_coin {};
-        cardano::ledger::rules::amount_sum out_coin {};
-        cardano::ledger::rules::asset_sums in_assets {};
-        cardano::ledger::rules::asset_sums out_assets {};
-
-#include <turbo/cardano/ledger/rules/utxo/balance.ipp>
-    };
 
     // A compact way to reference a transaction in the same batch
     // ZPP serialization does not support bit fields. Thus, the manual bit manipulations.
@@ -205,17 +199,6 @@ namespace turbo::txwit {
 }
 
 namespace fmt {
-    template<>
-        struct formatter<turbo::txwit::balances_t>: formatter<int> {
-        template<typename FormatContext>
-        auto format(const turbo::txwit::balances_t &v, FormatContext &ctx) const -> decltype(ctx.out()) {
-            return fmt::format_to(
-                ctx.out(),
-                "in_coin: {} out_coin: {} in_assets: {} out_assets: {}",
-                v.in_coin, v.out_coin, v.in_assets, v.out_assets
-            );
-        }
-    };
 
     template<>
         struct formatter<turbo::txwit::bootstrap_signer_t>: formatter<int> {
@@ -475,7 +458,7 @@ namespace turbo::txwit {
             std::optional<tx_output> collateral_return {};
             std::optional<uint64_t> total_collateral {};
             uint64_t collateral_fee = 0; // resolved stage-2 scratch
-            balances_t balances {};
+            rules::tx_balance balances {};
             stored_txo_list inputs {};
             stored_txo_list ref_inputs {};
             stored_txo_list collateral_inputs {};
@@ -541,6 +524,7 @@ namespace turbo::txwit {
             uint32_t height = 0;
             uint32_t first_tx_idx = 0;
             uint32_t num_txs = 0;
+            cardano::ledger::rules::block_budget budget {};
         };
 
         struct ref_script_use_t {

@@ -4,6 +4,7 @@
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
 #include <turbo/cardano/ledger/rules/ledger/transaction.hpp>
+#include <turbo/cardano/ledger/rules/new-epoch/timing.hpp>
 #include <algorithm>
 #include <array>
 #include <chrono>

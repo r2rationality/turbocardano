@@ -23,25 +23,38 @@ namespace turbo::cardano::ledger::rules {
         }
     }
 
-    void conway_validation::collect(const conway::tx &tx, std::optional<buffer> auxiliary)
+    void conway_validation::collect_body(const conway::transaction_body_t &body, uint8_t network_id,
+        const std::optional<hash_32> &auxiliary_hash)
     {
-        const auto &body = tx.body();
-        if (body.network_id && *body.network_id != tx.block().config().shelley_network_id)
-            throw error("transaction network assertion does not match the ledger");
-        std::optional<hash_32> auxiliary_hash {};
-        if (auxiliary)
-            auxiliary_hash = crypto::blake2b::digest<hash_32>(*auxiliary);
+        if (body.network_id)
+            validate_network(*body.network_id, network_id);
         if (body.auxiliary_data_hash != auxiliary_hash)
             throw error("auxiliary data does not match its body commitment");
         integrity_hash = body.script_data_hash;
         treasury = body.current_treasury;
-        uses_v3_features = treasury.has_value() || tx.donation() != 0
-            || !tx.votes().empty() || !tx.proposals().empty();
+        credentials.collect(body, network_id);
+        uses_v3_features = treasury.has_value() || body.donation.value_or(0) != 0
+            || !body.votes.empty() || !body.proposals.empty()
+            || std::ranges::any_of(body.certs, [](const auto &cert) {
+                return std::visit([](const auto &c) {
+                    return requires { c.drep; } || requires { c.drep_id; } || requires { c.cold_id; };
+                }, cert.val);
+            });
+    }
+
+    void conway_validation::collect(const conway::tx &tx, std::optional<buffer> auxiliary, block_budget &block)
+    {
+        const auto &body = tx.body();
+        std::optional<hash_32> auxiliary_hash {};
+        if (auxiliary)
+            auxiliary_hash = crypto::blake2b::digest<hash_32>(*auxiliary);
+        collect_body(body, tx.block().config().shelley_network_id, auxiliary_hash);
         tx.foreach_script([&](const auto &script) { scripts.emplace(script.hash(), script.type()); });
         tx.foreach_datum([&](const auto &datum) { datums.emplace(datum.hash); });
-        for (const auto &[id, data]: tx.redeemers())
+        for (const auto &[id, data]: tx.redeemers()) {
             redeemers.emplace(id);
-        credentials.collect(tx);
+            block.add(data.budget);
+        }
         // Lengths and raw witness slices were retained by the mandatory CBOR decoder.
         for (size_t i = 0; i < tx.outputs().size(); ++i) {
             const auto &out = tx.outputs().at(i);
@@ -51,8 +64,7 @@ namespace turbo::cardano::ledger::rules {
         if (tx.collateral_return()) {
             const auto &out = *tx.collateral_return();
             outputs.observe(out, body.collateral_return_size);
-            if (!out.addr().is_byron() && out.addr().network() != tx.block().config().shelley_network_id)
-                throw error("collateral return network does not match the ledger");
+            validate_output_address(out.addr(), tx.block().config().shelley_network_id);
         }
         const auto redeemer_bytes = tx.redeemers_raw();
         const auto datum_bytes = tx.datum_bytes();
@@ -170,11 +182,8 @@ namespace turbo::cardano::ledger::rules {
         return crypto::blake2b::digest<hash_32>(encoded.cbor());
     }
 
-    void conway_validation::validate(const protocol_params &params, const language_view_cache *views,
-        uint64_t actual_treasury) const
+    flat_set<script_type> conway_validation::validate_scripts(const protocol_params &params, bool input_overlap) const
     {
-        if (treasury && *treasury != actual_treasury)
-            throw error("current treasury assertion does not match the ledger");
         flat_set<script_type> languages {};
         size_t needed_redeemers = 0;
         for (const auto &[pointer, hash]: credentials.purposes) {
@@ -201,12 +210,18 @@ namespace turbo::cardano::ledger::rules {
         for (const auto language: languages) {
             if (!params.plutus_cost_models.contains(static_cast<uint64_t>(language) - 1)
                     || has_bootstrap || (uses_v3_features && language != script_type::plutus_v3)
-                    || (has_inline_datum && language == script_type::plutus_v1))
+                    || (has_inline_datum && language == script_type::plutus_v1)
+                    || (input_overlap && language == script_type::plutus_v3))
                 throw error("Plutus language is not allowed for this transaction");
         }
-        if (script_integrity_hash(integrity_prefix, languages, params.plutus_cost_models,
-                !redeemers.empty() || !datums.empty(), views) != integrity_hash)
-            throw error("script integrity hash mismatch");
-        outputs.validate(params);
+        return languages;
+    }
+
+    void conway_validation::validate(const protocol_params &params, const language_view_cache *views,
+        uint64_t actual_treasury, bool input_overlap) const
+    {
+        validate_with(params, actual_treasury, input_overlap, [&](const auto &languages, bool has_data) {
+            return script_integrity_hash(integrity_prefix, languages, params.plutus_cost_models, has_data, views);
+        });
     }
 }

@@ -11,9 +11,16 @@
         uint64_t refunds_user = 0;
         uint64_t refunds_treasury = 0;
         for (auto it = _pools_retiring.begin(); it != _pools_retiring.end(); ) {
-            if (_epoch >= it->second) {
+            if (_epoch == it->second || (_params.protocol_ver.major != 10 && _epoch > it->second)) {
                 const auto &pool_id = it->first;
-                const auto &pool_info = _active_pool_params.at(pool_id);
+                const auto pool = _active_pool_params.find(pool_id);
+                if (pool == _active_pool_params.end() && _params.protocol_ver.major == 10) [[unlikely]] {
+                    it = _pools_retiring.erase(it);
+                    continue;
+                }
+                if (pool == _active_pool_params.end()) [[unlikely]]
+                    throw error("retiring unknown pool {}", pool_id);
+                const auto &pool_info = pool->second;
                 const auto pd_it = _pool_deposits.find(pool_id);
                 if (pd_it == _pool_deposits.end()) [[unlikely]]
                     throw error("retiring pool {} does not have a deposit record!");
@@ -25,12 +32,9 @@
                 const stake_ident reward_stake_id = pool_info.params.reward_id;
                 if (auto acc_it = _accounts.find(reward_stake_id); acc_it != _accounts.end() && acc_it->second.ptr) {
                     acc_it->second.reward += pool_deposit;
-                    if (const auto rew_acc_it = _accounts.find(reward_stake_id); rew_acc_it != _accounts.end() && rew_acc_it->second.deleg) {
-                        if (_active_pool_params.contains(*rew_acc_it->second.deleg)) {
-                            _active_pool_dist.add(*rew_acc_it->second.deleg, pool_deposit);
-                            refunds_user += pool_deposit;
-                        }
-                    }
+                    refunds_user += pool_deposit;
+                    if (acc_it->second.deleg && _active_pool_params.contains(*acc_it->second.deleg))
+                        _active_pool_dist.add(*acc_it->second.deleg, pool_deposit);
                 } else {
                     logger::trace("epoch: {} can't return the deposit of a retiring pool {}, so it goes to the treasury", _epoch, it->first);
                     _treasury += pool_deposit;

@@ -30,17 +30,12 @@
                         loc.tx_idx = numeric_cast<uint32_t>(uint64_t { loc.tx_idx } + _cfg.transaction_index_offset);
                     }
                 }
-                cardano::ledger::rules::foreach_transaction(part.timed_updates,
-                    [](const auto &upd) { return upd.update.loc; }, [&](auto transaction) {
-                        for (auto &upd: transaction) {
-                            _observe_deposit_effects(part, upd);
-                            if (upd.apply)
-                                _st.process_timed_update(effects, std::move(upd.update));
-                        }
-                        _st.finish_transaction();
-                    });
-                if (part.timed_updates.empty())
-                    _st.finish_transaction();
+                rules::apply_ledger_updates(part.timed_updates,
+                    [](const auto &upd) { return upd.update.loc; }, [&](auto &upd) {
+                        _observe_deposit_effects(part, upd);
+                        if (upd.apply)
+                            _st.process_timed_update(effects, std::move(upd.update));
+                    }, [&] { _st.finish_transaction(); });
                 if (last_slot && _cfg.mode == validation_mode::block)
                     _st.tick(*last_slot);
                 const auto timed_updates_ns = _diagnostic_elapsed_ns(stage_start);

@@ -42,6 +42,65 @@ namespace {
 }
 
 suite conway_validation_suite = [] {
+    "Conway validity intervals include the lower bound and exclude the upper bound"_test = [] {
+        expect(in_interval(1, {}, {}));
+        expect(in_interval(1, 1, 2));
+        expect(!in_interval(0, 1, {}));
+        expect(!in_interval(2, {}, 2));
+        expect(!in_interval(1, 1, 1));
+    };
+
+    "UTXO rejects overlapping spending and reference inputs until protocol 11"_test = [] {
+        for (const auto major: { 9U, 10U }) {
+            expect(throws([&] { validate_reference_inputs(major, true, 0, 0); }));
+            expect(nothrow([&] { validate_reference_inputs(major, false, 0, 0); }));
+        }
+        expect(nothrow([] { validate_reference_inputs(11, true, 0, 0); }));
+        expect(throws([] { validate_reference_inputs(11, true, 1, 0); }));
+    };
+
+    "UTXO validates bootstrap network and counts payload bytes only"_test = [] {
+        const auto check = [](size_t path, size_t unknown, bool magic, uint8_t expected) {
+            cbor::encoder payload, enc;
+            payload.bytes(uint8_vector(path, 0));
+            enc.array(3).bytes(key_hash {}).map(magic ? 3 : 2)
+                .uint(1).bytes(payload.cbor());
+            if (magic)
+                enc.uint(2).bytes(uint8_vector::from_hex("01"));
+            enc.uint(7).bytes(uint8_vector(unknown, 0)).uint(0);
+            validate_output_address(address { enc.cbor() }, expected);
+        };
+        expect(nothrow([&] { check(64, 0, false, 1); }));
+        expect(nothrow([&] { check(44, 20, true, 0); }));
+        expect(throws([&] { check(45, 20, true, 0); }));
+        expect(throws([&] { check(0, 0, true, 1); }));
+        expect(throws([&] { check(0, 0, false, 0); }));
+    };
+
+    "BBODY checks both cumulative execution limits without wraparound"_test = [] {
+        block_budget budget {};
+        budget.add({ 1, 2 });
+        budget.add({ 2, 1 });
+        budget.validate({ 3, 3 });
+        expect(throws([&] { budget.validate({ 2, 3 }); }));
+        expect(throws([&] { budget.validate({ 3, 2 }); }));
+        expect(throws([&] { budget.add({ UINT64_MAX, 0 }); }));
+        expect(throws([&] { budget.add({ 0, UINT64_MAX }); }));
+    };
+
+    "UTXOW requires the pool operator and each owner"_test = [] {
+        conway::transaction_body_t body {};
+        pool_reg_cert reg {};
+        key_hash owner {};
+        owner[0] = 1;
+        reg.params.owners.emplace(owner);
+        body.certs.emplace_back(cert_t { reg });
+        credential_requirements required;
+        required.collect(body, 0);
+        expect(required.keys.contains(reg.pool_id));
+        expect(required.keys.contains(owner));
+    };
+
     "UTXOW voting pointers use ledger order and count distinct voters"_test = [] {
         storage::block_info meta {};
         meta.era = 7;
@@ -62,7 +121,8 @@ suite conway_validation_suite = [] {
         conway::tx tx { block, 0, body_value.get() };
         tx.parse_witnesses(witness_value.get());
         conway_validation checks {};
-        checks.collect(tx, {});
+        block_budget budget {};
+        checks.collect(tx, {}, budget);
         expect(tx.votes().size() == 6U);
         expect(checks.credentials.keys.size() == 1U);
         expect(checks.credentials.scripts.size() == 1U);
@@ -96,7 +156,8 @@ suite conway_validation_suite = [] {
         conway::tx tx { block, 0, body_value.get() };
         tx.parse_witnesses(witness_value.get());
         conway_validation checks {};
-        checks.collect(tx, {});
+        block_budget budget {};
+        checks.collect(tx, {}, budget);
         expect(checks.credentials.keys.empty());
         expect(checks.credentials.scripts.size() == 1U);
         expect(checks.credentials.purposes.size() == 2U);
@@ -118,6 +179,12 @@ suite conway_validation_suite = [] {
         // With redeemers, UTXO rejects script collateral instead of requesting its witness.
         collateral_balance collateral{};
         expect(throws([&] { collateral.add(script); }));
+        cbor::encoder bootstrap;
+        bootstrap.array(3).bytes(key_hash {}).map(0).uint(0);
+        auto byron = output();
+        byron.address_raw = bootstrap.cbor();
+        expect(nothrow([&] { collateral.add(byron); }));
+        expect(collateral.coin == amount_sum { byron.coin });
         const auto key = output();
         needed.observe_collateral(key.addr());
         expect(needed.keys.size() == 1U);
@@ -138,6 +205,7 @@ suite conway_validation_suite = [] {
         expect(throws([&] { checks.validate(params); }));
         checks.redeemers.emplace(redeemer_id { redeemer_tag::spend, 1 });
         expect(nothrow([&] { checks.validate(params); }));
+        expect(throws([&] { checks.validate(params, nullptr, 0, true); }));
         checks.redeemers.emplace(redeemer_id { redeemer_tag::spend, 2 });
         expect(throws([&] { checks.validate(params); }));
     };
@@ -266,10 +334,11 @@ suite conway_validation_suite = [] {
             conway::tx tx { block, 0, body_value.get() };
             tx.parse_witnesses(witness_value.get());
             conway_validation checks {};
+            block_budget budget {};
             if (add_hash)
-                expect(throws([&] { checks.collect(tx, {}); }));
+                expect(throws([&] { checks.collect(tx, {}, budget); }));
             else {
-                checks.collect(tx, {});
+                checks.collect(tx, {}, budget);
                 expect(checks.outputs.max_coins_per_utxo_byte != UINT64_MAX);
                 expect(conway_tx_size(tx, {}) == body.cbor().size() + witnesses.cbor().size() + 2);
                 const auto auxiliary = uint8_vector::from_hex("A10000");

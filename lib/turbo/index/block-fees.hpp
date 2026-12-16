@@ -8,6 +8,7 @@
 #include <turbo/cardano/common/types.hpp>
 #include <turbo/cardano/conway/block.hpp>
 #include <turbo/index/common.hpp>
+#include <turbo/cardano/ledger/rules/utxos/transition.hpp>
 
 namespace turbo::index::block_fees {
     struct item {

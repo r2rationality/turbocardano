@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <turbo/cardano/ledger/rules/gov/conway.hpp>
+#include <turbo/cardano/ledger/rules/gov/policy.hpp>
 
 namespace turbo::cardano::ledger::conway::rules::gov {
     namespace {
@@ -137,29 +138,6 @@ namespace turbo::cardano::ledger::conway::rules::gov {
             }, ga.val);
         }
 
-        bool action_valid_impl(
-            const gov_action_t &ga,
-            const enact_state_t &enact_state,
-            const uint64_t current_epoch)
-        {
-            return std::visit<bool>([&](const auto &a) {
-                using T = std::decay_t<decltype(a)>;
-                if constexpr (std::is_same_v<T, gov_action_t::parameter_change_t>) {
-                    return a.policy_id == enact_state.constitution.policy_id;
-                } else if constexpr (std::is_same_v<T, gov_action_t::treasury_withdrawals_t>) {
-                    return a.policy_id == enact_state.constitution.policy_id;
-                } else if constexpr (std::is_same_v<T, gov_action_t::update_committee_t>) {
-                    for (const auto &[cred, expire_epoch]: a.members_to_add) {
-                        if (expire_epoch <= current_epoch || a.members_to_remove.contains(cred))
-                            return false;
-                    }
-                    return true;
-                } else {
-                    return true;
-                }
-            }, ga.val);
-        }
-
         bool has_valid_parent_impl(
             const gov_action_t &ga,
             const enact_state_t &enact_state,
@@ -262,12 +240,25 @@ namespace turbo::cardano::ledger::conway::rules::gov {
         return action_well_formed_impl(ga, protocol_ver, network_id);
     }
 
-    bool action_valid(
-        const gov_action_t &ga,
-        const enact_state_t &enact_state,
-        const uint64_t current_epoch)
+    bool policy_valid(const gov_action_t &ga, const std::optional<script_hash> &declared,
+        const std::optional<script_hash> &constitution)
     {
-        return action_valid_impl(ga, enact_state, current_epoch);
+        if (std::holds_alternative<gov_action_t::parameter_change_t>(ga.val)
+                || std::holds_alternative<gov_action_t::treasury_withdrawals_t>(ga.val))
+            return declared == constitution;
+        return !declared;
+    }
+
+    bool action_valid(const gov_action_t &ga, const enact_state_t &st, uint64_t current_epoch)
+    {
+        if (!policy_valid(ga, ledger::rules::proposal_policy(ga), st.constitution.policy_id))
+            return false;
+        if (const auto *update = std::get_if<gov_action_t::update_committee_t>(&ga.val)) {
+            for (const auto &[cred, expiry]: update->members_to_add)
+                if (expiry <= current_epoch || update->members_to_remove.contains(cred))
+                    return false;
+        }
+        return true;
     }
 
     bool has_valid_parent(
@@ -486,9 +477,6 @@ namespace turbo::cardano::ledger::conway {
         return rules::gov::valid_hard_fork(ga, _enact_state, _proposals);
     }
 
-    // Production Conway GOV reads the certificate result for both return accounts
-    // and treasury recipients. The pinned Agda LEDGER-V instead passes the input
-    // Rewards domain; that discrepancy is recorded in the audit rule map.
     bool state::_withdrawal_accounts_registered(const gov_action_t &action) const
     {
         if (const auto *wdrl = std::get_if<gov_action_t::treasury_withdrawals_t>(&action.val)) {
@@ -612,13 +600,8 @@ namespace turbo::cardano::ledger::conway {
                     v.voter.hash,
                     v.voter.type == voter_t::type_t::drep_script
                 };
-                if (_params.protocol_ver.major < 11) {
-                    auto &info = _drep_state.at(drep_id);
-                    info.expire_epoch = drep_info_t::compute_expire_epoch(
-                        _params,
-                        loc_slot.epoch(),
-                        _num_dormant_epochs);
-                }
+                if (_params.protocol_ver.major < 11)
+                    _refresh_voting_drep(drep_id, loc_slot.epoch());
                 checked.effect.action->drep_votes[drep_id] = v.voting_procedure;
                 break;
             }

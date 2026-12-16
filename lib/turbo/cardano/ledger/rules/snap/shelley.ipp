@@ -14,7 +14,7 @@
         _set = std::move(_mark);
         {
             const std::string task_group = fmt::format("ledger-state:rotate-snapshots:epoch-{}", _epoch);
-            _sched.wait_all(task_group, [&](const auto &, const auto &submit_f) {
+            _run_partitions(task_group, [&](const auto &submit_f) {
                 submit_f({ 1001, task_group, [retired_go] {
                     retired_go->reset();
                 }});
