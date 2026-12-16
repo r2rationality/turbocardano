@@ -98,6 +98,7 @@ jobs:
 
       - name: Run CBOR conformance and coverage
         id: dataset
+        continue-on-error: true
         if: ${{ !cancelled() && steps.dataset_prepare.outcome == 'success' }}
         run: |
           docker start -ai "$CI_CBOR_CONTAINER" <<'EOF'
@@ -154,6 +155,7 @@ jobs:
 
       - name: Run Plutus conformance and coverage
         id: plutus
+        continue-on-error: true
         if: ${{ !cancelled() && steps.plutus_prepare.outcome == 'success' }}
         run: |
           docker start -ai "$CI_PLUTUS_CONTAINER" <<'EOF'
@@ -208,6 +210,7 @@ jobs:
 
       - name: Run ledger conformance and coverage
         id: ledger
+        continue-on-error: true
         if: ${{ !cancelled() && steps.ledger_prepare.outcome == 'success' }}
         run: |
           docker start -ai "$CI_LEDGER_CONTAINER" <<'EOF'

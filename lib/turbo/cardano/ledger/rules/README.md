@@ -38,8 +38,9 @@ cryptographic verification and Plutus execution.
 
 The validator and dataset command follow the Haskell ledger for transactions
 that a mainnet node must accept or reject. The verifier scores every case
-against Agda. CI publishes the JSON, Markdown summary and coverage even when
-the verifier reports mismatches. It preserves the failing exit status.
+against Agda. The verifier exits with status 1 on mismatches. CI treats CBOR,
+Plutus and ledger conformance results as advisory and still publishes reports
+and coverage. Unit test failures fail the build.
 
 The protocol 10 corpus at `366c8986` has 88 differences in 23,753 cases.
 These counts describe that run. CI does not exclude any cases.
