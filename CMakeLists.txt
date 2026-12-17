@@ -196,7 +196,11 @@ foreach(ITEST_SRC IN LISTS ITEST_SRCS)
 endforeach()
 
 file(GLOB_RECURSE TEST_SRCS CONFIGURE_DEPENDS lib/turbo/*.test.cpp)
-add_executable(tada-test src/run-test.cpp src/test-runner.cpp src/test-process.cpp ${TEST_SRCS})
+set(SLOW_TEST_SRCS
+    "${CMAKE_CURRENT_SOURCE_DIR}/lib/turbo/validator.test.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/lib/turbo/txwit/validator.test.cpp")
+list(REMOVE_ITEM TEST_SRCS ${SLOW_TEST_SRCS})
+add_executable(tada-test ${SLOW_TEST_SRCS} src/run-test.cpp src/test-runner.cpp src/test-process.cpp ${TEST_SRCS})
 target_precompile_headers(tada-test REUSE_FROM lib)
 
 file(GLOB_RECURSE BENCH_SRCS lib/turbo/*.bench.cpp)
