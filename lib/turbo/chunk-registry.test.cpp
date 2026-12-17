@@ -298,6 +298,58 @@ suite chunk_registry_suite = [] {
             expect_equal(restored.valid_end_offset(), chain.data.size());
         };
 
+        "targeted recovery preserves downloads until the chain reaches the requested hash"_test = [] {
+            const auto chain = sync::gen_chain({ .height=3 });
+            const file::tmp_directory dir{ "chunk-registry-recover-to" };
+            file_remover remover;
+            chunk_registry_settings_t settings{ .ccfg=chain.cardano_cfg, .fr=remover };
+            {
+                chunk_registry cr{ dir.path(), settings };
+                cr.accept_anything_or_throw({}, *chain.tip, [&] {
+                    cr.add_buffer(0, uint8_vector{ chain.blocks.front()->blk.raw() });
+                });
+                cr.save_state();
+            }
+            const auto second = write_unregistered_chunk(dir.path(), chain.blocks.at(1)->blk.raw());
+            settings.recover_to = chain.tip->hash;
+            expect(throws([&] { chunk_registry incomplete{ dir.path(), settings }; }));
+            remover.remove();
+            expect(std::filesystem::exists(second));
+            write_unregistered_chunk(dir.path(), chain.blocks.back()->blk.raw());
+            chunk_registry recovered{ dir.path(), settings };
+            expect_equal(recovered.tip(), chain.tip);
+            expect_equal(recovered.valid_end_offset(), chain.data.size());
+        };
+
+        "startup replay preserves the registered chain across an interrupted prefix commit"_test = [] {
+            const auto chain = sync::gen_chain({ .height=1 });
+            const auto slot = chain.cardano_cfg.shelley_epoch_length;
+            const auto second = successor_bytes(chain.cardano_cfg, *chain.blocks.front()->blk, slot);
+            const file::tmp_directory dir{ "chunk-registry-startup-prefix" };
+            file_remover remover;
+            chunk_registry_settings_t settings{ .validate_vrf=false, .ccfg=chain.cardano_cfg, .fr=remover,
+                .validation=validator::validation_mode::none };
+            cardano::optional_point target;
+            {
+                chunk_registry cr{ dir.path(), settings };
+                cr.accept_anything_or_throw({}, progress_point{ slot }, [&] {
+                    cr.add_buffer(0, chain.data);
+                    cr.add_buffer(chain.data.size(), second);
+                });
+                target = cr.tip();
+            }
+            json::save_pretty(dir.path() + "/validate/state.json", json::array{});
+            const auto source = dir.path() + "/compressed/revalidate-source.bin";
+            settings.max_undo_bytes = 1;
+            expect(throws([&] { chunk_registry interrupted{ dir.path(), settings }; }));
+            expect(std::filesystem::exists(source));
+            remover.remove();
+            settings.max_undo_bytes = 0;
+            chunk_registry recovered{ dir.path(), settings };
+            expect_equal(recovered.tip(), target);
+            expect(!std::filesystem::exists(source));
+        };
+
         "committed truncation survives leftover files and lost removal marks"_test = [] {
             const auto chain = sync::gen_chain({ .height=2 });
             for (const bool genesis: { false, true }) {

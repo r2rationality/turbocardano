@@ -41,22 +41,11 @@ suite cardano_ledger_babbage_vrf_state_suite = [] {
             expect(throws([&] { encode(st, node_format::v11_1_3); }));
             expect_equal(encode(st, node_format::legacy), old_cbor);
 
-            // Emulate an existing local snapshot with no appended nonce metadata.
-            const file::tmp old_path { "praos-old-snapshot" };
-            zpp_encoder old_enc {};
-            old_enc.add([&](auto) { return turbo::zpp::serialize(st); });
-            old_enc.run(scheduler::get(), "encode-old-praos");
-            old_enc.save(old_path.path(), true);
-            ledger::babbage::vrf_state replayed { ledger::shelley::vrf_state {} };
-            parallel_decoder old_dec { old_path.path() };
-            replayed.from_zpp(old_dec);
-            old_dec.run(scheduler::get(), "decode-old-praos");
-            expect(!replayed.nonce_previous_epoch());
-            const auto previous = replayed.nonce_epoch();
-            replayed.finish_epoch({});
-            expect(replayed.nonce_previous_epoch() == std::optional<vrf_nonce> { previous });
+            const auto previous = st.nonce_epoch();
+            st.finish_epoch({});
+            expect(st.nonce_previous_epoch() == std::optional<vrf_nonce> { previous });
 
-            const auto modern = encode(replayed, node_format::v11_1_3);
+            const auto modern = encode(st, node_format::v11_1_3);
             auto parsed = cbor::zero2::parse(modern);
             auto &header = parsed.get().at(1);
             expect_equal(header.special_uint(), 8);
@@ -70,7 +59,7 @@ suite cardano_ledger_babbage_vrf_state_suite = [] {
 
             const file::tmp path { "praos-new-snapshot" };
             zpp_encoder enc {};
-            replayed.to_zpp(enc);
+            st.to_zpp(enc);
             enc.run(scheduler::get(), "encode-new-praos");
             enc.save(path.path(), true);
             ledger::babbage::vrf_state restored { ledger::shelley::vrf_state {} };

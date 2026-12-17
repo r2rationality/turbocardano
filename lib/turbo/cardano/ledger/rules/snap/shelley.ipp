@@ -43,8 +43,11 @@
                         auto &part = _accounts.partition(pi);
                         std::set<stake_ident> retired {};
                         for (auto &[stake_id, acc]: part) {
-                            if (acc.ptr || acc.stake || acc.reward || acc.deposit || acc.go_deleg
-                                    || acc.set_deleg || acc.mark_deleg || acc.deleg || acc.vote_deleg) {
+                            const bool keep = acc.ptr || acc.stake || acc.reward || acc.deposit || acc.go_deleg
+                                || acc.set_deleg || acc.mark_deleg || acc.deleg || acc.vote_deleg;
+                            if (_undo)
+                                _undo->rotations[pi].remember(stake_id, acc, keep);
+                            if (keep) {
                                 acc.go_deleg = acc.set_deleg;
                                 acc.go_stake = acc.set_stake;
                                 acc.set_deleg = acc.mark_deleg;

@@ -70,12 +70,12 @@
                 }
             };
 
-            void _observe_deposit_effects(batch_info &part, const timed_update_info_t &upd) const
+            void _observe_deposit_effects(batch_info &part, const timed_update_info_t &upd, const timed_update_t &event) const
             {
                 if (!upd.has_tx_loc)
                     return;
                 if (upd.apply && _st.params().protocol_ver.major < 9) {
-                    _observe_legacy_deposits(part, upd);
+                    _observe_legacy_deposits(part, upd, event);
                     return;
                 }
                 auto &overlay = part.invalid_deposits;
@@ -86,12 +86,12 @@
                 deposit_observation_view view { _st, upd.apply ? nullptr : &overlay };
                 const auto change = std::visit([&](const auto &c) -> deposit_info_t {
                     return rules::certificate_deposits(c, _st.params(), view, upd.apply);
-                }, upd.update.update);
+                }, event.update);
                 if (!change.empty())
                     part.tx_deposits[upd.tx_loc] += change;
             }
 
-            void _observe_legacy_deposits(batch_info &part, const timed_update_info_t &upd) const
+            void _observe_legacy_deposits(batch_info &part, const timed_update_info_t &upd, const timed_update_t &event) const
             {
                 std::visit([&](const auto &c) {
                     using T = std::decay_t<decltype(c)>;
@@ -117,5 +117,5 @@
                     } else if constexpr (std::is_same_v<T, unreg_drep_cert>) {
                         part.tx_deposits[upd.tx_loc].in_coin += c.deposit;
                     }
-                }, upd.update.update);
+                }, event.update);
             }

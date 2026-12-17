@@ -687,7 +687,7 @@ suite cardano_ledger_conway_rules_suite = [] {
             }
         };
 
-        "snapshot loading repairs pending parameter ratification from frozen votes"_test = [] {
+        "checkpoint preserves ratification from frozen votes"_test = [] {
             const gov_action_id_t gid {};
             const stake_ident yes_id = gap_reward(1), no_id = gap_reward(2);
             for (const uint64_t yes: { 0, 60 }) {
@@ -717,12 +717,10 @@ suite cardano_ledger_conway_rules_suite = [] {
                 st._pulsing_data.drep_voting_power[drep_t { yes_id }] = yes;
                 st._pulsing_data.drep_voting_power[drep_t { no_id }] = 100 - yes;
 
-                // The old zero threshold ratified this action even with no yes votes.
                 st._ratify_state.new_state = st._enact_state;
-                st._ratify_state.new_state.params.min_pool_cost = 75'000'000;
-                st._ratify_state.new_state.prev_actions.param_updates = gid;
-                st._ratify_state.enacted.emplace_back(gid, action);
-                st._ratify_ready = true;
+                st._ratify_state.new_state.prev_params = st._params_prev;
+                st._ratify_ready = false;
+                st.complete_pulsers();
                 // Subsequent live changes must not affect the saved ratification inputs.
                 st._proposals.emplace(gid, action);
                 st._proposals.at(gid).drep_votes.at(yes_id).vote = vote_t::no;
@@ -740,7 +738,6 @@ suite cardano_ledger_conway_rules_suite = [] {
                     enc.save(path.path(), true);
                 };
                 save(st);
-                // Reload the repaired result too: accepted actions must not accumulate.
                 for (size_t reload = 0; reload < 2; ++reload) {
                     gap_test_state restored {};
                     ledger::parallel_decoder dec { path.path() };

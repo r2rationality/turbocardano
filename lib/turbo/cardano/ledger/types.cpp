@@ -7,6 +7,8 @@
 #include <turbo/common/progress.hpp>
 #include <turbo/common/scheduler.hpp>
 #include <turbo/math/big-int.hpp>
+#include <exception>
+#include <mutex>
 
 namespace turbo::cardano::ledger {
     parallel_decoder::parallel_decoder(const std::string &path): _data { file::read(path) }
@@ -45,6 +47,8 @@ namespace turbo::cardano::ledger {
     {
         if (_tasks.size() != _buffers.size()) [[unlikely]]
             throw error{"was expecting {} items in the serialized data but got {}!", _buffers.size(), _tasks.size()};
+        std::once_flag first_error;
+        std::exception_ptr failure;
         sched.wait_all(task_group,
             [&](const auto &todo, const auto &submit_f) {
                 for (size_t i = 0; i < _buffers.size(); ++i) {
@@ -52,7 +56,11 @@ namespace turbo::cardano::ledger {
                         numeric_cast<int64_t>(_buffers[i].size() * prio / _data.size()),
                         task_group,
                         [&, i, todo] {
-                            _tasks[i](_buffers[i]);
+                            try {
+                                _tasks[i](_buffers[i]);
+                            } catch (...) {
+                                std::call_once(first_error, [&] { failure = std::current_exception(); });
+                            }
                             if (report_progress) {
                                 const auto new_todo = todo->load(std::memory_order_relaxed) - 1;
                                 progress::get().update(task_group, _buffers.size() - new_todo, _buffers.size());
@@ -62,6 +70,8 @@ namespace turbo::cardano::ledger {
                 }
             }
         );
+        if (failure) [[unlikely]]
+            std::rethrow_exception(failure);
         for (const auto &f: _on_done)
             f();
     }

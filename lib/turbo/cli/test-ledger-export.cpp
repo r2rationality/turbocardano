@@ -59,14 +59,14 @@ namespace turbo::cli::test_ledger_export {
                         throw error("reference snapshot does not match the local chain");
                 }
                 // An exact saved state is sufficient even when the tip is later.
-                if (!cr.validator().snapshots().best_exportable(point, true)) {
+                if (cr.validator().can_export(point) != target.slot) {
                     if (point && cr.max_slot() > target.slot) cr.truncate(*point);
                     if (const auto tip = cr.tip(); !tip || tip->slot < target.slot)
                         syncr.sync(syncr.find_peer(addr), target.slot, sync::validation_mode_t::none);
                     point = cr.tip();
                     if (!point || point->slot != target.slot || point->hash != target.hash || point->height != target.height)
                         throw error{"could not reach the reference chain point for epoch {}", ref.epoch};
-                    if (!cr.validator().snapshots().best_exportable(point, true)) cr.save_state();
+                    if (cr.validator().can_export(point) != target.slot) cr.save_state();
                 }
                 cr.validator().visit_exportable_state(point, true, [&](auto &state, const auto &tip) {
                     try {

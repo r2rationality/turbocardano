@@ -86,6 +86,17 @@ namespace turbo::cardano::ledger {
         {
             return _total_stake;
         }
+
+        void restore_entry(const typename C::key_type &id, std::optional<typename C::mapped_type> previous)
+        {
+            _total_stake -= this->get(id);
+            if (previous) {
+                (*this)[id] = *previous;
+                _total_stake += *previous;
+            } else {
+                this->erase(id);
+            }
+        }
     protected:
         uint64_t _total_stake = 0;
     };
@@ -170,14 +181,11 @@ namespace turbo::cardano::ledger {
 
     using partitioned_reward_update_dist = partitioned_map<cardano::stake_ident, reward_update_list>;
     using pool_stake_distribution = restricted_distribution<std::map<cardano::pool_hash, uint64_t>>;
-    using pool_stake_distribution_copy = static_map<cardano::pool_hash, uint64_t>;
     using pool_update_distribution = distribution<std::map<cardano::pool_hash, size_t>>;
     using stake_distribution = distribution<std::map<cardano::stake_ident, uint64_t>>;
     using stake_pointer_distribution = distribution<std::map<cardano::stake_pointer, uint64_t>>;
-    using stake_distribution_copy = static_map<cardano::stake_ident, uint64_t>;
     using reward_distribution_copy = static_map<cardano::stake_ident, uint64_t>;
     using delegation_map = std::map<cardano::stake_ident, cardano::pool_hash>;
-    using delegation_map_copy = static_map<cardano::stake_ident, cardano::pool_hash>;
     using inv_delegation_map = partitioned_map<cardano::pool_hash, std::unordered_set<cardano::stake_ident>>;
     // Historical snapshots only need to know whether a pool had any delegators.
     // The full active inverse delegation map remains available for Protocol 11
@@ -381,6 +389,8 @@ namespace turbo::cardano::ledger {
     struct timed_update_list;
     struct utxo_update_list;
     struct updates_t;
+    struct undo_data_t;
+    struct undo_capture_t;
     struct state;
 
     struct parallel_decoder {

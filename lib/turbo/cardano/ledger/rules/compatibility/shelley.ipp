@@ -141,6 +141,8 @@
                             addr_v_it.skip(2);
                             if (addr_v_it.read().uint() == 2) {
                                 part_balance += txo_data.coin;
+                                if (_undo)
+                                    _undo->outputs[pi].add.emplace_back(it->first, std::move(it->second));
                                 it = part.erase(it);
                                 continue;
                             }
@@ -177,6 +179,8 @@
                                         ++it;
                                     } else {
                                         logger::debug("removed empty UTXO {}", it->first);
+                                        if (_undo)
+                                            _undo->outputs[part_idx].add.emplace_back(it->first, std::move(it->second));
                                         it = utxo_part.erase(it);
                                     }
                                 }

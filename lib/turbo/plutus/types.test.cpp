@@ -46,6 +46,8 @@ suite plutus_types_suite = [] {
             for (const auto &[input, canonical]: std::initializer_list<std::pair<std::string_view, std::string_view>> {
                     { "80", "80" }, { "9fff", "80" }, { "820020", "9f0020ff" },
                     { "a0", "a0" }, { "a200010002", "a200010002" },
+                    { "bf0001ff", "a10001" }, { "81bfff", "9fa0ff" },
+                    { "bf00010002ff", "a200010002" }, { "d87981bf01bfffff", "d8799fa101a0ff" },
                     { "5fff", "40" }, { "5f4041aaff", "41aa" },
                     { "c240", "00" }, { "c3420001", "21" },
                     { "c249010000000000000000", "c249010000000000000000" },
@@ -53,6 +55,7 @@ suite plutus_types_suite = [] {
                     { "d8799fff", "d87980" }, { "d87f80", "d87f80" },
                     { "d905008100", "d905009f00ff" }, { "d9057880", "d9057880" },
                     { "d866820080", "d87980" }, { "d86682009fff", "d87980" },
+                    { "d8669f0080ff", "d87980" },
                     { "d86682c2410780", "d9050080" },
                     { "d86682c25f41004107ff80", "d9050080" },
                     { "d86682c248ffffffffffffffff80", "d866821bffffffffffffffff80" },
@@ -83,9 +86,9 @@ suite plutus_types_suite = [] {
         };
         "Data CBOR rejects invalid major types, tags and trailing input"_test = [] {
             for (const auto hex: {
-                    "60", "f5", "0001", "bf0001ff", "d87880", "d88080", "d904ff80", "d9057980",
-                    "d8668100", "d86683008000", "d8669f0080ff", "d866820000", "d879a0",
-                    "d86682c3410080", "d86682c25f4101480000000000000000ff80", "81bfff" }) {
+                    "60", "f5", "0001", "bf00ff", "bf0001", "81bf", "bfff00", "d87880", "d88080", "d904ff80", "d9057980",
+                    "d8668100", "d86683008000", "d8669f008000ff", "d8669f0080", "d866820000", "d879a0",
+                    "d86682c3410080", "d86682c25f4101480000000000000000ff80" }) {
                 allocator alloc {};
                 const auto bytes = uint8_vector::from_hex(hex);
                 expect(throws([&] { data::validate_cbor(bytes); })) << hex;

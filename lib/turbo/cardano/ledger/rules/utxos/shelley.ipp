@@ -6,29 +6,15 @@
 // Audit: Ledger.Conway.Specification.Utxo.
 // Included at namespace scope by lib/turbo/cardano/ledger/shelley.cpp.
 
-    void state::utxo_add(const cardano::tx_out_ref &txo_id, cardano::tx_out_data &&txo_data)
-    {
-        if (!txo_data.empty()) [[likely]] {
-            auto [it, created] = _utxo.try_emplace(txo_id, std::move(txo_data));
-            if (!created)
-                logger::warn("a non-unique TXO {}!", it->first);
-        }
-    }
-
-    void state::utxo_del(const cardano::tx_out_ref &txo_id)
-    {
-        if (const size_t num_del = _utxo.erase(txo_id); num_del != 1) [[unlikely]]
-            throw error{"request to remove an unknown TXO {}!", txo_id};
-    }
-
     void state::_process_utxo_updates(utxo_update_list &&utxo_updates)
     {
         std::vector<size_t> active_parts;
         for (size_t pi = 0; pi < txo_map::num_parts; ++pi)
             if (std::ranges::any_of(utxo_updates, [pi](const auto &batch) { return !batch.partition(pi).empty(); }))
-                active_parts.push_back(pi);
+                active_parts.emplace_back(pi);
         if (active_parts.empty())
             return;
+        _undo->prepare_partitions();
         using account_map = partitioned_map<stake_ident, account_info>;
         constexpr size_t num_account_parts = account_map::num_parts;
         using diagnostic_clock = std::chrono::steady_clock;
@@ -77,34 +63,37 @@
                             size_t num_updates = 0;
                             stake_update_map deltas {};
                             pointer_update_map pointer_deltas {};
-                            for (auto &&update_batch: utxo_updates) {
-                                auto &upd_part = update_batch.partition(part_idx);
-                                num_updates += upd_part.size();
-                                auto &utxo_part = _utxo.partition(part_idx);
-                                for (auto &&[txo_id, txo_data]: upd_part) {
-                                    if (!txo_data.address_raw.empty()) {
-                                        const auto addr = txo_data.addr();
-                                        if (addr.has_stake_id()) [[likely]]
-                                            _update_stake_delta(deltas, addr.stake_id(), static_cast<int64_t>(txo_data.coin));
-                                        else if (addr.has_pointer()) [[unlikely]]
-                                            pointer_deltas[addr.pointer()] += static_cast<int64_t>(txo_data.coin);
-                                        if (!txo_data.empty()) [[likely]] {
-                                            if (auto [it, created] = utxo_part.try_emplace(txo_id, std::move(txo_data)); !created) [[unlikely]]
-                                                logger::warn("a non-unique TXO {}!", it->first);
-                                        }
-                                    } else {
-                                        if (auto it = utxo_part.find(txo_id); it != utxo_part.end()) [[likely]] {
-                                            const auto addr = it->second.addr();
-                                            if (addr.has_stake_id()) [[likely]]
-                                                _update_stake_delta(deltas, addr.stake_id(), -static_cast<int64_t>(it->second.coin));
-                                            else if (addr.has_pointer()) [[unlikely]]
-                                                pointer_deltas[addr.pointer()] -= static_cast<int64_t>(it->second.coin);
-                                            utxo_part.erase(it);
-                                        } else {
-                                            throw error{"request to remove an unknown TXO {}!", txo_id};
-                                        }
-                                    }
+                            auto &utxo_part = _utxo.partition(part_idx);
+                            auto &undo = _undo->outputs[part_idx];
+                            const auto apply = [&](const tx_out_ref &id, tx_out_data &data) {
+                                ++num_updates;
+                                const auto stake_delta = [&](const tx_out_data &output, int64_t delta) {
+                                    const auto addr = output.addr();
+                                    if (addr.has_stake_id()) [[likely]]
+                                        _update_stake_delta(deltas, addr.stake_id(), delta);
+                                    else if (addr.has_pointer()) [[unlikely]]
+                                        pointer_deltas[addr.pointer()] += delta;
+                                };
+                                if (data) {
+                                    stake_delta(data, static_cast<int64_t>(data.coin));
+                                    if (auto [it, created] = utxo_part.try_emplace(id, std::move(data)); !created) [[unlikely]]
+                                        logger::warn("a non-unique TXO {}!", it->first);
+                                    else
+                                        undo_capture_t::created(undo, id);
+                                } else {
+                                    auto it = utxo_part.find(id);
+                                    if (it == utxo_part.end()) [[unlikely]]
+                                        throw error{"request to remove an unknown TXO {}!", id};
+                                    stake_delta(it->second, -static_cast<int64_t>(it->second.coin));
+                                    undo_capture_t::spent(undo, id, std::move(it->second));
+                                    utxo_part.erase(it);
                                 }
+                            };
+                            if (utxo_updates.size() == 1) {
+                                for (auto &entry: utxo_updates.front().partition(part_idx))
+                                    apply(entry.first, entry.second);
+                            } else {
+                                undo_capture_t::merge(utxo_updates, part_idx, apply);
                             }
                             auto &partitioned_deltas = stake_deltas_by_source[part_idx];
                             for (const auto &[stake_id, delta]: deltas)
@@ -161,8 +150,12 @@
                             auto &account_part = _accounts.partition(part_idx);
                             auto &pool_deltas = pool_deltas_by_account_part[part_idx];
                             const auto num_unique_deltas = deltas.size();
+                            auto &previous = _undo->stakes[part_idx];
+                            previous.reserve(num_unique_deltas);
                             for (const auto &[stake_id, delta]: deltas) {
-                                auto &acc = account_part[stake_id];
+                                const auto [account, created_account] = account_part.try_emplace(stake_id);
+                                auto &acc = account->second;
+                                previous.emplace_back(stake_id, created_account ? std::nullopt : std::optional{ acc.stake });
                                 if (delta >= 0) {
                                     acc.stake += static_cast<uint64_t>(delta);
                                 } else {
@@ -231,6 +224,7 @@
                 }
             }
             for (const auto &[pool_id, delta]: all_pool_deltas) {
+                _undo->pools.remember(_active_pool_dist, pool_id);
                 if (delta >= 0)
                     _active_pool_dist.add(pool_id, static_cast<uint64_t>(delta));
                 else
@@ -339,20 +333,29 @@
 
     void state::_process_collateral_use(tx_out_ref_list &&collected_collateral)
     {
+        if (!collected_collateral.empty())
+            _undo->prepare_partitions();
         for (const auto &txo_id: collected_collateral) {
-            const auto txo_data = utxo_find(txo_id);
-            if (!txo_data) [[unlikely]]
+            const auto it = _utxo.find(txo_id);
+            if (it == _utxo.end()) [[unlikely]]
                 throw error{"epoch {}: cannot find data about a TXO used as a collateral input: {}", _epoch, txo_id};
-            add_fees(txo_data->coin);
-            if (const auto addr = txo_data->addr(); addr.has_stake_id_hybrid()) [[likely]]
-                update_stake_id_hybrid(addr.stake_id_hybrid(), -static_cast<int64_t>(txo_data->coin));
-            utxo_del(txo_id);
+            add_fees(it->second.coin);
+            if (const auto addr = it->second.addr(); addr.has_stake_id_hybrid()) [[likely]]
+                update_stake_id_hybrid(addr.stake_id_hybrid(), -static_cast<int64_t>(it->second.coin));
+            _undo->collateral(txo_id, std::move(it->second));
+            _utxo.erase(it);
         }
     }
 
     void state::update_stake(const stake_ident &stake_id, const int64_t delta)
     {
-        auto &acc = _accounts[stake_id];
+        const auto [it, created] = _accounts.try_emplace(stake_id);
+        auto &acc = it->second;
+        if (_undo) {
+            _undo->stakes[_accounts.partition_idx(stake_id)].emplace_back(stake_id, created ? std::nullopt : std::optional{ acc.stake });
+            if (acc.deleg)
+                _undo->pools.remember(_active_pool_dist, *acc.deleg);
+        }
         if (delta >= 0) {
             acc.stake += static_cast<uint64_t>(delta);
             if (acc.deleg && _active_pool_params.contains(*acc.deleg))
@@ -369,11 +372,9 @@
 
     void state::update_pointer(const cardano::stake_pointer &ptr, const int64_t delta)
     {
-        /*if (const auto ptr_it = _ptr_to_stake.find(ptr); ptr_it != _ptr_to_stake.end()) {
-            logger::trace("epoch: {} stake update via pointer: {} {} delta: {}", _epoch, ptr, ptr_it->second, cardano::balance_change { delta });
-            update_stake(ptr_it->second, delta);
-        } else { */
         if (delta) {
+            if (_undo)
+                _undo->pointers.remember(_stake_pointers, ptr);
             if (delta >= 0)
                 _stake_pointers.add(ptr, delta);
             else if (_stake_pointers.contains(ptr))

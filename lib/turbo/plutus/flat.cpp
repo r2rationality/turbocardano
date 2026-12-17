@@ -249,7 +249,7 @@ namespace turbo::plutus::flat {
         data _decode_data()
         {
             cbor::zero2::decoder dec { _decode_bytestring() };
-            return data::from_cbor(_alloc, dec.read());
+            return data::from_flat_constant(_alloc, dec.read());
         }
 
         bls12_381_g1_element _decode_bls_g1()

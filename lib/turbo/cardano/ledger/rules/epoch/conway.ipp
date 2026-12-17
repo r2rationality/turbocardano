@@ -150,8 +150,11 @@
                     const auto &drep_id = std::get<credential_t>(info.vote_deleg->val);
                     if (const auto it = _drep_state.find(drep_id); it != _drep_state.end())
                         it->second.delegs.emplace(stake_id);
-                    else
+                    else {
+                        if (_undo)
+                            _undo->revoked_votes.emplace_back(stake_id, *info.vote_deleg);
                         info.vote_deleg.reset();
+                    }
                 }
             }
         }

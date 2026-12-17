@@ -193,6 +193,8 @@ namespace turbo {
         // A database without registry state is salvaged automatically.
         bool recover_orphans = false;
         std::optional<validator::validation_mode> validation {};
+        size_t max_undo_bytes = 0;
+        std::optional<cardano::block_hash> recover_to{};
     };
 
     struct chunk_registry {
@@ -229,6 +231,7 @@ namespace turbo {
             cardano::optional_point start {};
             std::optional<progress_point> target {};
             bool restore_ledger = false;
+            bool defer_epoch_updates = false;
 
             uint64_t start_offset() const
             {
@@ -400,10 +403,11 @@ namespace turbo {
         void _repair_or_require_clean_storage(const maintenance_scan_t &scan, chunk_map &chunks,
             const file_remover::remove_point_map &marked);
         indexer::slice_list _inspect_derived_state(const chunk_map &chunks, const file_remover::remove_point_map &marked) const;
-        void _maintenance(maintenance_scan_t scan, bool recover_orphans);
-        void _recover_orphans(const std::vector<std::string> &paths, const maintenance_scan_t &scan);
+        void _maintenance(maintenance_scan_t scan, bool recover_orphans, const std::optional<cardano::block_hash> &recover_to={});
+        void _recover_orphans(const std::vector<std::string> &paths, const maintenance_scan_t &scan,
+            const std::optional<cardano::block_hash> &recover_to);
         void _recover_registered();
-        enum class replay_mode { registered, orphans, revalidation };
+        enum class replay_mode { registered, orphans, targeted, revalidation };
         void _replay(const chunk_list &chunks, const cardano::optional_point &start,
             optional_progress_point target, std::chrono::steady_clock::duration snapshot_interval,
             replay_mode mode=replay_mode::registered);
@@ -437,6 +441,7 @@ namespace turbo {
         mutable std::atomic_size_t _tx_progress_parse { 0 };
         const std::string _state_path;
         bool _state_needs_save = false;
+        bool _opening = true;
         mutable mutex::unique_lock::mutex_type _update_mutex alignas(mutex::alignment) {};
         chunk_map _chunks {};
         // Active transaction data

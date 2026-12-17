@@ -163,7 +163,7 @@ suite txwit_validator_suite = [] {
             initial[0].try_emplace(tx_out_ref { {}, 0 }, tx_out_data { .address_raw=address,
                 .coin=output + fee + donation + st.params().key_deposit
                     + st.params().drep_deposit + st.params().gov_action_deposit });
-            st.process_utxo_updates(std::move(initial));
+            (void)st.process_updates(cardano::ledger::update_scope_t::epoch, { .utxos=std::move(initial) });
             txwit::processor proc { source, st };
             proc.apply({ &source.chunks().begin()->second });
             expect_equal(st.end_offset(), block.cbor().size());
@@ -176,7 +176,7 @@ suite txwit_validator_suite = [] {
             transaction_initial[0].try_emplace(tx_out_ref { {}, 0 }, tx_out_data { .address_raw=address,
                 .coin=output + fee + donation + transaction_state.params().key_deposit
                     + transaction_state.params().drep_deposit + transaction_state.params().gov_action_deposit });
-            transaction_state.process_utxo_updates(std::move(transaction_initial));
+            (void)transaction_state.process_updates(cardano::ledger::update_scope_t::epoch, { .utxos=std::move(transaction_initial) });
             const auto initial_checkpoint = (std::filesystem::path { dir.path() } / "transaction-initial.zpp").string();
             transaction_state.save_zpp(initial_checkpoint);
             txwit::processor transaction_processor { source, transaction_state };
@@ -243,9 +243,13 @@ suite txwit_validator_suite = [] {
                     .mode=chunk_registry::mode::store, .ccfg=chain.cardano_cfg, .sched=sched
                 }};
                 cardano::ledger::state st{source.config(), sched};
-                for (const auto &[key, delegate]: source.config().shelley_delegates)
-                    st.propose_update(1, { .key_id=key,
-                        .update={ .protocol_ver=cardano::protocol_version{8, 0} }, .epoch=0 });
+                cardano::ledger::updates_t proposals{};
+                for (const auto &[key, delegate]: source.config().shelley_delegates) {
+                    auto &item = proposals.timed.emplace_back();
+                    item.loc = { 1, 0, 0 };
+                    item.update = cardano::param_update_proposal{ .key_id=key, .update={ .protocol_ver=cardano::protocol_version{8, 0} }, .epoch=0 };
+                }
+                (void)st.process_updates(cardano::ledger::update_scope_t::epoch, std::move(proposals));
                 st.start_epoch(0);
                 expect(fatal(st.params().max_block_body_size == limit));
                 expect(fatal(st.params().max_block_header_size == header_limit));
@@ -306,13 +310,17 @@ suite txwit_validator_suite = [] {
                 .mode=chunk_registry::mode::store, .ccfg=cfg, .sched=sched
             } };
             cardano::ledger::state st { source.config(), sched, cardano::ledger::state::init_mode::empty };
-            for (const auto &[key, delegate]: cfg.shelley_delegates)
-                st.propose_update(1, { .key_id=key,
-                    .update={ .min_fee_a=0, .min_fee_b=0, .protocol_ver=cardano::protocol_version { 8, 0 } }, .epoch=0 });
+            cardano::ledger::updates_t proposals{};
+            for (const auto &[key, delegate]: cfg.shelley_delegates) {
+                auto &item = proposals.timed.emplace_back();
+                item.loc = { 1, 0, 0 };
+                item.update = cardano::param_update_proposal{ .key_id=key, .update={ .min_fee_a=0, .min_fee_b=0, .protocol_ver=cardano::protocol_version{ 8, 0 } }, .epoch=0 };
+            }
+            (void)st.process_updates(cardano::ledger::update_scope_t::epoch, std::move(proposals));
             st.start_epoch(0);
             cardano::ledger::utxo_update_list initial(1);
             initial[0].try_emplace(cardano::tx_out_ref { {}, 0 }, cardano::tx_out_data { .address_raw=address, .coin=150 });
-            st.process_utxo_updates(std::move(initial));
+            (void)st.process_updates(cardano::ledger::update_scope_t::epoch, { .utxos=std::move(initial) });
             txwit::processor proc { source, st };
             proc.apply({ &source.chunks().begin()->second }, {}, {}, txwit::witness_type::none);
             expect_equal(st.end_offset(), bytes.size());

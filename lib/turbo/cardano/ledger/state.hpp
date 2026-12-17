@@ -24,36 +24,23 @@ namespace turbo::cardano::ledger {
         bool operator==(const state &o) const;
         void clear(init_mode mode=init_mode::genesis);
 
-        void load_zpp(const std::string &path);
-        void save_zpp(const std::string &path, std::unique_ptr<subchain_list> tmp_sc={});
+        void load_zpp(const std::string &path, const std::function<void(buffer)> &read_undo={});
+        void save_zpp(const std::string &path, const std::function<uint8_vector()> &write_undo={}) const;
         cbor_encoder to_cbor(const point &tip, int prio=1000, node_format format=node_format::legacy);
         point deserialize_node(buffer data);
         point load_node(const std::string &path);
         void save_node(const std::string &path, const point &tip, int prio=1000, node_format format=node_format::legacy);
 
-        void track_era(uint64_t era, uint64_t slot);
-        void process_cert(const cert_t &, const cert_loc_t &);
-        void process_updates(updates_t &&);
-        void process_block_updates(block_update_list &&, bool track_blocks=true);
-        void process_timed_update(update_effects_t &, index::timed_update::item &&);
-        update_effects_t process_timed_updates(timed_update_list &&);
-        void process_utxo_updates(utxo_update_list &&);
-        void finish_update_processing(update_effects_t &&, bool run_pulser=true);
-        void finish_transaction() { _state->finish_transaction(); }
-        void tick(uint64_t slot) { _state->_tick(slot); }
-        void advance_slot(uint64_t slot);
+        [[nodiscard]] update_undo_t process_updates(update_scope_t, updates_t &&, const update_options_t &options={});
+        [[nodiscard]] update_undo_t vrf_process_updates(const std::vector<index::vrf::item> &);
+        void rollback(update_undo_t &&);
+        std::vector<update_undo_t> advance_slot(uint64_t slot);
 
         optional_point add_subchain(subchain &&sc)
         {
             mutex::scoped_lock sc_lk { _subchains_mutex };
             _subchains.add(std::move(sc));
             return _subchains.max_valid_point();
-        }
-
-        optional_point mark_subchain_valid(const uint64_t chunk_offset, const size_t num_valid_blocks)
-        {
-            mutex::scoped_lock sc_lk { _subchains_mutex };
-            return _subchains.report_valid_blocks(chunk_offset, num_valid_blocks);
         }
 
         uint64_t valid_end_offset() const
@@ -69,21 +56,10 @@ namespace turbo::cardano::ledger {
 
         subchain_list set_subchains(subchain_list &&new_sc)
         {
+            mutex::scoped_lock lk{ _subchains_mutex };
             auto orig_sc = std::move(_subchains);
             _subchains = std::move(new_sc);
             return orig_sc;
-        }
-
-        bool truncate_subchains(const uint64_t max_end_offset)
-        {
-            mutex::scoped_lock sc_lk { _subchains_mutex };
-            return _subchains.truncate(max_end_offset);
-        }
-
-        void merge_same_epoch_subchains()
-        {
-            mutex::scoped_lock sc_lk { _subchains_mutex };
-            _subchains.merge_same_epoch(_cfg);
         }
 
         const shelley_delegate_map &shelley_delegs() const
@@ -96,39 +72,7 @@ namespace turbo::cardano::ledger {
             return _state->shelley_delegs_schedule();
         }
 
-        void proposal_vote(const uint64_t slot, const param_update_vote &vote)
-        {
-            _state->proposal_vote(slot, vote);
-        }
-
-        void propose_update(const uint64_t slot, const param_update_proposal &prop)
-        {
-            _state->propose_update(slot, prop);
-        }
-
-        void register_pool(const pool_reg_cert &reg)
-        {
-            _state->register_pool(reg);
-        }
-
-        void vrf_process_updates(const std::vector<index::vrf::item> &updates)
-        {
-            _vrf_state->process_updates(updates);
-        }
-
-        void process_block(const uint64_t end_offset, const uint64_t era, const uint64_t slot, const uint64_t fees)
-        {
-            track_era(era, slot);
-            add_fees(fees);
-            _state->process_block(end_offset, slot);
-        }
-
-        void reserves(const uint64_t r)
-        {
-            _state->reserves(r);
-        }
-
-        void start_epoch(std::optional<uint64_t> new_epoch={});
+        update_undo_t start_epoch(std::optional<uint64_t> new_epoch={});
 
         // Accessors
 
@@ -182,11 +126,6 @@ namespace turbo::cardano::ledger {
             return _state->_future_pool_params;
         }
 
-        void add_fees(const uint64_t amount)
-        {
-            _state->add_fees(amount);
-        }
-
         uint64_t reserves() const
         {
             return _state->_reserves;
@@ -205,46 +144,6 @@ namespace turbo::cardano::ledger {
         const protocol_params &prev_params() const
         {
             return _state->_params_prev;
-        }
-
-        struct container_size_info {
-            size_t utxos = 0;
-            size_t accounts = 0;
-            size_t pointers = 0;
-            size_t snapshot_entries = 0;
-            size_t reward_entries = 0;
-            size_t delegation_entries = 0;
-            size_t pool_entries = 0;
-        };
-
-        container_size_info container_sizes() const
-        {
-            return {
-                .utxos=_state->_utxo.size(),
-                .accounts=_state->_accounts.size(),
-                .pointers=_state->_ptr_to_stake.size() + _state->_stake_pointers.size(),
-                .snapshot_entries=_state->_reward_pulsing_snapshot.size()
-                    + _state->_active_pool_dist.size()
-                    + _state->_mark.size()
-                    + _state->_set.size()
-                    + _state->_go.size(),
-                .reward_entries=_state->_instant_rewards_reserves.size()
-                    + _state->_instant_rewards_treasury.size()
-                    + _state->_potential_rewards.size()
-                    + _state->_nonmyopic.size()
-                    + _state->_nonmyopic_next.size(),
-                .delegation_entries=_state->_active_inv_delegs.size()
-                    + _state->_future_shelley_delegs.size()
-                    + _state->_shelley_delegs.size(),
-                .pool_entries=_state->_blocks_current.size()
-                    + _state->_blocks_before.size()
-                    + _state->_active_pool_params.size()
-                    + _state->_future_pool_params.size()
-                    + _state->_pools_retiring.size()
-                    + _state->_pool_deposits.size()
-                    + _state->_pool_vrf_key_hashes.size()
-                    + _state->_operating_stake_dist.size()
-            };
         }
 
         cardano::slot last_slot() const
@@ -306,6 +205,7 @@ namespace turbo::cardano::ledger {
         // non-serializable members:
         const cardano::config &_cfg;
         scheduler &_sched;
+        uint64_t _undo_tip = 0;
 
         mutable mutex::unique_lock::mutex_type _subchains_mutex alignas(mutex::alignment) {};
         subchain_list _subchains{};
@@ -314,6 +214,16 @@ namespace turbo::cardano::ledger {
         std::unique_ptr<shelley::state> _state;
         std::unique_ptr<shelley::vrf_state> _vrf_state;
 
+        void track_era(uint64_t era, uint64_t slot);
+        void _start_epoch(std::optional<uint64_t>);
+        struct undo_options_t {
+            bool boundary = false;
+            const std::vector<index::vrf::item> *vrf = nullptr;
+            uint64_t tick = 0;
+            bool complete_pulsers = false;
+        };
+        update_undo_t _apply(update_scope_t, const updates_t &, const std::function<void()> &, undo_options_t);
+        void _restore(undo_data_t &);
         void _deserialize_node_ledger_state(cbor::zero2::value &);
         point _deserialize_node_vrf_state(cbor::zero2::value &);
         void _serialize_node_state(cbor_encoder &ser, const point &tip, node_format) const;
@@ -321,26 +231,6 @@ namespace turbo::cardano::ledger {
         void _transition_ledger_era(uint64_t from_era, uint64_t to_era);
         void _transition_vrf_era(uint64_t from_era, uint64_t to_era);
         void _transition_era(uint64_t from_era, uint64_t to_era);
-
-        delegation_map_copy _filtered_delegs(const size_t idx) const
-        {
-            delegation_map_copy delegs {};
-            for (const auto &[stake_id, acc]: _state->_accounts) {
-                if (const auto &deleg = acc.deleg_copy(idx); deleg)
-                    delegs.emplace_back(stake_id, *deleg);
-            }
-            return delegs;
-        }
-
-        stake_distribution _filtered_stake_dist(const size_t idx) const
-        {
-            stake_distribution sd {};
-            for (const auto &[stake_id, acc]: _state->_accounts) {
-                if (const auto stake = acc.stake_copy(idx); stake > 0 && acc.deleg_copy(idx))
-                    sd.try_emplace(stake_id, stake);
-            }
-            return sd;
-        }
     };
 }
 

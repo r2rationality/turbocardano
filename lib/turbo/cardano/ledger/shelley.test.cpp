@@ -16,6 +16,15 @@ namespace {
     using namespace cardano;
     using namespace ledger;
 
+    update_undo_t apply_cert(state &st, uint64_t slot, auto cert)
+    {
+        updates_t changes{};
+        auto &event = changes.timed.emplace_back();
+        event.loc = { slot, 0, 0 };
+        event.update = std::move(cert);
+        return st.process_updates(update_scope_t::epoch, std::move(changes));
+    }
+
     struct snapshot_test_state: ledger::shelley::state {
         using state::state;
         using state::_prep_op_stake_dist;
@@ -161,7 +170,7 @@ suite cardano_ledger_shelley_suite = [] {
                 expect(early._accounts.begin()->second.reward > 0);
             }
         };
-        "zero-block epochs retain pool likelihoods and repair saved updates"_test = [] {
+        "zero-block epochs retain pool likelihoods across checkpoints"_test = [] {
             cardano::config cfg { cardano::config::get() };
             cfg.set_shelley_start_epoch(0);
             for (const uint64_t major: { 2, 8 }) {
@@ -179,25 +188,21 @@ suite cardano_ledger_shelley_suite = [] {
                 st.complete_pulsers();
                 expect_equal(st.computations, 1);
 
-                // Persist the precise old bug: completed rewards, missing likelihoods.
-                const auto expected = st._nonmyopic_next;
-                st._nonmyopic_next.clear();
                 const file::tmp path { "shelley-zero-block-rewards" };
                 zpp_encoder enc {};
                 st.to_zpp(enc);
                 enc.run(scheduler::get(), "encode-zero-block-rewards");
                 enc.save(path.path(), true);
-                st._nonmyopic_next = expected;
                 reward_test_state restored { cfg, major };
                 parallel_decoder dec { path.path() };
                 restored.from_zpp(dec);
                 dec.run(scheduler::get(), "decode-zero-block-rewards");
                 expect(restored._rewards_ready);
-                expect(restored._nonmyopic_next.empty());
+                expect(restored._nonmyopic_next == st._nonmyopic_next);
                 restored.complete_pulsers();
                 expect(restored == st);
                 restored.complete_pulsers();
-                expect_equal(restored.computations, 1);
+                expect_equal(restored.computations, 0);
             }
         };
         "an empty reward eligibility snapshot stays frozen"_test = [] {
@@ -253,7 +258,9 @@ suite cardano_ledger_shelley_suite = [] {
             expect_equal(432000 - 129600, st.max_epoch_slot());
         };
         "genesis delegation activation"_test = [] {
-            state st {};
+            cardano::config cfg{ cardano::config::get() };
+            cfg.set_shelley_start_epoch(0);
+            state st{ cfg, scheduler::get(), state::init_mode::empty };
             const auto genesis = st.shelley_delegs().begin()->first;
             const auto original = st.shelley_delegs().at(genesis);
             const auto delegate = pool_hash::from_hex(
@@ -261,47 +268,39 @@ suite cardano_ledger_shelley_suite = [] {
             const auto vrf = vrf_vkey::from_hex(
                 "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF");
             constexpr uint64_t cert_slot = 10;
-            const auto activation = cert_slot + cardano::config::get().shelley_stability_window;
+            const auto activation = cert_slot + cfg.shelley_stability_window;
 
-            st.process_cert(cert_t { genesis_deleg_cert { genesis, delegate, vrf } },
-                cert_loc_t { cert_slot, 0, 0 });
+            auto scheduled = apply_cert(st, cert_slot, genesis_deleg_cert{ genesis, delegate, vrf });
             expect_equal(original, st.shelley_delegs().at(genesis));
             expect_equal(original, st.shelley_delegs_schedule().at(activation - 1).at(genesis));
 
-            st.process_cert(cert_t { instant_reward_cert {} }, cert_loc_t { activation, 0, 0 });
+            auto activated = apply_cert(st, activation, instant_reward_cert{});
             expect_equal(shelley_delegate { delegate, vrf }, st.shelley_delegs().at(genesis));
             expect_equal(shelley_delegate { delegate, vrf },
                 st.shelley_delegs_schedule().at(activation).at(genesis));
 
             file::tmp snapshot { "shelley-genesis-delegation" };
             st.save_zpp(snapshot.path());
-            state restored { cardano::config::get(), scheduler::get(), state::init_mode::empty };
+            state restored{ cfg, scheduler::get(), state::init_mode::empty };
             restored.load_zpp(snapshot.path());
             expect(st.shelley_delegs_schedule() == restored.shelley_delegs_schedule());
+            restored.rollback(std::move(activated));
+            expect_equal(original, restored.shelley_delegs().at(genesis));
+            restored.rollback(std::move(scheduled));
+            (void)apply_cert(restored, activation, instant_reward_cert{});
+            expect_equal(original, restored.shelley_delegs().at(genesis));
         };
         "genesis delegation uniqueness"_test = [] {
             state st {};
             auto genesis = st.shelley_delegs().begin();
             const auto other = std::next(genesis);
             expect(throws([&] {
-                st.process_cert(cert_t { genesis_deleg_cert {
+                (void)apply_cert(st, 10, genesis_deleg_cert{
                     genesis->first, other->second.delegate, other->second.vrf
-                } }, cert_loc_t { 10, 0, 0 });
+                });
             }));
         };
-        /*"cbor load/save"_test = [&] {
-            state st {};
-            st.process_updates()
-            st.start_epoch(1U);
-            const point tip {{}, 22, 33, 0};
-            const auto ser = st.to_cbor(tip);
-            const auto res_bytes = ser.flat();
-            file::write(install_path("tmp/test-cardano-ledger-shelley/ledger-out.cbor"), res_bytes);
-            const auto act_bytes = file::read(install_path("data/shelley/ledger-0.cbor"));
-            expect_equal(res_bytes.size(), res_bytes.size());
-            const auto act_tip = st.deserialize_node(act_bytes);
-            expect_equal(tip, act_tip);
-        };*/
+
         "epoch_nonce default"_test = [] {
             const ledger::shelley::vrf_state vrf_state {};
             expect_equal(

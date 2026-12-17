@@ -26,7 +26,10 @@
                     throw error("retiring pool {} does not have a deposit record!");
                 const auto pool_deposit = pd_it->second;
                 _pool_deposits.erase(pd_it);
-                for (const auto &stake_id: _active_inv_delegs.at(pool_id))
+                const auto &delegators = _active_inv_delegs.at(pool_id);
+                if (_undo)
+                    _undo->retired_pools.try_emplace(pool_id, delegators.begin(), delegators.end());
+                for (const auto &stake_id: delegators)
                     _accounts.at(stake_id).deleg.reset();
                 _active_inv_delegs.erase(pool_id);
                 const stake_ident reward_stake_id = pool_info.params.reward_id;

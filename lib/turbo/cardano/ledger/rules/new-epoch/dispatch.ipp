@@ -6,7 +6,7 @@
 // Audit: Ledger.Conway.Specification.Epoch.
 // Included at namespace scope by lib/turbo/cardano/ledger/state.cpp.
 
-    void state::start_epoch(const std::optional<uint64_t> new_epoch)
+    void state::_start_epoch(const std::optional<uint64_t> new_epoch)
     {
         if (_cfg.initial_protocol_version.major >= 2 && _state->_epoch == 0 && !_state->_end_offset
                 && new_epoch.value_or(0) == 0 && _state->_params.protocol_ver == _cfg.initial_protocol_version)

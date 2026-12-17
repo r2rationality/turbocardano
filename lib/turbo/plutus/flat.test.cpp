@@ -52,6 +52,17 @@ suite turbo_plutus_flat_suite = [] {
                 }
             }
         };
+        "Flat Data constants reject indefinite maps and constructor pairs"_test = [] {
+            for (const auto hex: { "0100004c0104bf0001ff0001", "0100004c010381bfff0001", "0100004c0106d8669f0080ff0001" }) {
+                const auto bytes = uint8_vector::from_hex(hex);
+                for (const auto mode: { term_mode::generic, term_mode::optimized }) {
+                    allocator alloc{};
+                    expect(throws([&] {
+                        script invalid{ alloc, bytes, cardano::script_type::plutus_v3, 11, false, mode };
+                    })) << hex;
+                }
+            }
+        };
         "out-of-scope indices fail during Flat decoding"_test = [] {
             for (const auto hex: { "010000200001", "010000200201" }) {
                 const auto bytes = uint8_vector::from_hex(hex);

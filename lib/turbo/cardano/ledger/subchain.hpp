@@ -4,7 +4,6 @@
  * Copyright (c) 2024-2026 R2 Rationality OÜ (info at r2rationality dot com)
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
-#include <functional>
 #include <map>
 #include <turbo/cardano/common/types.hpp>
 #include <turbo/common/error.hpp>
@@ -100,29 +99,6 @@ namespace turbo::cardano::ledger {
             add(subchain { sc });
         }
 
-        bool truncate(const uint64_t max_end_offset)
-        {
-            bool changed = false;
-            for (auto it = begin(); it != end(); ) {
-                const auto sc_end_offset = it->second.end_offset();
-                if (it->second.offset >= max_end_offset || (sc_end_offset > max_end_offset && !it->second)) {
-                    it = erase(it);
-                    changed = true;
-                } else {
-                    ++it;
-                }
-            }
-            return changed;
-        }
-
-        iterator find(uint64_t offset)
-        {
-            auto it = lower_bound(offset);
-            if (it == end() || !(it->second.offset <= offset && it->first >= offset)) [[unlikely]]
-                throw error{"internal error: can't find a sub-chain for the blockchain offset {}", offset};
-            return it;
-        }
-
         uint64_t valid_size() const
         {
             if (!empty() && begin()->second && begin()->second.offset == 0) [[likely]]
@@ -151,46 +127,7 @@ namespace turbo::cardano::ledger {
             }
         }
 
-        void merge_same_epoch(const cardano::config &cfg)
-        {
-            for (auto it = begin(); it != end(); ) {
-                auto next_it = std::next(it);
-                while (next_it != end() && it->second.end_offset() == next_it->second.offset) {
-                    const auto first_block_slot = cardano::slot { it->second.first_block_slot, cfg };
-                    const auto last_block_slot = cardano::slot { it->second.last_block_slot, cfg };
-                    if (!it->second && first_block_slot.epoch() != last_block_slot.epoch()) [[unlikely]]
-                        throw error{"an unvalidated subchain at [{}:{})) has slots from different epochs: first slot: {} last_slot: {}",
-                            it->second.offset, it->second.end_offset(), first_block_slot, last_block_slot};
-                    const auto next_first_block_slot = cardano::slot { next_it->second.first_block_slot, cfg };
-                    const auto next_last_block_slot = cardano::slot { next_it->second.last_block_slot, cfg };
-                    if (!next_it->second && next_first_block_slot.epoch() != next_last_block_slot.epoch()) [[unlikely]]
-                        throw error{"an unvalidated subchain at [{}:{}) has slots from different epochs: first slot: {} last_slot: {}",
-                            next_it->second.offset, next_it->second.end_offset(), next_first_block_slot, next_last_block_slot};
-                    if (static_cast<bool>(it->second) != static_cast<bool>(next_it->second))
-                        break;
-                    if (last_block_slot.epoch() != next_first_block_slot.epoch())
-                        break;
-                    it->second.merge(next_it->second);
-                    next_it = erase(next_it);
-                }
-                _adjust_updated_subchain(it);
-                it = next_it;
-            }
-        }
-
-        optional_point report_valid_blocks(const uint64_t chunk_offset, const size_t num_valid_blocks)
-        {
-            auto sc_it = find(chunk_offset);
-            sc_it->second.valid_blocks += num_valid_blocks;
-            if (sc_it->second) {
-                merge_valid();
-                return max_valid_point();
-            }
-            return {};
-        }
     private:
-        std::function<void(const subchain &)> _take_snapshot {};
-
         void _adjust_updated_subchain(iterator it)
         {
             uint64_t last_offset = it->second.end_offset() - 1;

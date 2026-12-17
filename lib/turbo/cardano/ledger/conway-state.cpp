@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <turbo/cardano/ledger/conway.hpp>
+#include <turbo/cardano/ledger/undo.hpp>
 #include <turbo/cardano/ledger/conway/detail.hpp>
 #include <turbo/cardano/ledger/updates.hpp>
 

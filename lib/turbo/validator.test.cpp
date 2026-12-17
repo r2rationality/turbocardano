@@ -153,6 +153,7 @@ suite validator_suite = [] {
             cr.save_state();
             cardano::ledger::state expected { chain.cardano_cfg };
             cr.validator().load_snapshot(expected, *cr.validator().snapshots().rbegin());
+            expect(cr.validator().state() == expected);
             expect(throws([&] { cr.validation(validator::validation_mode::full); }));
             expect_equal(cr.tip(), optional_point { tip });
             expect(cr.validator().state() == expected);
@@ -207,6 +208,29 @@ suite validator_suite = [] {
             expect_equal(reloaded.num_blocks(), chain.blocks.size());
             expect_equal(reloaded.valid_end_offset(), offset);
         };
+        "undo pressure preserves the required window when the budget is too small"_test = [] {
+            const file::tmp_directory dir{ "validator-undo-budget" };
+            const auto chain = gen_chain({ .height=2 });
+            chunk_registry cr{ dir.path(), chunk_registry_settings_t{
+                .validate_vrf=false, .ccfg=chain.cardano_cfg, .validation=validator::validation_mode::none, .max_undo_bytes=1
+            } };
+            const auto append = [&](size_t i) {
+                cr.accept_anything_or_throw(cr.tip(), *chain.tip, [&] {
+                    cr.add_buffer(cr.num_bytes(), uint8_vector{ chain.blocks.at(i)->blk.raw() });
+                });
+            };
+            append(0);
+            const auto accepted = cr.tip();
+            const auto window = cr.validator().undo_window();
+            expect_equal(window.segments, 1);
+            expect(window.bytes > 1);
+            expect(throws([&] { append(1); }));
+            expect_equal(cr.tip(), accepted);
+            expect_equal(cr.valid_end_offset(), accepted->end_offset);
+            expect_equal(cr.validator().undo_window().bytes, window.bytes);
+            cr.truncate({});
+            expect_equal(cr.validator().undo_window().bytes, 0);
+        };
         "full, turbo and block imports produce the same state"_test = [] {
             const auto chain = gen_chain({ .height=3 });
             const file::tmp_directory baseline_dir { "validator-shared-baseline" };
@@ -234,15 +258,14 @@ suite validator_suite = [] {
                     }
                 });
                 expect_equal(cr.tip(), baseline.tip());
+                expect(cr.validator().state() == baseline.validator().state());
                 if (mode == validator::validation_mode::turbo) {
                     baseline.save_state();
                     cardano::ledger::state expected { chain.cardano_cfg, scheduler::get(), cardano::ledger::state::init_mode::empty };
                     baseline.validator().load_snapshot(expected, *baseline.validator().snapshots().rbegin());
                     expect(cr.validator().state() == expected);
                     expect_equal(cr.validator().snapshots().rbegin()->end_offset, cr.num_bytes());
-                    expect(cr.validator().snapshots().at_offset(start_offset) != nullptr);
-                } else {
-                    expect(cr.validator().state() == baseline.validator().state());
+                    expect_equal(cr.validator().snapshots().size(), 1);
                 }
             }
             const file::tmp_directory dir { "validator-shared-blocks" };
@@ -301,8 +324,7 @@ suite validator_suite = [] {
                     expect_equal(cr.valid_end_offset(), offset);
                     expect(fatal(!cr.validator().snapshots().empty()));
                     expect_equal(cr.validator().snapshots().rbegin()->end_offset, offset);
-                    if (start_offset)
-                        expect(cr.validator().snapshots().at_offset(start_offset) != nullptr);
+                    expect_equal(cr.validator().snapshots().size(), 1);
                 }
             }
             chunk_registry reloaded { dir.path(), settings };
@@ -420,10 +442,11 @@ suite validator_suite = [] {
                     baseline.accept_anything_or_throw({}, *expected, [&] {
                         baseline.add_buffer(0, uint8_vector { static_cast<buffer>(chain.data).subbuf(0, expected->end_offset) });
                     });
-                    // The legacy mock uses PV0 with Babbage blocks; compare checkpoint states consistently.
                     baseline.save_state();
-                    const auto *snap = baseline.validator().snapshots().at_offset(expected->end_offset);
-                    expect(fatal(snap != nullptr));
+                    const auto snapshots = baseline.validator().snapshots();
+                    expect(fatal(snapshots.size() == 1));
+                    const auto *snap = &snapshots.front();
+                    expect_equal(snap->end_offset, expected->end_offset);
                     baseline.validator().load_snapshot(expected_state, *snap);
                 }
                 block_producer block { sk, seed, vrf03_create_sk_from_seed(seed) };
@@ -483,8 +506,10 @@ suite validator_suite = [] {
                     expect_equal(cr.valid_end_offset(), expected ? expected->end_offset : 0);
                     expect(!cr.tx());
                     if (expected) {
-                        const auto *snap = cr.validator().snapshots().at_offset(expected->end_offset);
-                        expect(fatal(snap != nullptr));
+                        const auto snapshots = cr.validator().snapshots();
+                        expect(fatal(snapshots.size() == 1));
+                        const auto *snap = &snapshots.front();
+                        expect_equal(snap->end_offset, expected->end_offset);
                         expect(snap->full_validation);
                         cardano::ledger::state actual_state { chain.cardano_cfg, scheduler::get(), cardano::ledger::state::init_mode::empty };
                         cr.validator().load_snapshot(actual_state, *snap);
@@ -836,7 +861,7 @@ suite validator_suite = [] {
             expect(!policy::due(102, 102, 97, 2, 20min, true));
             expect(policy::due(100, 103, 90, 2, 10min, true));
         };
-        "two forward snapshots preserve a rollback anchor"_test = [] {
+        "one checkpoint retains the security window across restart"_test = [] {
             const auto initial = gen_chain({ .height=0 });
             auto genesis = initial.cfg.at("shelley-genesis").json();
             genesis["securityParam"] = 2;
@@ -871,42 +896,48 @@ suite validator_suite = [] {
                         expect(fatal(!points.empty()));
                         const auto latest = height / 3 * 3;
                         expect_equal(points.front(), tips.at(latest));
-                        expect_equal(points.size(), latest ? 2 : 1);
-                        if (latest)
-                            expect_equal(points.back(), tips.at(latest - 3));
+                        expect_equal(points.size(), 1);
                     }
                     cr.save_state();
                     const auto points = snapshot_points(cr);
-                    expect(fatal(points.size() == 2));
+                    expect(fatal(points.size() == 1));
                     expect_equal(points.front(), tips.at(8));
-                    expect_equal(points.back(), tips.at(3));
                     cr.save_state();
                     expect_equal(snapshot_points(cr), points);
                     size_t files = 0;
                     for (const auto &entry: std::filesystem::directory_iterator(dir.path() + "/validate"))
                         if (entry.path().filename().string().starts_with("ledger-") && entry.path().extension() == ".bin")
                             ++files;
-                    expect_equal(files, 2);
-                    cr.truncate(tips.at(7));
-                    expect_equal(cr.tip(), cardano::optional_point { tips.at(7) });
-                    expect_equal(cr.validator().state().end_offset(), tips.at(7).end_offset);
+                    expect_equal(files, 1);
+                }
+                {
+                    chunk_registry reopened{ dir.path(), registry_settings };
+                    expect_equal(reopened.tip(), cardano::optional_point{ tips.at(8) });
+                    const auto window = reopened.validator().undo_window();
+                    expect_equal(window.begin_offset, tips.at(6).end_offset);
+                    expect_equal(window.segments, 2);
+                    reopened.truncate(tips.at(6));
+                    expect_equal(reopened.tip(), cardano::optional_point{ tips.at(6) });
+                    expect_equal(reopened.validator().state().end_offset(), tips.at(6).end_offset);
                 }
                 chunk_registry restored { dir.path(), registry_settings };
-                expect_equal(restored.tip(), cardano::optional_point { tips.at(7) });
+                expect_equal(restored.tip(), cardano::optional_point{ tips.at(6) });
+                const auto window = restored.validator().undo_window();
+                expect(window.segments > 0);
+                expect(window.begin_offset <= tips.at(4).end_offset);
                 restored.save_state();
                 const auto points = snapshot_points(restored);
-                expect(fatal(points.size() == 2));
-                expect_equal(points.front(), tips.at(7));
-                expect_equal(points.back(), tips.at(3));
+                expect(fatal(points.size() == 1));
+                expect_equal(points.front(), tips.at(6));
                 for (const auto &point: points) {
                     cardano::ledger::state saved { cfg, scheduler::get(), cardano::ledger::state::init_mode::empty };
-                    restored.validator().load_snapshot(saved, *restored.validator().snapshots().at_offset(point.end_offset));
+                    restored.validator().load_snapshot(saved, restored.validator().snapshots().front());
                     expect_equal(saved.end_offset(), point.end_offset);
                     expect_equal(saved.valid_end_offset(), point.end_offset);
                 }
             }
         };
-        "catch-up captures an anchor before the security window"_test = [] {
+        "catch-up publishes only the final validated checkpoint"_test = [] {
             const auto initial = gen_chain({ .height=0 });
             auto genesis = initial.cfg.at("shelley-genesis").json();
             genesis["securityParam"] = 2;
@@ -917,11 +948,7 @@ suite validator_suite = [] {
             chunk_registry cr { dir.path(), chunk_registry_settings_t { .validate_vrf=false, .ccfg=chain.cardano_cfg } };
             progress_point target { *chain.tip };
             target.final_snapshot = true;
-            cr.before_commit([&] {
-                const auto points = snapshot_points(cr);
-                expect(fatal(points.size() == 1));
-                expect_equal(points.front().height, chain.tip->height - cr.config().shelley_security_param - 1);
-            });
+            cr.before_commit([&] { expect(cr.validator().snapshots().empty()); });
             cr.accept_anything_or_throw({}, target, [&] {
                 size_t offset = 0;
                 for (const auto &block: chain.blocks) {
@@ -932,14 +959,13 @@ suite validator_suite = [] {
             });
             cr.before_commit({});
             const auto points = snapshot_points(cr);
-            expect(fatal(points.size() == 2));
+            expect(fatal(points.size() == 1));
             expect_equal(points.front(), *cr.tip());
-            expect_equal(points.back().height, cr.tip()->height - cr.config().shelley_security_param - 1);
             std::map<std::filesystem::path, std::filesystem::file_time_type> snapshots;
             for (const auto &entry: std::filesystem::directory_iterator(dir.path() + "/validate"))
                 if (entry.path().extension() == ".bin")
                     snapshots.emplace(entry.path(), entry.last_write_time());
-            expect_equal(snapshots.size(), 2);
+            expect_equal(snapshots.size(), 1);
             cr.save_state();
             for (const auto &[path, modified]: snapshots)
                 expect(std::filesystem::exists(path) && std::filesystem::last_write_time(path) == modified);
@@ -992,7 +1018,7 @@ suite validator_suite = [] {
                         revalidate();
                         expect_equal(commits, 3);
                         expect_equal(cr.tip(), target);
-                        expect_equal(snapshot_points(cr).size(), 2);
+                        expect_equal(snapshot_points(cr).size(), 1);
                         expect(!std::filesystem::exists(source));
                     }
                     cr.before_commit({});
@@ -1143,7 +1169,7 @@ suite validator_suite = [] {
             for (const std::string_view damage: { "index ahead", "index behind", "missing index metadata",
                     "malformed index metadata", "invalid index entry", "missing ledger metadata",
                     "malformed ledger metadata", "invalid ledger entry", "missing latest snapshot",
-                    "corrupt latest snapshot", "wrong snapshot branch", "legacy snapshot metadata" }) {
+                    "corrupt latest snapshot", "corrupt undo", "wrong snapshot branch", "legacy snapshot metadata" }) {
                 const auto &[source, expected_transactions] = damage == "index ahead" ? ahead_baseline : saved_baseline;
                 const auto dir = test_directory("validator-case");
                 std::filesystem::copy(source, dir.path(), std::filesystem::copy_options::recursive);
@@ -1170,6 +1196,15 @@ suite validator_suite = [] {
                 } else if (damage == "invalid ledger entry") {
                     ledger_state.back() = json::object {};
                     json::save_pretty(ledger_path, ledger_state);
+                } else if (damage == "corrupt undo") {
+                    const auto offset = json::value_to<uint64_t>(ledger_state.back().at("endOffset"));
+                    const auto path = dir.path() + fmt::format("/validate/ledger-{:013}.bin", offset);
+                    cardano::ledger::state ledger{ chain.cardano_cfg, sched, cardano::ledger::state::init_mode::empty };
+                    uint8_vector history{};
+                    ledger.load_zpp(path, [&](buffer bytes) { history.assign(bytes.begin(), bytes.end()); });
+                    expect(fatal(!history.empty()));
+                    history.back() ^= 1;
+                    ledger.save_zpp(path, [&] { return std::move(history); });
                 } else if (damage == "missing latest snapshot" || damage == "corrupt latest snapshot") {
                     const auto offset = json::value_to<uint64_t>(ledger_state.back().at("endOffset"));
                     const auto path = dir.path() + fmt::format("/validate/ledger-{:013}.bin", offset);
@@ -1189,8 +1224,7 @@ suite validator_suite = [] {
                     chunk_registry recovered { dir.path(), settings };
                     expect_equal(recovered.tip(), chain.tip, damage);
                     expect_equal(recovered.valid_end_offset(), chain.data.size(), damage);
-                    // gen_chain emits Babbage blocks without protocol upgrades. Snapshot loading
-                    // selects the era-specific state class, so compare two loaded snapshots.
+                    expect(recovered.validator().state() == expected_ledger) << damage;
                     cardano::ledger::state saved { chain.cardano_cfg, sched, cardano::ledger::state::init_mode::empty };
                     expect(fatal(!recovered.validator().snapshots().empty()));
                     recovered.validator().load_snapshot(saved, *recovered.validator().snapshots().rbegin());
@@ -1207,7 +1241,7 @@ suite validator_suite = [] {
                 expect(transactions(reopened) == expected_transactions) << damage;
             }
         };
-        "failed snapshot metadata publication preserves the previous snapshots"_test = [] {
+        "failed checkpoint publication preserves the previous snapshot"_test = [] {
             const auto chain = gen_chain({ .height=3 });
             const file::tmp_directory dir { "validator-snapshot-publication" };
             file_remover remover;
@@ -1221,17 +1255,18 @@ suite validator_suite = [] {
                     if (i < 2)
                         cr.save_state();
                 }
-                const auto previous = cr.validator().snapshots();
-                expect_equal(previous.size(), 2);
+                expect(fatal(cr.validator().snapshots().size() == 1));
+                const auto previous = cr.validator().snapshots().front();
                 const auto metadata = dir.path() + "/validate/state.json";
                 const auto original = file::read(metadata);
                 // The snapshot binary can publish, but its metadata write must fail.
                 std::filesystem::create_directory(metadata + ".tmp");
                 expect(throws([&] { cr.save_state(); }));
-                expect(cr.validator().snapshots() == previous);
+                expect(fatal(cr.validator().snapshots().size() == 1));
+                expect(cr.validator().snapshots().front() == previous);
                 expect(file::read(metadata) == original);
                 remover.remove();
-                for (const auto &snap: previous) {
+                for (const auto &snap: cr.validator().snapshots()) {
                     cardano::ledger::state saved { chain.cardano_cfg, scheduler::get(), cardano::ledger::state::init_mode::empty };
                     cr.validator().load_snapshot(saved, snap);
                     expect_equal(saved.end_offset(), snap.end_offset);
@@ -1244,53 +1279,6 @@ suite validator_suite = [] {
             expect_equal(reopened.tip(), chain.tip);
             expect_equal(reopened.valid_end_offset(), chain.data.size());
         };
-        "export selects the newest immutable supported snapshot"_test = [] {
-            const auto make_snapshot = [](const uint64_t epoch, const uint64_t offset) {
-                return validator::snapshot { epoch, offset, epoch * 100, true };
-            };
-            auto oldest = make_snapshot(8, 100);
-            const auto rollback = make_snapshot(9, 200);
-            const auto newest = make_snapshot(10, 300);
-            const cardano::optional_point immutable_tip { cardano::point { {}, 1000, 100, 300 } };
-            validator::snapshot_set snapshots;
-            expect(!snapshots.best_exportable(immutable_tip));
-            for (const auto &snap: { oldest, rollback, newest })
-                snapshots.emplace(validator::snapshot::from_json(snap.to_json()));
-            expect(snapshots.best_exportable(immutable_tip) == snapshots.at_offset(newest.end_offset));
-            expect(snapshots.best_exportable(immutable_tip, true) == snapshots.at_offset(newest.end_offset));
-            auto wrong_slot = immutable_tip;
-            ++wrong_slot->slot;
-            expect(!snapshots.best_exportable(wrong_slot, true));
-            expect(!snapshots.best_exportable({}));
-            auto before_export = immutable_tip;
-            before_export->end_offset = oldest.end_offset - 1;
-            expect(!snapshots.best_exportable(before_export));
-            before_export->end_offset = oldest.end_offset;
-            expect(snapshots.best_exportable(before_export) == snapshots.at_offset(oldest.end_offset));
-            before_export->slot = oldest.last_slot;
-            // Later saved states must not hide an exact historical export.
-            expect(snapshots.best_exportable(before_export, true) == snapshots.at_offset(oldest.end_offset));
-            auto wrong_offset = before_export;
-            ++wrong_offset->end_offset;
-            expect(!snapshots.best_exportable(wrong_offset, true));
-
-            snapshots.erase(newest);
-            expect(snapshots.best_exportable(immutable_tip) == snapshots.at_offset(rollback.end_offset));
-            expect(!snapshots.best_exportable(immutable_tip, true));
-            snapshots.erase(oldest);
-            oldest.exportable = false;
-            snapshots.emplace(oldest);
-            expect(snapshots.best_exportable(immutable_tip) == snapshots.at_offset(rollback.end_offset));
-            snapshots.erase(rollback);
-            expect(!snapshots.best_exportable(immutable_tip));
-
-            snapshots.clear();
-            for (const auto &snap: { make_snapshot(8, 100),
-                    make_snapshot(9, 200) })
-                snapshots.emplace(snap);
-            expect(snapshots.best_exportable(immutable_tip) == snapshots.at_offset(200));
-            expect(snapshots.best_exportable(before_export) == snapshots.at_offset(100));
-        };
         "snapshot provenance"_test = [] {
             const validator::snapshot original {
                 7, 1234, 567, true, std::optional<uint64_t> { 6 }, 1000,
@@ -1302,21 +1290,18 @@ suite validator_suite = [] {
             expect_equal(fully_validated, validator::snapshot::from_json(fully_validated.to_json()));
             auto unclassified = fully_validated.to_json();
             unclassified.erase("fullValidation");
-            expect(!validator::snapshot::from_json(unclassified).full_validation);
+            expect(throws([&] { validator::snapshot::from_json(unclassified); }));
             const validator::snapshot without_core {
                 7, 1234, 567, true, std::nullopt, 0, validator::snapshot_format_version
             };
             expect_equal(without_core, validator::snapshot::from_json(without_core.to_json()));
-            auto legacy = original.to_json();
-            legacy["role"] = "epoch-end";
-            expect_equal(original, validator::snapshot::from_json(legacy));
             auto identified = original;
             identified.block_hash = cardano::block_hash::from_hex(
                 "1111111111111111111111111111111111111111111111111111111111111111");
             expect_equal(identified, validator::snapshot::from_json(identified.to_json()));
             auto without_hash = identified.to_json();
             without_hash.erase("blockHash");
-            expect_equal(original, validator::snapshot::from_json(without_hash));
+            expect(throws([&] { validator::snapshot::from_json(without_hash); }));
             validator::snapshot zero { 0, 0, 0, false };
             zero.block_hash = *identified.block_hash;
             expect(!zero.matches({}));

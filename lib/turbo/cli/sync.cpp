@@ -26,6 +26,7 @@ namespace turbo::cli::sync_p2p {
             cmd.opts.emplace("max-inflight-mib", fmt::format(
                 "maximum estimated memory for queued and active sync chunks; defaults to {} MiB per scheduler worker",
                 storage::chunk_work_policy_t::bytes_per_worker >> 20));
+            cmd.opts.emplace("max-undo-mib", "memory budget for ledger undo, including the security window, in MiB");
             cmd.opts.emplace("version-min", "a minimum Cardano protocol version to request");
             cmd.opts.emplace("version-max", "a maximum Cardano protocol version to request");
         }
@@ -44,21 +45,26 @@ namespace turbo::cli::sync_p2p {
                 versions.min = std::stoull(*opt_it->second);
             if (const auto opt_it = opts.find("version-max"); opt_it != opts.end() && opt_it->second)
                 versions.max = std::stoull(*opt_it->second);
-            auto max_inflight_bytes = sync::p2p::syncer::auto_max_inflight_bytes;
-            if (const auto opt_it = opts.find("max-inflight-mib"); opt_it != opts.end() && opt_it->second) {
-                const auto max_inflight_mib = std::stoull(*opt_it->second);
-                if (!max_inflight_mib || max_inflight_mib > (std::numeric_limits<size_t>::max() >> 20U)) [[unlikely]]
-                    throw error{"invalid max-inflight-mib value: {}", max_inflight_mib};
-                max_inflight_bytes = static_cast<size_t>(max_inflight_mib) << 20U;
-            }
+            const auto budget = [&](const std::string &name) {
+                size_t bytes = 0;
+                if (const auto it = opts.find(name); it != opts.end() && it->second) {
+                    const auto mib = std::stoull(*it->second);
+                    if (!mib || mib > (std::numeric_limits<size_t>::max() >> 20U)) [[unlikely]]
+                        throw error{"invalid {} value: {}", name, mib};
+                    bytes = static_cast<size_t>(mib) << 20U;
+                }
+                return bytes;
+            };
             if (const auto opt_it = opts.find("peer-host"); opt_it != opts.end() && opt_it->second)
                 addr.emplace(*opt_it->second, *opts.at("peer-port"));
             if (max_slot)
                 logger::info("max_slot: {}", slot{*max_slot, cardano::config::get()});
             if (addr)
                 logger::info("addr: {}", *addr);
-            chunk_registry cr { data_dir, chunk_registry_settings_t { .validate_vrf=!opts.contains("no-vrf-validation") } };
-            sync::p2p::syncer syncer{cr, max_inflight_bytes};
+            chunk_registry cr{ data_dir, chunk_registry_settings_t{
+                .validate_vrf=!opts.contains("no-vrf-validation"), .max_undo_bytes=budget("max-undo-mib")
+            }};
+            sync::p2p::syncer syncer{cr, budget("max-inflight-mib")};
             const auto peer = syncer.find_peer(addr, versions);
             syncer.sync(peer, max_slot, sync::validation_mode_from_text(opts.at("validation").value()));
         }

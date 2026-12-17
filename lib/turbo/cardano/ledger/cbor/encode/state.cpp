@@ -4,6 +4,7 @@
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
 #include <turbo/cardano/ledger/state.hpp>
+#include <turbo/common/scope-exit.hpp>
 #include <turbo/common/timer.hpp>
 
 namespace turbo::cardano::ledger {
@@ -64,7 +65,8 @@ namespace turbo::cardano::ledger {
     {
         if (format == node_format::v11_1_3 && (_eras.size() < 2 || _eras.size() > 7))
             throw error("Node 11.1.3 export supports Shelley through Conway only");
-        _state->complete_pulsers();
+        auto completion = _apply(update_scope_t::epoch, {}, [&] { _state->complete_pulsers(); }, { .complete_pulsers=true });
+        scope_exit restore{ [&] { rollback(std::move(completion)); } };
         timer t { "serialize the state into the Cardano Node format", logger::level::info };
         cbor_encoder ser { [&] { return era_encoder { era_from_number(_eras.size()) }; } };
         ser.add([](auto enc) {

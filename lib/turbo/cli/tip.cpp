@@ -13,8 +13,9 @@ namespace turbo::cli::tip {
         void configure(config &cmd) const override
         {
             cmd.name = "tip";
-            cmd.desc = "show the the last validated block and perform maintenance if necessary";
+            cmd.desc = "show the last validated block and perform maintenance if necessary";
             cmd.args.expect({ "<data-dir>" });
+            cmd.opts.emplace("recover-to", "recover unregistered chunks up to a known block hash");
             common::add_opts(cmd);
         }
 
@@ -22,7 +23,13 @@ namespace turbo::cli::tip {
         {
             const auto &data_dir = args.at(0);
             const auto mode = common::cr_mode(opts);
-            const chunk_registry cr { data_dir, chunk_registry_settings_t { .mode=mode } };
+            chunk_registry_settings_t settings{ .mode=mode };
+            if (const auto it = opts.find("recover-to"); it != opts.end()) {
+                if (!it->second) [[unlikely]]
+                    throw error("--recover-to requires a block hash");
+                settings.recover_to = cardano::block_hash::from_hex(*it->second);
+            }
+            const chunk_registry cr{ data_dir, std::move(settings) };
             const auto tip = cr.tip();
             logger::info("the local tip: {}", tip);
             if (mode == chunk_registry::mode::validate) {

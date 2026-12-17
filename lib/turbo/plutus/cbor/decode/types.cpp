@@ -17,7 +17,7 @@ namespace turbo::plutus {
         template<bool materialize>
         using list_result = std::conditional_t<materialize, data::list_type, validation_result>;
 
-        template<bool materialize>
+        template<bool materialize, bool flat_constant=false>
         decode_result<materialize> decode_data(allocator *, cbor::zero2::value &);
 
         static constexpr size_t bounded_bytes_chunk_size = 64;
@@ -48,7 +48,7 @@ namespace turbo::plutus {
             });
         }
 
-        template<bool materialize>
+        template<bool materialize, bool flat_constant=false>
         list_result<materialize> decode_list(allocator *alloc, cbor::zero2::value &v)
         {
             if constexpr (materialize) {
@@ -57,7 +57,7 @@ namespace turbo::plutus {
                     result.reserve(v.special_uint());
                 auto &it = v.array();
                 while (!it.done()) {
-                    auto item = decode_data<true>(alloc, it.read());
+                    auto item = decode_data<true, flat_constant>(alloc, it.read());
                     result.emplace_back(std::move(item));
                 }
                 return result;
@@ -99,7 +99,7 @@ namespace turbo::plutus {
             return index;
         }
 
-        template<bool materialize>
+        template<bool materialize, bool flat_constant>
         decode_result<materialize> decode_data(allocator *alloc, cbor::zero2::value &v)
         {
             switch (const auto typ = v.type(); typ) {
@@ -132,7 +132,7 @@ namespace turbo::plutus {
                                 id -= 121;
                                 auto &fields_value = tag.read();
                                 if constexpr (materialize) {
-                                    auto fields = decode_list<true>(alloc, fields_value);
+                                    auto fields = decode_list<true, flat_constant>(alloc, fields_value);
                                     bint_type constructor { *alloc, id };
                                     data_constr value { *alloc, constructor, std::move(fields) };
                                     return { *alloc, std::move(value) };
@@ -145,7 +145,7 @@ namespace turbo::plutus {
                                 id -= 1280 - 7;
                                 auto &fields_value = tag.read();
                                 if constexpr (materialize) {
-                                    auto fields = decode_list<true>(alloc, fields_value);
+                                    auto fields = decode_list<true, flat_constant>(alloc, fields_value);
                                     bint_type constructor { *alloc, id };
                                     data_constr value { *alloc, constructor, std::move(fields) };
                                     return { *alloc, std::move(value) };
@@ -156,18 +156,18 @@ namespace turbo::plutus {
                             }
                             if (id == 102) {
                                 auto &value = tag.read();
-                                auto &it = value.array_sized();
-                                if (value.special_uint() != 2) [[unlikely]]
+                                auto &it = flat_constant ? value.array_sized() : value.array();
+                                if (!value.indefinite() && value.special_uint() != 2) [[unlikely]]
                                     throw error("Plutus constructor tag 102 requires a pair");
                                 id = decode_constructor_index(it.read());
-                                auto &fields_value = it.read();
+                                auto fields = decode_list<materialize, flat_constant>(alloc, it.read());
+                                if (!it.done()) [[unlikely]]
+                                    throw error("Plutus constructor tag 102 has trailing elements");
                                 if constexpr (materialize) {
-                                    auto fields = decode_list<true>(alloc, fields_value);
-                                    bint_type constructor { *alloc, id };
-                                    data_constr result { *alloc, constructor, std::move(fields) };
+                                    bint_type constructor{ *alloc, id };
+                                    data_constr result{ *alloc, constructor, std::move(fields) };
                                     return { *alloc, std::move(result) };
                                 } else {
-                                    static_cast<void>(decode_list<false>(nullptr, fields_value));
                                     return {};
                                 }
                             }
@@ -177,7 +177,7 @@ namespace turbo::plutus {
                 }
                 case cbor::major_type::array: {
                     if constexpr (materialize) {
-                        auto items = decode_list<true>(alloc, v);
+                        auto items = decode_list<true, flat_constant>(alloc, v);
                         return { *alloc, std::move(items) };
                     } else {
                         static_cast<void>(decode_list<false>(nullptr, v));
@@ -185,17 +185,18 @@ namespace turbo::plutus {
                     }
                 }
                 case cbor::major_type::map: {
-                    if (v.indefinite()) [[unlikely]]
-                        throw error("Plutus Data requires a definite-length map");
+                    if (flat_constant && v.indefinite()) [[unlikely]]
+                        throw error("Flat Data constants require definite-length maps");
                     if constexpr (materialize) {
-                        data::map_type result { *alloc };
-                        result.reserve(v.special_uint());
+                        data::map_type result{ *alloc };
+                        if (!v.indefinite()) [[likely]]
+                            result.reserve(v.special_uint());
                         auto &it = v.map();
                         while (!it.done()) {
                             auto &key_value = it.read_key();
-                            auto key = decode_data<true>(alloc, key_value);
+                            auto key = decode_data<true, flat_constant>(alloc, key_value);
                             auto &mapped_value = it.read_val(std::move(key_value));
-                            auto mapped = decode_data<true>(alloc, mapped_value);
+                            auto mapped = decode_data<true, flat_constant>(alloc, mapped_value);
                             result.emplace_back(*alloc, std::move(key), std::move(mapped));
                         }
                         return { *alloc, std::move(result) };
@@ -237,6 +238,11 @@ namespace turbo::plutus {
                 [[unlikely]] default: throw error{"unsupported CBOR type {}!", typ};
             }
         }
+    }
+
+    data data::from_flat_constant(allocator &alloc, cbor::zero2::value &v)
+    {
+        return decode_data<true, true>(&alloc, v);
     }
 
     data data::from_cbor(allocator &alloc, cbor::zero2::value &v)

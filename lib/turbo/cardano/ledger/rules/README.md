@@ -3,6 +3,42 @@
 This directory owns ledger predicates and effects, including inherited rules and
 batched implementations.
 
+## Ledger update undo
+
+Pass one complete block, logical chunk or epoch of indexed changes to
+[`process_updates`](ledger/dispatch.ipp). Each call returns one move-only record.
+For example, after `start_epoch` the caller can submit all chunks in one request.
+
+```cpp
+auto undo = st.process_updates(update_scope_t::epoch, std::move(updates));
+if (!valid)
+    st.rollback(std::move(undo));
+```
+
+Keep records in application order and roll them back newest first. Epoch
+transitions and VRF updates also return undo records. The validator groups
+them with the ledger changes for the same chain segment. It keeps compressed
+records in memory through the last contiguous validated point and the security
+window. The latest validated checkpoint includes the security window. A target
+inside a segment requires reapplying the retained prefix of that segment.
+A deeper rollback replays stored blocks from genesis. A shortened branch can
+also require this replay to replenish the window before saving a checkpoint.
+
+`sync --max-undo-mib` sets the budget for retained compressed segments. The
+default is 64 MiB per scheduler worker with a minimum of 1 GiB. Validation
+pauses admission while earlier proofs finish. As with download admission, one
+segment can exceed the budget alone. If the required window still exceeds the
+budget across multiple segments, the import fails and preserves the previous
+chain. Temporary encoding buffers are separate from this budget.
+
+Each nonempty partition in `undo.utxos()` stores sorted keys in `del` and sorted
+key/value pairs in `add`. A disk store can apply both lists without reading the current values.
+Capture takes ownership of spent values during forward processing. For multiple
+chunks, a merge uses one cursor per chunk per active worker so intermediate
+outputs cancel inside the request. The [benchmark](../undo.bench.cpp) reports
+median application time and the capacity of the retained UTXO buffers. The byte
+count excludes other ledger changes and allocator overhead.
+
 ## Conway conformance
 
 The [dataset command](../../../cli/test-ledger-dataset.cpp) writes one actual

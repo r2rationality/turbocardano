@@ -6,6 +6,10 @@
 
 #include <turbo/chunk-registry.hpp>
 
+namespace turbo::cardano::ledger {
+    struct update_undo_t;
+}
+
 namespace turbo::txwit {
     enum class witness_type { all, vkey, script, none };
     enum class validation_mode { block, transaction };
@@ -18,6 +22,8 @@ namespace turbo::txwit {
             const error_handler_func &on_error=[](const std::string &what) { throw error(what); });
         ~processor();
         uint64_t end_offset() const;
+        using undo_sink_t = std::function<void(cardano::ledger::update_undo_t &&)>;
+        void on_undo(undo_sink_t);
         void reset();
         void cache(const cardano::block_hash &, buffer);
         // The block supplies transaction bytes and slots; no block accounting or ticks are applied.

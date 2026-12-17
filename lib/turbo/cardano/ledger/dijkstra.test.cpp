@@ -109,8 +109,9 @@ suite cardano_ledger_dijkstra_suite = [] {
             ledger::shelley::vrf_state vrf { cfg };
             const file::tmp snapshot { "dijkstra-first-epoch" };
             ledger::zpp_encoder enc {};
-            enc.add([](auto) { return turbo::zpp::serialize(ledger::subchain_list {}); });
+            enc.add([](auto) { return turbo::zpp::serialize(std::tuple{ ledger::subchain_list{}, uint64_t{ 0 } }); });
             enc.add([](auto) { return turbo::zpp::serialize(ledger::era_list(7, 0)); });
+            enc.add([](auto) { return uint8_vector{}; });
             source.to_zpp(enc);
             vrf.to_zpp(enc);
             enc.run(scheduler::get(), "encode-dijkstra-first-epoch");
@@ -118,6 +119,12 @@ suite cardano_ledger_dijkstra_suite = [] {
 
             ledger::state state { cfg };
             state.load_zpp(snapshot.path());
+            const auto undo = state.start_epoch(1);
+            expect_equal(state.params().protocol_ver.major, 12);
+            state.rollback(ledger::update_undo_t::decode(undo.encode()));
+            expect_equal(state.epoch(), 0);
+            expect_equal(state.params().protocol_ver.major, 11);
+            expect_equal(state.eras().size(), 7);
             state.start_epoch(1);
             expect_equal(state.params().protocol_ver.major, 12);
             expect_equal(state.eras().size(), 8);

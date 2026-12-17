@@ -591,6 +591,7 @@ namespace turbo::plutus {
 
         static data from_cbor(allocator &alloc, buffer);
         static data from_cbor(allocator &alloc, cbor::zero2::value &);
+        static data from_flat_constant(allocator &alloc, cbor::zero2::value &);
         static void validate_cbor(cbor::zero2::value &);
         static void validate_cbor(buffer);
         static data bstr(allocator &alloc, const bstr_type &);

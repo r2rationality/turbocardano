@@ -6,11 +6,15 @@
 
 namespace turbo::cli::ledger_dataset {
     struct case_state: cw::state {
-        case_state(): cw::state { cardano::config::get(), partitions, ledger::shelley::state_init_mode::empty } {}
+        case_state(): cw::state{ cardano::config::get(), test_partitions(), ledger::shelley::state_init_mode::empty } {}
 
     private:
         // Cases run in parallel. Each case executes its partition barriers inline.
-        static inline thread_local scheduler partitions { 1 };
+        static scheduler &test_partitions()
+        {
+            static thread_local scheduler sched{ 1 };
+            return sched;
+        }
     };
 
     struct cert_state: case_state {

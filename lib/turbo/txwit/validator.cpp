@@ -256,6 +256,8 @@ namespace turbo::txwit {
         {
         }
 
+        void on_undo(undo_sink_t sink) { _cfg.on_undo = std::move(sink); }
+
         void reset()
         {
             mutex::scoped_lock lk { _cache_mutex };
@@ -309,7 +311,7 @@ namespace turbo::txwit {
                         || _cr.make_slot(batches.back().front()->first_slot).epoch() != _cr.make_slot(chunk->first_slot).epoch()) {
                     batches.emplace_back();
                 }
-                batches.back().push_back(chunk);
+                batches.back().emplace_back(chunk);
             }
             if (batches.empty()) {
                 ready_to_apply();
@@ -577,7 +579,7 @@ namespace turbo::txwit {
             bool finalize_after_batch = false;
             batch_stats_t stats {};
             // data to update the ledger state
-            std::vector<index::block_fees::item> block_updates {};
+            block_update_list block_updates{};
             std::vector<timed_update_info_t> timed_updates {};
             txo_map utxos {};
             std::vector<ref_script_block_info_t> ref_script_blocks {};
@@ -632,6 +634,7 @@ namespace turbo::txwit {
             optional_point to;
             witness_type typ;
             const error_handler_func error_handler;
+            undo_sink_t on_undo{};
             uint64_t replay_offset = 0;
             validation_mode mode = validation_mode::block;
             uint32_t transaction_index_offset = 0;
@@ -710,14 +713,14 @@ namespace turbo::txwit {
                     timer t { fmt::format("txwit batch: {} epoch: {} apply_epoch_update", part.part_id, part.epoch), logger::level::debug };
                     if (part.epoch != _st.epoch() + 1) [[unlikely]]
                         throw error{"unexpected epoch: {} after: {}", part.epoch, _st.epoch()};
-                    _st.start_epoch(part.epoch);
+                    auto undo = _st.start_epoch(part.epoch);
+                    if (_cfg.on_undo)
+                        _cfg.on_undo(std::move(undo));
                     refresh();
                 }
             }
 
 #include <turbo/cardano/ledger/rules/deposits/observe.ipp>
-
-#include <turbo/cardano/ledger/rules/ledger/batch-effects.ipp>
 
 #include <turbo/cardano/ledger/rules/utxo/reference-scripts.ipp>
 
@@ -1017,7 +1020,7 @@ namespace turbo::txwit {
                         if (blk->era() > 0)
                             cfg.pre_aggregate_data(part, blk);
                         else
-                            part.block_updates.push_back({ blk->slot(), blk->issuer_hash(), 0, 0, blk.end_offset(), 0 });
+                            part.block_updates.emplace_back(blk->slot(), blk->issuer_hash(), 0, 0, blk.end_offset(), uint8_t{ 0 });
                         if ((cfg.typ == witness_type::all || cfg.typ == witness_type::vkey)
                                 && (!cfg.intersection || offset >= cfg.intersection->end_offset)
                                 && !blk->txs().empty()) {
@@ -1118,6 +1121,8 @@ namespace turbo::txwit {
 
     uint64_t processor::end_offset() const { return _impl->end_offset(); }
 
+    void processor::on_undo(undo_sink_t sink) { _impl->on_undo(std::move(sink)); }
+
     void processor::reset() { _impl->reset(); }
 
     void processor::cache(const block_hash &hash, const buffer bytes) { _impl->cache(hash, bytes); }
@@ -1142,18 +1147,14 @@ namespace turbo::txwit {
         if (intersection) {
             const auto path = cr.data_dir() / "validate" / "state.json";
             if (std::filesystem::exists(path)) {
-                ::turbo::validator::snapshot_set snapshots;
                 const auto metadata = json::load(path.string());
-                for (const auto &entry: metadata.as_array()) {
-                    auto snap = ::turbo::validator::snapshot::from_json(entry);
-                    if (snap.format_version == ::turbo::validator::snapshot_format_version)
-                        snapshots.insert(std::move(snap));
-                }
-                if (const auto *snap = snapshots.best([&](const auto &s) { return s.end_offset <= intersection->end_offset; })) {
-                    st.clear(state::init_mode::empty);
-                    st.load_zpp((cr.data_dir() / "validate" / fmt::format("ledger-{:013}.bin", snap->end_offset)).string());
-                    if (st.end_offset() != snap->end_offset)
-                        throw error("snapshot does not match its recorded offset");
+                if (metadata.as_array().size() == 1) {
+                    const auto snap = ::turbo::validator::snapshot::from_json(metadata.as_array().front());
+                    if (snap.end_offset <= intersection->end_offset && snap.matches(cr.chunks())) {
+                        st.load_zpp((cr.data_dir() / "validate" / fmt::format("ledger-{:013}.bin", snap.end_offset)).string());
+                        if (st.end_offset() != snap.end_offset)
+                            throw error("snapshot does not match its recorded offset");
+                    }
                 }
             }
         }
@@ -1162,7 +1163,7 @@ namespace turbo::txwit {
             for (auto it = cr.find_offset_it(st.end_offset()); it != cr.chunks().end(); ++it) {
                 if (to && it->second.offset >= to->end_offset)
                     break;
-                chunks.push_back(&it->second);
+                chunks.emplace_back(&it->second);
             }
         processor proc { cr, st, error_handler };
         logger::run_log_errors([&] { proc.apply(std::move(chunks), intersection, to, typ); });

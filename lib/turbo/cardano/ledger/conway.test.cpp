@@ -299,42 +299,35 @@ suite cardano_ledger_conway_suite = [] {
             expect_equal(0, st.pool_vrf_key_occurrences(shared));
             expect_equal(1, st.pool_vrf_key_occurrences(params.vrf_vkey));
         };
-        "Conway snapshot marker preserves pre-PV11 replay bases"_test = [] {
-            // Expected decoder failures must not poison the shared scheduler's status.
-            scheduler sched { 4 }; // wait_all requires at least four workers.
+        "Conway checkpoints preserve pool VRF key rules across protocol versions"_test = [] {
+            scheduler sched{ 4 };
+            const auto &cfg = cardano::config::get();
+            const auto pool = crypto::blake2b::digest<pool_hash>(std::string_view{ "pool-a" });
+            const auto other = crypto::blake2b::digest<pool_hash>(std::string_view{ "pool-b" });
+            pool_params params{};
+            params.vrf_vkey = crypto::blake2b::digest<vrf_vkey>(std::string_view{ "shared-vrf" });
             for (const uint64_t major: { 10, 11 }) {
-                test_state original {};
+                test_state original{ cfg, sched, ledger::shelley::state_init_mode::empty };
                 original.protocol_ver({ major, 0 });
-                ledger::zpp_encoder enc {};
+                original.register_pool({ pool, params });
+                ledger::zpp_encoder enc{};
                 original.to_zpp(enc);
-                enc.run(sched, "encode-vrf-snapshot-test");
-                for (const uint8_t version: { 0, 1, 2 }) {
-                    ledger::zpp_encoder fixture {};
-                    size_t index = 0;
-                    enc.for_each_buffer([&](const buffer bytes) {
-                        uint8_vector copy {};
-                        copy << bytes;
-                        if (index == 0) {
-                            if (version == 0)
-                                copy.pop_back(); // Original snapshots had no marker.
-                            else
-                                copy.back() = version;
-                        }
-                        ++index;
-                        fixture.add([copy = std::move(copy)](auto) { return copy; });
-                    });
-                    fixture.run(sched, "encode-vrf-snapshot-fixture");
-                    const file::tmp path { "pool-vrf-snapshot.zpp" };
-                    fixture.save(path.path(), true);
-                    test_state restored {};
-                    ledger::parallel_decoder dec { path.path() };
-                    restored.from_zpp(dec);
-                    const auto load = [&] { dec.run(sched, "decode-vrf-snapshot-test"); };
-                    if (version < 2 && major == 11)
-                        expect(throws(load));
-                    else
-                        expect(nothrow(load));
-                }
+                enc.run(sched, "encode-vrf-checkpoint");
+                const file::tmp path{ "pool-vrf-checkpoint.zpp" };
+                enc.save(path.path(), true);
+
+                test_state restored{ cfg, sched, ledger::shelley::state_init_mode::empty };
+                ledger::parallel_decoder dec{ path.path() };
+                restored.from_zpp(dec);
+                dec.run(sched, "decode-vrf-checkpoint");
+                expect_equal(restored.params().protocol_ver.major, major);
+                expect(restored.has_pool(pool));
+                expect_equal(restored.pool_vrf_key_occurrences(params.vrf_vkey), major == 11 ? 1 : 0);
+                const auto duplicate = [&] { restored.register_pool({ other, params }); };
+                if (major == 11)
+                    expect(throws(duplicate));
+                else
+                    expect(nothrow(duplicate));
             }
         };
         "protocol version 11 updates dormant DReps in the transaction prelude"_test = [&] {

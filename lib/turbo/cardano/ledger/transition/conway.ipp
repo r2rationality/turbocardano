@@ -30,6 +30,8 @@
                                 if (ptr.slot > slot::from_epoch(_epoch, _cfg)
                                         || ptr.tx_idx >= std::numeric_limits<uint16_t>::max()
                                         || ptr.cert_idx >= std::numeric_limits<uint16_t>::max()) {
+                                    if (_undo)
+                                        _undo->outputs[part_idx].add.emplace_back(txo_id, txo_data);
                                     txo_data.address_raw.resize(29);
                                     txo_data.address_raw << uint8_t { 0 } << uint8_t { 0 } << uint8_t { 0 };
                                 }

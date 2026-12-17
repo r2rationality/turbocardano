@@ -25,6 +25,8 @@
     {
         if (!_pbft_pools.contains(pool_id)) {
             if (_params.protocol_ver.major == 10 || _operating_stake_dist.contains(pool_id)) {
+                if (_undo)
+                    _undo->blocks.remember(_blocks_current, pool_id);
                 _blocks_current.add(pool_id, num_blocks);
             } else {
                 logger::warn("trying to provide the number of generated blocks in epoch {} for an unknown pool {} num_blocks: {}!", _epoch, pool_id, num_blocks);

@@ -8,6 +8,9 @@
 #include <turbo/cardano/ledger/types.hpp>
 #include <turbo/index/block-fees.hpp>
 #include <turbo/index/timed-update.hpp>
+#include <functional>
+#include <memory>
+#include <span>
 
 namespace turbo::cardano::ledger {
     struct block_update_list: std::vector<index::block_fees::item> {
@@ -25,14 +28,41 @@ namespace turbo::cardano::ledger {
         using vector::vector;
     };
 
-    struct update_effects_t {
-        tx_out_ref_list collected_collateral {};
-        uint64_t collateral_refund = 0;
-    };
-
     struct updates_t {
         block_update_list blocks {};
         utxo_update_list utxos {};
         timed_update_list timed {};
+    };
+
+    struct update_options_t {
+        bool track_blocks = true;
+        bool run_pulser = true;
+        std::function<bool(size_t, const timed_update_t &)> before_event{};
+        std::function<uint64_t(utxo_update_list &)> validate{};
+    };
+
+    enum class update_scope_t { block, chunk, epoch };
+
+    struct utxo_undo_partition_t {
+        tx_out_ref_list del{};
+        std::vector<std::pair<tx_out_ref, tx_out_data>> add{};
+    };
+
+    struct update_undo_t {
+        update_undo_t(update_undo_t &&) noexcept;
+        update_undo_t &operator=(update_undo_t &&) noexcept;
+        ~update_undo_t();
+
+        uint8_vector encode() const;
+        static update_undo_t decode(buffer);
+        update_scope_t scope() const;
+        uint64_t epoch() const;
+        uint64_t begin_offset() const;
+        uint64_t end_offset() const;
+        std::span<const utxo_undo_partition_t> utxos() const;
+    private:
+        friend struct state;
+        explicit update_undo_t(std::unique_ptr<undo_data_t>);
+        std::unique_ptr<undo_data_t> _data;
     };
 }

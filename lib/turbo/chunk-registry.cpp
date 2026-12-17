@@ -289,7 +289,7 @@ namespace turbo {
             _state_path { (_db_dir / "state.bin").string() }
     {
         timer t { "chunk-registry construct" };
-        if (settings.recover_orphans && _mode != mode::validate)
+        if ((settings.recover_orphans || settings.recover_to) && _mode != mode::validate)
             throw error("orphan recovery requires a validating registry: '{}'", _data_dir);
         if (_mode == mode::validate)
             _writer_lock = std::make_unique<storage::registry_writer_lock>(_data_dir);
@@ -348,7 +348,7 @@ namespace turbo {
                         *this, validator::default_indexers(_data_dir.string(), _sched), chunks);
                 });
                 _sched.submit("chunk-registry-init:validator", static_cast<int64_t>(init_task_idx++), [&] {
-                    loaded_validator = std::make_unique<validator::incremental>(*this, chunks, settings.validate_vrf, settings.validation);
+                    loaded_validator = std::make_unique<validator::incremental>(*this, chunks, settings.validate_vrf, settings.validation, settings.max_undo_bytes);
                 });
                 break;
             }
@@ -396,10 +396,11 @@ namespace turbo {
             throw error("inconsistent registry metadata: open the registry in validation mode first");
         }
         if (_mode == mode::validate) {
-            _maintenance(std::move(scan), settings.recover_orphans || !state_exists);
+            _maintenance(std::move(scan), settings.recover_orphans || !state_exists, settings.recover_to);
             revalidation_pins.clear();
             _file_remover.remove();
         }
+        _opening = false;
     }
 
     chunk_registry::~chunk_registry() =default;
@@ -657,7 +658,7 @@ namespace turbo {
         }
         std::set<std::filesystem::path> known { path };
         const auto state = json::load(path.string());
-        if (state.as_array().size() > 2) [[unlikely]] {
+        if (state.as_array().size() > 1) [[unlikely]] {
             throw error("ledger snapshot cleanup required: open the registry in validation mode first");
         }
         for (const auto &value: state.as_array()) {
@@ -676,7 +677,8 @@ namespace turbo {
         return slices;
     }
 
-    void chunk_registry::_recover_orphans(const std::vector<std::string> &paths, const maintenance_scan_t &scan)
+    void chunk_registry::_recover_orphans(const std::vector<std::string> &paths, const maintenance_scan_t &scan,
+        const std::optional<cardano::block_hash> &recover_to)
     {
         if (paths.empty()) {
             return;
@@ -688,18 +690,21 @@ namespace turbo {
             const auto candidates = discover_orphans(paths, scan.chunks, _db_dir, _cardano_cfg, _sched);
             return select_orphans(candidates, start, start_era, _cardano_cfg.byron_genesis_hash);
         }();
+        if (recover_to && (chain.chunks.size() != paths.size() || chain.chunks.back().last_block.hash != *recover_to)) [[unlikely]]
+            throw error{"unregistered chunks do not form a single chain to {}, preserving the files", *recover_to};
         if (chain.chunks.empty()) {
             return;
         }
         logger::info("recovering {} downloaded chunks from offset {} to {}", chain.chunks.size(),
             start ? start->end_offset : 0, chain.chunks.back().end_offset());
-        const auto previous_mode = validation(validator::validation_mode::full);
+        const auto previous_mode = validation(recover_to ? _recovery_validation : validator::validation_mode::full);
         scope_exit restore_mode { [&] {
             if (!tx()) [[likely]] {
                 validation(previous_mode);
             }
         }};
-        _replay(chain.chunks, start, chain.target, validator::snapshot_policy::catchup_interval, replay_mode::orphans);
+        _replay(chain.chunks, start, chain.target, validator::snapshot_policy::catchup_interval,
+            recover_to ? replay_mode::targeted : replay_mode::orphans);
     }
 
     void chunk_registry::_replay(const chunk_list &chunks, const cardano::optional_point &start,
@@ -712,9 +717,18 @@ namespace turbo {
         std::vector<std::shared_ptr<void>> pins;
         paths.reserve(chunks.size());
         pins.reserve(chunks.size());
-        for (const auto &chunk: chunks) {
+        const auto pin = [&](const chunk_info &chunk) {
             paths.emplace_back(trusted_chunk_path(_db_dir, chunk));
             pins.emplace_back(_file_remover.pin(paths.back()));
+        };
+        for (const auto &chunk: chunks)
+            pin(chunk);
+        if (mode == replay_mode::registered && start) {
+            for (const auto &[offset, chunk]: _chunks) {
+                if (chunk.end_offset() > start->end_offset)
+                    break;
+                pin(chunk);
+            }
         }
         bool complete = false;
         scope_exit preserve_input { [&] {
@@ -753,11 +767,19 @@ namespace turbo {
         do {
             const auto committed_tip = next ? tip() : start;
             const auto failure = _accept_progress(committed_tip, target, false, [&] {
+                // Failed startup discards this ledger. Avoid a second genesis replay during unwinding.
+                if (_opening && mode != replay_mode::orphans)
+                    _transaction->restore_ledger = false;
                 storage::replay_batch_t batch { _sched };
                 while (next < chunks.size()) {
                     const auto batch_config = _cardano_cfg;
-                    const auto epoch = cardano::slot { chunks.at(next).first_slot, batch_config }.epoch();
-                    for (; next < chunks.size() && cardano::slot { chunks.at(next).first_slot, batch_config }.epoch() == epoch; ++next) {
+                    const auto epoch = cardano::slot{ chunks.at(next).first_slot, batch_config }.epoch();
+                    // A Byron epoch typically has one chunk. Parse several before publishing them in ledger order.
+                    const auto byron = batch_config.shelley_start_known() && epoch < batch_config.shelley_start_epoch()
+                        && snapshot_interval > std::chrono::steady_clock::duration::zero();
+                    const auto end_epoch = byron ? std::min(epoch + _sched.num_workers(), batch_config.shelley_start_epoch()) : epoch + 1;
+                    _transaction->defer_epoch_updates = byron;
+                    for (; next < chunks.size() && cardano::slot{ chunks.at(next).first_slot, batch_config }.epoch() < end_epoch; ++next) {
                         const auto &chunk = chunks.at(next);
                         const auto &path = paths.at(next);
                         const auto replay_offset = next ? chunks.at(next - 1).end_offset() : start_offset;
@@ -796,6 +818,13 @@ namespace turbo {
                     if (commit_requested()) {
                         break;
                     }
+                }
+                // A prefix commit replaces state.bin while later chunks are still unread.
+                if (mode == replay_mode::registered && next < chunks.size()
+                        && !std::filesystem::exists(revalidation_source_path(_data_dir))) {
+                    constexpr auto source = "compressed/revalidate-source.bin";
+                    std::filesystem::copy_file(_state_path, _journal->stage(source));
+                    _journal->add(source);
                 }
                 // Retire the recovery source in the same commit as the final
                 // replayed state, including a deliberate truncation to genesis.
@@ -843,8 +872,10 @@ namespace turbo {
             return {};
         if (valid_end_offset() != max_end_offset())
             throw error("saving state requires matching chain, index, and ledger boundaries");
-        if (!tip())
+        if (!tip()) {
+            _file_remover.remove();
             return {};
+        }
         _validator->save_snapshot(force);
         _commit_requested.store(false, std::memory_order_release);
         const auto &snapshots = _validator->snapshots();
@@ -885,7 +916,8 @@ namespace turbo {
         _file_remover.remove();
     }
 
-    void chunk_registry::_maintenance(maintenance_scan_t scan, const bool recover_orphans)
+    void chunk_registry::_maintenance(maintenance_scan_t scan, const bool recover_orphans,
+        const std::optional<cardano::block_hash> &recover_to)
     {
         _file_remover.unmark(_state_path);
         for (const auto &path: scan.temporary) {
@@ -898,7 +930,7 @@ namespace turbo {
         }
         std::vector<std::string> candidates;
         std::vector<std::shared_ptr<void>> pins;
-        if (recover_orphans) {
+        if (recover_orphans || recover_to) {
             const auto obsolete = _file_remover.removable();
             for (const auto &[path, size]: scan.chunks) {
                 if (obsolete.contains(path))
@@ -908,7 +940,9 @@ namespace turbo {
             }
         }
         _recover_registered();
-        _recover_orphans(candidates, scan);
+        _recover_orphans(candidates, scan, recover_to);
+        if (recover_to && (!tip() || tip()->hash != *recover_to)) [[unlikely]]
+            throw error{"recovery did not reach {}, preserving the remaining chunks", *recover_to};
         if (valid_end_offset() != max_end_offset()) [[unlikely]] {
             throw error("registry maintenance did not restore a consistent boundary");
         }
@@ -1855,7 +1889,8 @@ namespace turbo {
                     throw error{"internal error: duplicate chunk offset: {} size: {}", inserted_chunk.offset, inserted_chunk.data_size};
             }
             if (normal) {
-                _notify_of_updates(update_lk);
+                if (!_transaction->defer_epoch_updates)
+                    _notify_of_updates(update_lk);
                 logger::debug("chunk_registry::_add: first_slot: {} last_slot: {} -> SUCCESS", make_slot(chunk.first_slot), make_slot(chunk.last_block.slot));
             }
         } catch (...) {
@@ -1919,6 +1954,7 @@ namespace turbo {
                     valid_data_size = numeric_cast<size_t>(blk_ptr.end_offset() - chunk.offset);
                 }
             } catch (...) {
+                logger::warn("block parsing failed at byte {} in chunk starting at byte {}", offset + valid_data_size, offset);
                 ex_ptr = std::current_exception();
                 break;
             }

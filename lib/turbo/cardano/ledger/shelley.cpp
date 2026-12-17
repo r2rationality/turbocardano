@@ -14,6 +14,7 @@
 #include <turbo/cardano/ledger/shelley.hpp>
 #include <turbo/cardano/ledger/cbor/decode/transaction-input.hpp>
 #include <turbo/cardano/ledger/updates.hpp>
+#include <turbo/cardano/ledger/undo.hpp>
 #include <turbo/cardano/shelley/block.hpp>
 #include <turbo/common/timer.hpp>
 #include <turbo/common/scope-exit.hpp>
@@ -105,22 +106,12 @@ namespace turbo::cardano::ledger::shelley {
 
     void vrf_state::from_zpp(parallel_decoder &dec)
     {
-        dec.add([&](const auto b) {
-            const auto consumed = zpp::deserialize(*this, b);
-            _nonce_previous_epoch.reset();
-            if (consumed < b.size())
-                zpp::deserialize(_nonce_previous_epoch, b.subbuf(consumed));
-        });
+        dec.add([&](buffer bytes) { zpp::deserialize(*this, bytes); });
     }
 
     void vrf_state::to_zpp(zpp_encoder &ser) const
     {
-        ser.add([&](auto) {
-            auto bytes = zpp::serialize(*this);
-            // Keep the old payload intact; older snapshots have no extension.
-            bytes << zpp::serialize(_nonce_previous_epoch);
-            return bytes;
-        });
+        ser.add([&](auto) { return zpp::serialize(*this); });
     }
 
     void vrf_state::process_updates(const std::vector<index::vrf::item> &updates)
@@ -485,13 +476,6 @@ namespace turbo::cardano::ledger::shelley {
 #include <turbo/cardano/ledger/rules/compatibility/shelley.ipp>
 
 #include <turbo/cardano/ledger/rules/utxos/stake-deltas.ipp>
-
-    const tx_out_data *state::utxo_find(const tx_out_ref &txo_id)
-    {
-        if (const auto it = _utxo.find(txo_id);it != _utxo.end()) [[likely]]
-            return &it->second;
-        return nullptr;
-    }
 
 #include <turbo/cardano/ledger/rules/utxos/shelley.ipp>
 

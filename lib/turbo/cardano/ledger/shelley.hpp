@@ -7,7 +7,7 @@
 #include <concepts>
 #include <turbo/cardano/common/cert.hpp>
 #include <turbo/cardano/common/common.hpp>
-#include <turbo/cardano/ledger/types.hpp>
+#include <turbo/cardano/ledger/updates.hpp>
 #include <turbo/cardano/ledger/node-format.hpp>
 #include <turbo/cardano/shelley/block.hpp>
 #include <turbo/index/vrf.hpp>
@@ -28,7 +28,7 @@ namespace turbo::cardano::ledger::shelley {
         static constexpr auto serialize(auto &archive, auto &self)
         {
             return archive(self._nonce_epoch, self._nonce_evolving, self._nonce_candidate, self._lab_prev_hash,
-                self._prev_epoch_lab_prev_hash, self._slot_last, self._kes_counters);
+                self._prev_epoch_lab_prev_hash, self._slot_last, self._kes_counters, self._nonce_previous_epoch);
         }
 
         vrf_state(const vrf_state &) =delete;
@@ -95,12 +95,13 @@ namespace turbo::cardano::ledger::shelley {
         }
     protected:
         friend fmt::formatter<vrf_state>;
+        friend struct ledger::undo_data_t;
         const config &_cfg;
         const vrf_nonce _nonce_uc_nonce = vrf_nonce::from_hex("81e47a19e6b29b0a65b9591762ce5143ed30d0261e5d24a3201752506b20f15c");
         const vrf_nonce _nonce_uc_leader = vrf_nonce::from_hex("12dd0a6a7d0e222a97926da03adb5a7768d31cc7c5c2bd6828e14a7d25fa3a60");
         const vrf_nonce _nonce_genesis;
         vrf_nonce _nonce_epoch { _nonce_genesis };
-        // Export metadata absent from legacy CBOR/ZPP; not part of legacy equality.
+        // Legacy CBOR omits the previous epoch nonce.
         std::optional<vrf_nonce> _nonce_previous_epoch { _nonce_genesis };
         vrf_nonce _nonce_evolving { _nonce_genesis };
         vrf_nonce _nonce_candidate { _nonce_genesis };
@@ -128,7 +129,6 @@ namespace turbo::cardano::ledger::shelley {
 
         virtual void run_pulser_if_ready();
         virtual void complete_pulsers();
-        virtual void process_updates(updates_t &&);
         virtual void process_cert(const cert_t &, const cert_loc_t &);
         virtual void start_epoch(std::optional<uint64_t> new_epoch);
 
@@ -142,9 +142,6 @@ namespace turbo::cardano::ledger::shelley {
         virtual void instant_reward_reserves(const stake_ident &stake_id, uint64_t reward);
         virtual void instant_reward_treasury(const stake_ident &stake_id, uint64_t reward);
 
-        virtual const tx_out_data *utxo_find(const tx_out_ref &txo_id);
-        virtual void utxo_add(const tx_out_ref &txo_id, tx_out_data &&txo_data);
-        virtual void utxo_del(const tx_out_ref &txo_id);
         virtual uint64_t utxo_balance() const;
 
         virtual void withdraw_reward(const stake_ident &stake_id, uint64_t amount);
@@ -183,6 +180,8 @@ namespace turbo::cardano::ledger::shelley {
         using encode_cbor_func = std::function<void(era_encoder &)>;
 
         friend ledger::state;
+        friend struct ledger::undo_data_t;
+        undo_capture_t *_undo = nullptr;
         const cardano::config &_cfg;
         scheduler &_sched;
         uint64_t _end_offset = 0;
@@ -298,7 +297,7 @@ namespace turbo::cardano::ledger::shelley {
         virtual void _stake_pointers_to_cbor(era_encoder &, node_format format) const;
         virtual void _process_block_updates(block_update_list &&, bool track_blocks=true);
         virtual void _process_timed_update(tx_out_ref_list &, uint64_t &, timed_update_t &&);
-        virtual std::pair<tx_out_ref_list, uint64_t> _process_timed_updates(timed_update_list &&);
+        virtual std::pair<tx_out_ref_list, uint64_t> _process_timed_updates(timed_update_list &&, const update_options_t &options={});
         virtual void _process_utxo_updates(utxo_update_list &&);
         virtual void _process_collateral_use(tx_out_ref_list &&);
         uint64_t _transfer_instant_rewards(stake_distribution &rewards);

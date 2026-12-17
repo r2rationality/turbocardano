@@ -34,47 +34,15 @@
         }, upd.update);
     }
 
-    std::pair<tx_out_ref_list, uint64_t> state::_process_timed_updates(timed_update_list &&timed_updates)
+    std::pair<tx_out_ref_list, uint64_t> state::_process_timed_updates(timed_update_list &&timed_updates, const update_options_t &options)
     {
         timer tp { fmt::format("validator epoch: {} process {} timed updates", _epoch, timed_updates.size()) };
         std::vector<tx_out_ref> collected_collateral {};
         uint64_t collateral_refund = 0;
         rules::apply_ledger_updates(timed_updates,
             [](const auto &upd) { return upd.loc; }, [&](auto &upd) {
-                _process_timed_update(collected_collateral, collateral_refund, std::move(upd));
+                if (!options.before_event || options.before_event(&upd - timed_updates.data(), upd))
+                    _process_timed_update(collected_collateral, collateral_refund, std::move(upd));
             }, [&] { finish_transaction(); });
         return { std::move(collected_collateral), collateral_refund };
-    }
-
-    void state::process_updates(updates_t &&updates)
-    {
-        const auto last_slot = updates.blocks.empty()
-            ? std::optional<uint64_t> {} : std::optional<uint64_t> { updates.blocks.back().slot };
-        {
-            turbo::timer t { fmt::format("validator epoch {} process block updates: {}", _epoch, updates.blocks.size()), logger::level::trace };
-            _process_block_updates(std::move(updates.blocks));
-        }
-        tx_out_ref_list collected_collateral {};
-        uint64_t collateral_refund = 0;
-        {
-            turbo::timer t { fmt::format("validator epoch {} process timed updates: {}", _epoch, updates.timed.size()), logger::level::trace };
-            auto collateral_updates = _process_timed_updates(std::move(updates.timed));
-            collected_collateral = std::move(collateral_updates.first);
-            collateral_refund = collateral_updates.second;
-        }
-        if (last_slot)
-            _tick(*last_slot);
-        {
-            turbo::timer t { fmt::format("validator epoch {} process utxo updates batches: {}", _epoch, updates.utxos.size()), logger::level::trace };
-            _process_utxo_updates(std::move(updates.utxos));
-        }
-        {
-            turbo::timer t { fmt::format("validator epoch {} process collateral uses: {}", _epoch, collected_collateral.size()), logger::level::trace };
-            _process_collateral_use(std::move(collected_collateral));
-        }
-        if (collateral_refund) {
-            turbo::timer t { fmt::format("validator epoch {} process collateral refund: {}", _epoch, collateral_refund), logger::level::trace };
-            sub_fees(collateral_refund);
-        }
-        run_pulser_if_ready();
     }

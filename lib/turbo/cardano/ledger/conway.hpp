@@ -31,7 +31,7 @@ namespace turbo::cardano::ledger::conway {
 
         static constexpr auto serialize(auto &archive, auto &self)
         {
-            return archive(self.deposited, self.anchor, self.expire_epoch, self.delegs);
+            return archive(self.deposited, self.anchor, self.expire_epoch, self.delegs, self.num_updates);
         }
 
 #include <turbo/cardano/ledger/rules/govcert/expiry.ipp>
@@ -163,6 +163,7 @@ namespace turbo::cardano::ledger::conway {
     };
 
     struct state: babbage::state {
+        friend struct ledger::undo_data_t;
         explicit state(const cardano::config &cfg=cardano::config::get(), scheduler &sched=scheduler::get(),
             shelley::state_init_mode mode=shelley::state_init_mode::genesis);
         state(babbage::state &&);

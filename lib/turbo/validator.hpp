@@ -5,6 +5,7 @@
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
 #include <chrono>
+#include <span>
 #include <turbo/indexer.hpp>
 #include <turbo/cardano/ledger/node-format.hpp>
 
@@ -25,8 +26,7 @@ namespace turbo::validator {
 
     static constexpr std::string_view validate_task{"validate"};
     static constexpr std::string_view validate_leaders_task{"validate-epoch"};
-    // Protocol parameters now persist the Conway fields, previously omitted.
-    static constexpr uint64_t snapshot_format_version = 12;
+    static constexpr uint64_t snapshot_format_version = 13;
 
     struct snapshot_policy {
         static constexpr auto catchup_interval = std::chrono::minutes { 10 };
@@ -78,28 +78,19 @@ namespace turbo::validator {
                 && block_hash == o.block_hash && full_validation == o.full_validation;
         }
 
-        bool operator<(const snapshot &b) const
-        {
-            return end_offset < b.end_offset;
-        }
-    };
-
-    struct snapshot_set: std::set<snapshot> {
-        using set::set;
-
-        using const_iterator = typename set<snapshot>::const_iterator;
-        using best_predicate_t = std::function<bool(const snapshot &)>;
-
-        const snapshot *best(const best_predicate_t &pred) const;
-        const snapshot *best_exportable(const cardano::optional_point &immutable_tip, bool exact=false) const;
-        const snapshot *at_offset(uint64_t end_offset) const;
     };
 
     extern indexer::indexer_map default_indexers(const std::string &data_dir, scheduler &sched=scheduler::get());
 
+    struct undo_window_t {
+        uint64_t begin_offset;
+        size_t segments;
+        size_t bytes;
+    };
+
     struct incremental {
         explicit incremental(chunk_registry &cr, const storage::chunk_map &chunks, bool validate_vrf=true,
-            std::optional<validation_mode> mode={});
+            std::optional<validation_mode> mode={}, size_t max_undo_bytes=0);
         ~incremental();
         [[nodiscard]] cardano::amount unspent_reward(const cardano::stake_ident &id) const;
         [[nodiscard]] cardano::optional_point core_tip() const;
@@ -107,10 +98,10 @@ namespace turbo::validator {
         std::string node_export(const std::filesystem::path &ledger_dir, const cardano::optional_point &immutable_tip, int prio=1000,
             cardano::ledger::node_format format=cardano::ledger::node_format::legacy) const;
         using export_visitor = std::function<void(cardano::ledger::state &, const cardano::point &)>;
-        // Visit the matching live state or load a temporary historical state.
         void visit_exportable_state(const cardano::optional_point &, bool exact, const export_visitor &) const;
         [[nodiscard]] const cardano::ledger::state &state() const;
-        [[nodiscard]] const snapshot_set &snapshots() const;
+        [[nodiscard]] std::span<const snapshot> snapshots() const;
+        [[nodiscard]] undo_window_t undo_window() const;
         void load_snapshot(cardano::ledger::state &st, const snapshot &snap) const;
         void save_snapshot(bool force=true);
         void recover();

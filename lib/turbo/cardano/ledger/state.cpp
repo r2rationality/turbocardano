@@ -21,27 +21,38 @@
 #endif
 
 namespace turbo::cardano::ledger {
-    void state::advance_slot(const uint64_t target)
+    std::vector<update_undo_t> state::advance_slot(const uint64_t target)
     {
         if (_state->_params.protocol_ver.major < 2 || target < last_slot())
             throw error { "cannot advance ledger slot from {} to {}", last_slot(), target };
+        std::vector<update_undo_t> undo;
         const auto tick_at = [&](const uint64_t epoch_slot) {
             _state->_epoch_slot = epoch_slot;
             _state->_tick(slot::from_epoch(_state->_epoch, epoch_slot, _cfg));
             _state->run_pulser_if_ready();
         };
-        for (;;) {
-            const uint64_t epoch_start = slot::from_epoch(_state->_epoch, _cfg);
-            const auto epoch_slot = std::min(target - epoch_start, _cfg.shelley_epoch_length - 1);
-            for (const auto checkpoint: {_cfg.shelley_randomness_stabilization_window + 1, _cfg.shelley_rewards_ready_slot}) {
-                if (_state->_epoch_slot < checkpoint && checkpoint < epoch_slot)
-                    tick_at(checkpoint);
+        try {
+            for (;;) {
+                const uint64_t start = slot::from_epoch(_state->_epoch, _cfg);
+                const auto end = std::min(target - start, _cfg.shelley_epoch_length - 1);
+                undo.emplace_back(_apply(update_scope_t::epoch, {}, [&] {
+                    for (const auto checkpoint: { _cfg.shelley_randomness_stabilization_window + 1, _cfg.shelley_rewards_ready_slot })
+                        if (_state->_epoch_slot < checkpoint && checkpoint < end)
+                            tick_at(checkpoint);
+                    tick_at(end);
+                }, { .tick=end }));
+                if (target - start < _cfg.shelley_epoch_length)
+                    break;
+                undo.emplace_back(start_epoch(_state->_epoch + 1));
             }
-            tick_at(epoch_slot);
-            if (target - epoch_start < _cfg.shelley_epoch_length)
-                return;
-            start_epoch(_state->_epoch + 1);
+        } catch (...) {
+            while (!undo.empty()) {
+                rollback(std::move(undo.back()));
+                undo.pop_back();
+            }
+            throw;
         }
+        return undo;
     }
 
     uint64_t state::drep_deposit(const credential_t &id) const
@@ -146,31 +157,31 @@ namespace turbo::cardano::ledger {
         progress::get().update("ledger-export", 1, 1);
     }
 
-    void state::load_zpp(const std::string &path)
+    void state::load_zpp(const std::string &path, const std::function<void(buffer)> &read_undo)
     {
         clear(init_mode::empty);
         try {
             parallel_decoder dec { path };
-            zpp::deserialize(_subchains, dec.at(0));
-            dec.add([&](const auto) {
-                // do nothing as the field has been already decoded above
+            dec.add([&](buffer bytes) {
+                auto header = std::tie(_subchains, _undo_tip);
+                if (zpp::deserialize(header, bytes) != bytes.size()) [[unlikely]]
+                    throw error("invalid ledger checkpoint header");
             });
-            zpp::deserialize(_eras, dec.at(1));
-            dec.add([&](const auto) {
-                // do nothing as the field has been already decoded above
+            const auto eras = dec.at(1);
+            const auto extra = eras.subbuf(zpp::deserialize(_eras, eras));
+            uint64_t active_era = _eras.size();
+            if (!extra.empty() && zpp::deserialize(active_era, extra) != extra.size()) [[unlikely]]
+                throw error("invalid ledger era override");
+            dec.add([](buffer) {});
+            dec.add([&](buffer bytes) {
+                if (read_undo)
+                    read_undo(bytes);
             });
-            _transition_era(0, _eras.size());
+            _transition_era(0, active_era);
             _state->from_zpp(dec);
             _vrf_state->from_zpp(dec);
             dec.run(_sched, "parallel_decoder::run", 1000);
             if (!_subchains.empty()) {
-                // Reserve snapshots can be saved to disk before the validation is fully finished.
-                // However, they will be renamed into their proper names only when they become valid.
-                // Thus, if we load a snapshot we need to merge the subchains.
-                for (auto &[offset, sc]: _subchains) {
-                    if (!sc)
-                        sc.valid_blocks = sc.num_blocks;
-                }
                 _subchains.merge_valid();
                 if (_subchains.size() > 1) [[unlikely]]
                     throw error{"inconsistent subschain list: {}", _subchains};
@@ -189,25 +200,22 @@ namespace turbo::cardano::ledger {
         }
     }
 
-    void state::save_zpp(const std::string &path, const std::unique_ptr<subchain_list> tmp_sc)
+    void state::save_zpp(const std::string &path, const std::function<uint8_vector()> &write_undo) const
     {
-        _state->complete_pulsers();
-        zpp_encoder ser {};
+        zpp_encoder ser{};
         ser.add([&](auto) {
-            mutex::scoped_lock lk { _subchains_mutex };
-            std::unique_ptr<subchain_list> orig_sc {};
-            if (tmp_sc) {
-                orig_sc = std::make_unique<subchain_list>(_subchains);
-                _subchains = std::move(*tmp_sc);
-            }
-            auto res = zpp::serialize(_subchains);
-            if (orig_sc)
-                _subchains = std::move(*orig_sc);
-            return res;
+            mutex::scoped_lock lk{ _subchains_mutex };
+            return zpp::serialize(std::tie(_subchains, _undo_tip));
         });
         ser.add([&](auto) {
-            return zpp::serialize(_eras);
+            auto eras = zpp::serialize(_eras);
+            // Block history and protocol activation can advance independently.
+            const auto active_era = params().protocol_ver.era();
+            if (active_era != _eras.size()) [[unlikely]]
+                eras << zpp::serialize(active_era);
+            return eras;
         });
+        ser.add([&](auto) { return write_undo ? write_undo() : uint8_vector{}; });
         _state->to_zpp(ser);
         _vrf_state->to_zpp(ser);
         ser.run(_sched, "ledger-state:save-state-snapshot");
@@ -216,6 +224,7 @@ namespace turbo::cardano::ledger {
 
     void state::clear(const init_mode mode)
     {
+        _undo_tip = 0;
         _subchains.clear();
         _eras.clear();
         _state = std::make_unique<shelley::state>(_cfg, _sched, mode);
@@ -318,52 +327,5 @@ namespace turbo::cardano::ledger {
 
 #include <turbo/cardano/ledger/rules/new-epoch/dispatch.ipp>
 
-    void state::process_cert(const cert_t &cert, const cert_loc_t &loc)
-    {
-        _state->process_cert(cert, loc);
-    }
-
-    void state::process_block_updates(block_update_list &&updates, const bool track_blocks)
-    {
-        if (track_blocks)
-            for (const auto &u: updates)
-                track_era(u.era, u.slot);
-        _state->_process_block_updates(std::move(updates), track_blocks);
-    }
-
-    void state::process_timed_update(update_effects_t &effects, index::timed_update::item &&upd)
-    {
-        timed_update_t ledger_update {};
-        ledger_update.loc = upd.loc;
-        ledger_update.update = std::move(upd.update);
-        _state->_process_timed_update(effects.collected_collateral, effects.collateral_refund, std::move(ledger_update));
-    }
-
-    update_effects_t state::process_timed_updates(timed_update_list &&updates)
-    {
-        update_effects_t effects {};
-        auto [collateral, refund] = _state->_process_timed_updates(std::move(updates));
-        effects.collected_collateral = std::move(collateral);
-        effects.collateral_refund = refund;
-        return effects;
-    }
-
-    void state::process_utxo_updates(utxo_update_list &&updates)
-    {
-        _state->_process_utxo_updates(std::move(updates));
-    }
-
 #include <turbo/cardano/ledger/rules/ledger/dispatch.ipp>
-
-    void state::process_updates(updates_t &&updates)
-    {
-        const auto last_slot = updates.blocks.empty()
-            ? optional_slot {} : optional_slot { updates.blocks.back().slot };
-        process_block_updates(std::move(updates.blocks));
-        auto effects = process_timed_updates(std::move(updates.timed));
-        if (last_slot)
-            tick(*last_slot);
-        process_utxo_updates(std::move(updates.utxos));
-        finish_update_processing(std::move(effects));
-    }
 }
