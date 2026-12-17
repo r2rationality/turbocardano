@@ -60,8 +60,10 @@ if (MSVC)
         $<$<AND:${OPTIMIZED_CONFIG},$<COMPILE_LANGUAGE:C,CXX>>:/GL>
         $<$<AND:${OPTIMIZED_CONFIG},$<COMPILE_LANGUAGE:C,CXX>>:/arch:AVX2>
     )
+
     add_link_options(
-        $<${OPTIMIZED_CONFIG}:/LTCG>
+        $<$<CONFIG:Release>:/LTCG>
+        $<$<CONFIG:RelWithDebInfo>:/LTCG:INCREMENTAL>
         $<${OPTIMIZED_CONFIG}:/INCREMENTAL:NO>
         $<${OPTIMIZED_CONFIG}:/OPT:REF>
         $<${OPTIMIZED_CONFIG}:/OPT:ICF>
