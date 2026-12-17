@@ -1,3 +1,12 @@
+> [!WARNING]
+> The `main` branch is a work in progress. Some features may be incomplete or contain bugs.
+>
+> TurboCardano is transitioning to a full, block-producing Cardano node. To simplify conformance testing, audits and further development, several legacy features have been removed from the `main` branch, including Turbo validation and on-the-fly wallet history indexing.
+>
+> Going forward, all transaction witnesses will be fully validated. Depending on the use case (e.g., bulk synchronization or block forwarding), validation will be either **immediate** or **optimistic**. Optimistic validation defers verification for parallel execution and rolls back to the latest fully validated chain point if verification fails.
+>
+> If you encounter issues or have questions, please [open a GitHub issue](https://github.com/r2rationality/turbocardano/issues/new).
+
 # Contents
 - [About](#about)
 - [Features](#features)
@@ -23,18 +32,6 @@ These ideas are further explained in the following research reports:
 - [Parallelized Ouroboros Praos](./doc/2024-sierkov-parallelized-ouroboros-praos.pdf) – Parallelized data validation.
 - [Highly Parallel Reconstruction of Wallet History in the Cardano Blockchain](./doc/2023_Sierkov_WalletHistoryReconstruction.pdf) – Wallet history reconstruction.
 - [Scalability of Bulk Synchronization in the Cardano Blockchain](./doc/2023_Sierkov_CardanoBulkSynchronization.pdf) – Infrastructure scaling and compression-based network optimization.
-
-# Status
-
-> ⚠️ **Warning**
->
-> The project is preparing for its next release, which will reorganize the networking infrastructure in accordance with [CIP 0150](https://github.com/cardano-foundation/CIPs/pull/993).
->
-> As part of this transition, the **Turbo proxies** (which previously supported historical network-based examples) have been disabled. This means that:
-> - Some older examples and pre-built binaries may not function correctly.
-> - You may encounter errors or unexpected behavior with features relying on those proxies.
-> 
-> If you experience issues or have questions, please [open a GitHub issue](#).
 
 ![Unit tests](https://github.com/r2rationality/turbocardano/actions/workflows/ci.yml/badge.svg)
 
