@@ -17,7 +17,10 @@ list(FILTER LIB_SRCS EXCLUDE REGEX "\\.test\\.cpp$")
 list(FILTER LIB_SRCS EXCLUDE REGEX "\\.bench\\.cpp$")
 list(FILTER LIB_SRCS EXCLUDE REGEX "\\.fuzz\\.cpp$")
 set(SLOW_SRCS
+    "${CMAKE_CURRENT_SOURCE_DIR}/turbo/cardano/ledger/undo.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/turbo/validator.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/turbo/cardano/ledger/conway-codec.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/turbo/cardano/ledger/shelley.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/turbo/txwit/validator.cpp")
 list(REMOVE_ITEM LIB_SRCS ${SLOW_SRCS})
 add_library(lib OBJECT ${SLOW_SRCS} ${LIB_SRCS})

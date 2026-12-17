@@ -55,18 +55,16 @@ if (MSVC)
         $<$<COMPILE_LANGUAGE:ASM_MASM>:/nologo>
         $<$<COMPILE_LANGUAGE:ASM_MASM>:/quiet>
     )
-    set(OPTIMIZED_CONFIG "$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>")
     add_compile_options(
-        $<$<AND:${OPTIMIZED_CONFIG},$<COMPILE_LANGUAGE:C,CXX>>:/GL>
-        $<$<AND:${OPTIMIZED_CONFIG},$<COMPILE_LANGUAGE:C,CXX>>:/arch:AVX2>
+        $<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:C,CXX>>:/GL>
+        $<$<AND:$<CONFIG:Release,RelWithDebInfo>,$<COMPILE_LANGUAGE:C,CXX>>:/arch:AVX2>
     )
 
     add_link_options(
         $<$<CONFIG:Release>:/LTCG>
-        $<$<CONFIG:RelWithDebInfo>:/LTCG:INCREMENTAL>
-        $<${OPTIMIZED_CONFIG}:/INCREMENTAL:NO>
-        $<${OPTIMIZED_CONFIG}:/OPT:REF>
-        $<${OPTIMIZED_CONFIG}:/OPT:ICF>
+        $<$<CONFIG:Release>:/INCREMENTAL:NO>
+        $<$<CONFIG:Release>:/OPT:REF>
+        $<$<CONFIG:Release>:/OPT:ICF>
     )
 endif()
 
