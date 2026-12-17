@@ -117,7 +117,7 @@ namespace {
         auto suites = turbo::test_config::runner().take_suites();
         const auto rank = [](const auto &suite) {
             constexpr std::string_view heavy[] {
-                "chunk-registry.test.cpp", "validator.test.cpp", "server.test.cpp", "indexer.test.cpp",
+                "chunk-registry.test.cpp", "validator.test.cpp", "server.test.cpp",
                 "p2p.test.cpp", "history.test.cpp", "state.test.cpp"
             };
             const auto file = suite.file.substr(suite.file.find_last_of("/\\") + 1);
@@ -128,9 +128,9 @@ namespace {
         return suites;
     }
 
-    bool capture_output(const fs::path &dir)
+    bool capture_output(const fs::path &file)
     {
-        const auto path = (dir / "output").string();
+        const auto path = file.string();
         if (!std::freopen(path.c_str(), "w", stderr)) {
             fmt::print(stdout, "Cannot redirect test output to {}\n", path);
             return false;
@@ -139,9 +139,9 @@ namespace {
         return true;
     }
 
-    void replay_output(const fs::path &dir)
+    void replay_output(const fs::path &file)
     {
-        if (std::ifstream output { dir / "output" }; output.peek() != std::char_traits<char>::eof())
+        if (std::ifstream output { file }; output.peek() != std::char_traits<char>::eof())
             std::cerr << output.rdbuf();
     }
 
@@ -149,7 +149,7 @@ namespace {
     {
         if (!fs::create_directory(worker))
             throw std::runtime_error("test worker directory already exists");
-        if (!capture_output(worker))
+        if (!capture_output(worker / "output"))
             return 1;
         turbo::set_test_env("TMPDIR", worker.string());
         turbo::set_test_env("TMP", worker.string());
@@ -165,7 +165,8 @@ namespace {
             const auto dir = worker.parent_path() / std::to_string(i);
             if (!fs::create_directory(dir))
                 continue;
-            if (!capture_output(dir))
+            // The output filename identifies the worker even if it dies before saving its report.
+            if (!capture_output(dir / worker.filename()))
                 return 1;
             const auto before = total;
             runner.on(suites[i]);
@@ -181,22 +182,39 @@ namespace {
         return failed ? 1 : 0;
     }
 
-    void collect_suite(const fs::path &dir, std::string_view file)
+    void collect_suite(const fs::path &dir, std::string_view file, std::string &owner)
     {
-        replay_output(dir);
+        if (!fs::is_directory(dir))
+            throw std::runtime_error("suite was never claimed");
+        for (const auto &entry: fs::directory_iterator(dir)) {
+            const auto name = entry.path().filename().string();
+            if (name.starts_with('w')) {
+                owner = name;
+                replay_output(entry.path());
+                break;
+            }
+        }
         if (!fs::is_regular_file(dir / "report"))
             throw std::runtime_error("missing suite report");
         auto report = turbo::zpp::load<suite_report>((dir / "report").string());
         if (report.file != file || !report.tests || report.timings.empty()
                 || report.failed_tests > report.tests || report.failed_assertions > report.assertions)
             throw std::runtime_error("invalid suite report");
+        results.insert(results.end(), std::make_move_iterator(report.timings.begin()), std::make_move_iterator(report.timings.end()));
         ++total.suites;
         total.tests += report.tests;
         total.assertions += report.assertions;
         total.failed_tests += report.failed_tests;
         total.failed_assertions += report.failed_assertions;
         total.elapsed += std::chrono::duration<double> { report.seconds };
-        results.insert(results.end(), std::make_move_iterator(report.timings.begin()), std::make_move_iterator(report.timings.end()));
+    }
+
+    std::string suite_path(std::string_view path)
+    {
+        constexpr std::string_view prefix = "turbo/";
+        const auto file = fs::path { path }.generic_string();
+        const auto pos = file.rfind(prefix);
+        return pos == file.npos ? file : file.substr(pos + prefix.size());
     }
 
     std::string suite_progress(const fs::path &root, const suite_list &suites)
@@ -204,7 +222,6 @@ namespace {
         size_t completed = 0;
         size_t pending = 0;
         std::string names;
-        constexpr std::string_view prefix = "turbo/";
         for (size_t i = 0; i < suites.size(); ++i) {
             const auto dir = root / std::to_string(i);
             std::error_code ec;
@@ -213,10 +230,8 @@ namespace {
             } else if (fs::is_directory(dir, ec)) {
                 ++pending;
                 if (pending <= 3) {
-                    const auto file = fs::path { suites[i].file }.generic_string();
-                    const auto pos = file.rfind(prefix);
                     names += pending == 1 ? ", pending " : ", ";
-                    names += std::string_view { file }.substr(pos == file.npos ? 0 : pos + prefix.size());
+                    names += suite_path(suites[i].file);
                 }
             } else {
                 break;
@@ -237,7 +252,7 @@ namespace {
         const auto root = fs::absolute(session.path());
         fmt::print(stderr, "Running {} suites in {} worker processes\n", suites.size(), count);
         std::fflush(stderr);
-        std::vector<int> statuses(count, -1);
+        std::vector<std::string> worker_errors(count, "did not return a status");
         const auto *profile = std::getenv("LLVM_PROFILE_FILE");
         if (!profile || !std::string_view { profile }.contains("%p"))
             turbo::set_test_env("LLVM_PROFILE_FILE", profile ? std::string { profile } + "-%p.profraw" : "default-%p.profraw");
@@ -246,7 +261,11 @@ namespace {
             turbo::scheduler sched { count };
             for (size_t i = 0; i < count; ++i) {
                 sched.submit("test-worker", 0, [&, i] {
-                    statuses[i] = turbo::run_test_worker(binary, (root / fmt::format("w{}", i)).string());
+                    try {
+                        worker_errors[i] = turbo::run_test_worker(binary, (root / fmt::format("w{}", i)).string());
+                    } catch (const std::exception &ex) {
+                        worker_errors[i] = ex.what();
+                    }
                 });
             }
             const bool ok = sched.process_ok(false);
@@ -269,31 +288,36 @@ namespace {
                 break;
         }
         const auto [ok, finished] = workers.get();
-        bool failed = !ok;
+        std::string errors;
+        if (!ok)
+            errors += "  Test worker scheduler failed\n";
         const std::chrono::duration<double> wall = finished - total.start;
         std::ofstream log { turbo::logger::init_log_path(), std::ios::app };
         for (size_t i = 0; i < count; ++i) {
             const auto worker = root / fmt::format("w{}", i);
             if (std::ifstream part { worker / "turbo.log" }; part.peek() != std::char_traits<char>::eof())
                 log << part.rdbuf();
-            if (statuses[i] != 0) {
-                fmt::print(stderr, "Test worker {} exited with status {}\n", i, statuses[i]);
-                replay_output(worker);
-                failed = true;
+            if (!worker_errors[i].empty()) {
+                errors += fmt::format("  Worker w{} {}\n", i, worker_errors[i]);
+                replay_output(worker / "output");
             }
         }
         for (size_t i = 0; i < suites.size(); ++i) {
+            std::string owner;
             try {
-                collect_suite(root / std::to_string(i), suites[i].file);
+                collect_suite(root / std::to_string(i), suites[i].file, owner);
             } catch (const std::exception &ex) {
-                fmt::print(stderr, "Cannot collect {}: {}\n", suites[i].file, ex.what());
-                failed = true;
+                errors += fmt::format("  NO REPORT  {}{} ({})\n", suite_path(suites[i].file),
+                    owner.empty() ? "" : " [" + owner + "]", ex.what());
             }
         }
-        return std::pair { failed ? 1 : 0, wall };
+        if (total.suites != suites.size())
+            errors += fmt::format("  Suites      {}/{} reported, {} missing or invalid\n"
+                "  Counts below cover reported suites only.\n", total.suites, suites.size(), suites.size() - total.suites);
+        return std::pair { std::move(errors), wall };
     }
 
-    int report_results(int status, std::chrono::duration<double> wall)
+    int report_results(std::chrono::duration<double> wall, std::string_view errors, int status=0)
     {
         std::ranges::sort(results, std::greater {}, &test_result::ms);
         std::ofstream report;
@@ -334,8 +358,8 @@ namespace {
             average(seconds * 1'000'000, total.assertions, "us"), total.assertions,
             average(seconds * 1'000, total.suites, "ms"), total.suites);
 
-        const bool failed = status != 0 || total.failed_tests || total.failed_assertions;
-        std::string summary;
+        const bool failed = status != 0 || !errors.empty() || total.failed_tests || total.failed_assertions;
+        std::string summary = failed ? "Test run failed\n" : "All tests passed\n";
         if (total.failed_assertions) {
             for (const auto &result: results) {
                 if (result.direct_failures)
@@ -343,8 +367,9 @@ namespace {
                         result.direct_failures, result.direct_failures == 1 ? "" : "s");
             }
         }
-        summary += fmt::format("{}\n  Tests       {} total, {} failed\n  Assertions  {} total, {} failed",
-            failed ? "Test run failed" : "All tests passed", total.tests, total.failed_tests, total.assertions, total.failed_assertions);
+        summary += errors;
+        summary += fmt::format("  Tests       {} total, {} failed\n  Assertions  {} total, {} failed",
+            total.tests, total.failed_tests, total.assertions, total.failed_assertions);
         fmt::print(stderr, "\n{}\n", summary);
         turbo::logger::info("{}", summary);
         return failed ? 1 : 0;
@@ -362,7 +387,7 @@ int main(const int argc, const char **argv)
     if (filter != "*" && filter != "--test-worker") {
         turbo::test_config::runner().suppress_summary();
         const auto status = turbo::run_tests(argc, argv);
-        return report_results(status, total.elapsed);
+        return report_results(total.elapsed, {}, status);
     }
     try {
         const auto suites = ordered_suites();
@@ -371,8 +396,8 @@ int main(const int argc, const char **argv)
                 throw std::runtime_error("missing test worker directory");
             return run_worker(argv[0], argv[2], suites);
         }
-        const auto [status, wall] = run_parallel(argv[0], suites);
-        return report_results(status, wall);
+        const auto [errors, wall] = run_parallel(argv[0], suites);
+        return report_results(wall, errors);
     } catch (const std::exception &ex) {
         fmt::print(stderr, "Test runner failed: {}\n", ex.what());
         return 1;

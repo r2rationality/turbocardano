@@ -5,7 +5,7 @@
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
 #include <turbo/cardano/common/types.hpp>
-#include <turbo/index/common.hpp>
+#include <turbo/cardano/common/common.hpp>
 
 namespace turbo::index::vrf {
     struct item {
@@ -20,31 +20,5 @@ namespace turbo::index::vrf {
         cardano::vrf_proof leader_proof {};
         cardano::vrf_result nonce_result {};
         cardano::vrf_proof nonce_proof {};
-
-        constexpr static auto serialize(auto &archive, auto &self)
-        {
-            return archive(self.slot, self.era, self.kes_counter, self.protocol_ver, self.pool_id, self.prev_hash,
-                self.vkey, self.leader_result, self.leader_proof, self.nonce_result, self.nonce_proof);
-        }
-
-        bool operator<(const item &b) const
-        {
-            return slot < b.slot;
-        }
     };
-
-    struct chunk_indexer: chunk_indexer_one_epoch<item> {
-        using chunk_indexer_one_epoch::chunk_indexer_one_epoch;
-    protected:
-        void _index_epoch(const cardano::block_container &blk, data_type &idx) override
-        {
-            if (blk->era() >= 2) {
-                const auto vrf = blk->vrf();
-                const auto kes = blk->kes();
-                idx.emplace_back(blk->slot(), blk->era(), kes.counter, blk->protocol_ver(), blk->issuer_hash(), blk->prev_hash(),
-                    vrf.vkey, vrf.leader_result, vrf.leader_proof, vrf.nonce_result, vrf.nonce_proof);
-            }
-        }
-    };
-    using indexer = indexer_one_epoch<chunk_indexer>;
 }

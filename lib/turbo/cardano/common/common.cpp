@@ -125,7 +125,7 @@ namespace turbo::cardano {
 
 #include <turbo/cardano/ledger/rules/utxos/witnesses.ipp>
 
-    json::object tx_base::to_json(const tail_relative_stake_map &tail_relative_stake) const
+    json::object tx_base::to_json() const
     {
         json::array inputs {};
         foreach_input([&](const auto &tx_in) {
@@ -142,8 +142,7 @@ namespace turbo::cardano {
                 { "slot", block().slot_object().to_json() },
                 { "fee", fmt::format("{}", fee()) },
                 { "inputs", std::move(inputs) },
-                { "outputs", std::move(outputs) },
-                { "relativeStake", slot_relative_stake(tail_relative_stake, block().slot()) }
+                { "outputs", std::move(outputs) }
         };
     }
 

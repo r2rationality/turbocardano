@@ -436,6 +436,8 @@ namespace turbo::plutus::uplc {
                         return { _alloc, type_tag::bls12_381_g1_element };
                     if (typ == "bls12_381_G2_element")
                         return { _alloc, type_tag::bls12_381_g2_element };
+                    if (typ == "bls12_381_mlresult")
+                        return { _alloc, type_tag::bls12_381_ml_result };
                     throw error{"unexpected token '{}' at pos: {}", typ, _pos};
                 case 'd':
                     if (typ != "data") [[unlikely]]

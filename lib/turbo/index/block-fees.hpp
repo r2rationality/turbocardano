@@ -7,8 +7,7 @@
 
 #include <turbo/cardano/common/types.hpp>
 #include <turbo/cardano/conway/block.hpp>
-#include <turbo/index/common.hpp>
-#include <turbo/cardano/ledger/rules/utxos/transition.hpp>
+#include <turbo/cardano/common/common.hpp>
 
 namespace turbo::index::block_fees {
     struct item {
@@ -31,13 +30,6 @@ namespace turbo::index::block_fees {
             return memcmp(issuer_id.data(), b.issuer_id.data(), issuer_id.size()) < 0;
         }
     };
-
-    struct chunk_indexer: chunk_indexer_one_epoch<item> {
-        using chunk_indexer_one_epoch::chunk_indexer_one_epoch;
-    protected:
-#include <turbo/cardano/ledger/rules/block-body/index.ipp>
-    };
-    using indexer = indexer_one_epoch<chunk_indexer>;
 }
 
 #endif //!DAEDALUS_TURBO_INDEX_BLOCK_FEES_HPP

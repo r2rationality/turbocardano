@@ -4,6 +4,6 @@
 #include <string>
 
 namespace turbo {
-    int run_test_worker(std::string binary, std::string directory);
+    [[nodiscard]] std::string run_test_worker(std::string binary, std::string directory);
     void set_test_env(const char *name, const std::string &value);
 }

@@ -79,26 +79,6 @@ suite cardano_common_suite = [] {
             expect(cardano::slot { 4514400, cfg }.chunk_id() == 209ULL);
             expect(cardano::slot { 4557600, cfg }.chunk_id() == 211ULL);
         };
-        "tx_size"_test = [] {
-            for (const auto &[sz, exp_sz]: {
-                std::pair { 0U, 0U },
-                std::pair { 55U, 256U },
-                std::pair { 256U, 256U },
-                std::pair { 512U, 512U },
-                std::pair { 600U, 768U },
-                std::pair { 16384U, 16384U },
-                std::pair { 16385U, 16640U },
-                std::pair { 32768U, 32768U },
-                std::pair { 32769U, 33024U },
-                std::pair { 65200U, 65280U },
-                std::pair { 65280U, 65280U }
-            }) {
-                expect(cardano::tx_size { sz } == exp_sz) << "tx_size" << sz << "=>" << cardano::tx_size { sz } << "!=" << exp_sz;
-            }
-            expect(boost::ut::throws<error>([]() { cardano::tx_size { 655281 }; }));
-            expect(boost::ut::throws<error>([]() { cardano::tx_size { 65536 }; }));
-            expect(boost::ut::throws<error>([]() { cardano::tx_size { 100000 }; }));
-        };
         "tx_out_idx"_test = [] {
             for (const auto &[idx, exp_idx]: {
                 std::pair { 0U, 0U },

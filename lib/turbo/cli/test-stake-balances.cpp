@@ -37,7 +37,7 @@ namespace turbo::cli::test_stake_balances {
             const double max_pct = std::stod(opts.at("sample-ratio-max").value());
             timer t { "complete test", logger::level::info };
             auto [ledger_stake_dist, ledger_slot] = parse_ledger_snapshot(ledger_path);
-            chunk_registry cr { data_dir, chunk_registry_settings_t { .mode=chunk_registry::mode::index } };
+            chunk_registry cr { data_dir, chunk_registry_settings_t { .mode=chunk_registry::mode::store } };
             reconstructor r { cr };
             if (ledger_slot != r.last_slot()) [[unlikely]]
                 throw error{"ledger last slot: {} does not match raw data last slot: {}", ledger_slot, r.last_slot()};
@@ -47,7 +47,6 @@ namespace turbo::cli::test_stake_balances {
         struct test_error {
             stake_ident id {};
             uint64_t balance_expected = 0;
-            uint64_t balance_actual = 0;
             int64_t diff = 0;
             size_t tx_count = 0;
 
@@ -63,66 +62,45 @@ namespace turbo::cli::test_stake_balances {
         };
         using stake_list = std::vector<stake_item>;
 
-        static void verify_sample(reconstructor &r, const stake_list &stake_dist, double min_pct, double max_pct)
+        static void verify_sample(const reconstructor &r, const stake_list &stake_dist, double min_pct, double max_pct)
         {
             timer t { "verify sample" };
             std::seed_seq seed { 0, 1, 2, 3, 4, 5 };
             std::default_random_engine rnd { seed };
             std::uniform_real_distribution<double> dist { 0.0, 1.0 };
             double cum_rel_diff = 0;
-            std::vector<double> timings {};
-            std::vector<test_error> errors {};
-            size_t num_except = 0;
-
-            auto sample_pct = max_pct - min_pct;
-            logger::info("distribution size: {} sample size: {:0.2f}% estimated number of ids: {}",
-                stake_dist.size(), sample_pct * 100, static_cast<size_t>(stake_dist.size() * sample_pct));
-            size_t sample_no = 0;
+            std::vector<test_error> errors;
+            std::vector<stake_ident> ids;
             for (const auto &item: stake_dist) {
-                if (min_pct > 0.0 || max_pct < 1.0) {
-                    auto pass = dist(rnd);
-                    if (pass < min_pct || pass >= max_pct)
-                        continue;
-                }
-                sample_no++;
-                try {
-                    timer rt { fmt::format("verify sample {}: {}", sample_no, item.id), logger::level::info };
-                    history h = r.find_history(item.id);
-                    uint64_t bal = h.utxo_balance();
-                    if (bal != item.balance) {
-                        test_error te { item.id, item.balance, bal, (int64_t)te.balance_actual - (int64_t)te.balance_expected, h.transactions.size() };
-                        logger::warn("{} the computed balance differs by {} ADA", te.id, cardano::balance_change { te.diff });
-                        cum_rel_diff += te.diff_rel();
-                        errors.emplace_back(std::move(te));
-                    }
-                    timings.emplace_back(rt.stop());
-                } catch (std::exception &ex) {
-                    ++num_except;
-                    logger::error("sample: {} stake_id: {} message: {}", sample_no, item.id, ex.what());
+                const auto pass = dist(rnd);
+                if (pass >= min_pct && pass < max_pct)
+                    ids.emplace_back(item.id);
+            }
+            logger::info("checking {} of {} stake balances", ids.size(), stake_dist.size());
+            const auto histories = r.find_stake_histories(ids);
+            for (const auto &item: stake_dist) {
+                const auto it = histories.find(item.id);
+                if (it == histories.end())
+                    continue;
+                const auto &h = it->second;
+                const auto balance = h.balance.coins;
+                if (balance != item.balance) {
+                    const auto diff = numeric_cast<int64_t>(balance) - numeric_cast<int64_t>(item.balance);
+                    const auto &te = errors.emplace_back(item.id, item.balance, diff, h.transactions.size());
+                    cum_rel_diff += te.diff_rel();
                 }
             }
             std::ostringstream log_msg {};
-            log_msg << "correct: " << (sample_no - errors.size() - num_except) << "/" << sample_no;
-            if (errors.size() > 0) {
+            log_msg << "correct: " << (ids.size() - errors.size()) << "/" << ids.size();
+            if (!errors.empty())
                 log_msg << ", among the incorrect the mean rel. diff is " << cum_rel_diff * 100 / errors.size() << "%";
-            }
-            if (num_except > 0) {
-                log_msg << ", failed to reconstruct: " << num_except << " stake addresses";
-            }
             log_msg << '\n';
-            if (sample_no > 0) {
-                log_msg << "reconstruction time" << std::fixed << std::setprecision(6)
-                    << " mean: " << accumulate(timings.begin(), timings.end(), (double)0.0) / timings.size() << " secs"
-                    << " max: " << *max_element(timings.begin(), timings.end()) << " secs"
-                    << " min: " << *min_element(timings.begin(), timings.end()) << " secs"
-                    << '\n';
-            }
             sort(errors.begin(), errors.end(), [](const auto &a, const auto &b) { return a.tx_count < b.tx_count; });
             for (const auto &te: errors | rv::take(10)) {
                 log_msg
                     << fmt::format("{}", te.id)
                     << " tx count: " << te.tx_count
-                    << " differs by " << te.diff / 1'000'000u << "." << std::abs(te.diff) % 1'000'000u << " ADA"
+                    << " differs by " << fmt::format("{}", cardano::balance_change { te.diff }) << " ADA"
                     << " or " << te.diff_rel() * 100 << "%"
                     << '\n';
             }

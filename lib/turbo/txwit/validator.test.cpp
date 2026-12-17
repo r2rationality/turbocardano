@@ -7,9 +7,7 @@
 #include <turbo/common/test.hpp>
 #include <turbo/cardano/ledger/state.hpp>
 #include <turbo/cardano/common/block-producer.hpp>
-#include <turbo/index/utxo.hpp>
-#include <turbo/index/block-fees.hpp>
-#include <turbo/index/timed-update.hpp>
+#include <turbo/index/updates.hpp>
 #include <turbo/storage/test.hpp>
 #include <turbo/sync/mocks.hpp>
 #include "validator.hpp"
@@ -62,7 +60,7 @@ suite txwit_validator_suite = [] {
             expect_equal(st.end_offset(), uint64_t { 0 });
         };
 
-        "Dijkstra proposals, votes and donations survive validation and indexing"_test = [] {
+        "Dijkstra proposals, votes and donations survive validation and ledger update collection"_test = [] {
             using namespace cardano;
             const configs_dir files { configs_dir::network_path("musashi") };
             const cardano::config cfg { files };
@@ -115,43 +113,33 @@ suite txwit_validator_suite = [] {
                 .bytes(cardano_kes_signature_data {}).raw_cbor(body.cbor());
             const parsed_block parsed { block.cbor(), cfg };
             const file::tmp_directory dir { "dijkstra-governance" };
-            index::timed_update::indexer updates { dir.path(), "timed-update", sched };
-            index::block_fees::indexer fees { dir.path(), "block-fees", sched };
-            {
-                indexer::chunk_indexer_list_t indices;
-                indices.emplace_back(updates.make_chunk_indexer("update", 0));
-                indices.emplace_back(fees.make_chunk_indexer("update", 0));
-                indices.index_block(parsed.blk);
-            }
-            std::vector<index::timed_update::item> indexed_updates;
-            turbo::zpp::load_zstd(indexed_updates, updates.chunk_path("update", 0) + ".bin");
-            expect_equal(indexed_updates.size(), 6);
-            expect(std::ranges::any_of(indexed_updates, [&](const auto &item) {
+            index::ledger_updates delta;
+            delta.collect(parsed.blk);
+            expect_equal(delta.timed.size(), 6);
+            expect(std::ranges::any_of(delta.timed, [&](const auto &item) {
                 const auto *proposal = std::get_if<proposal_t>(&item.update);
                 if (!proposal)
                     return false;
                 return std::ranges::equal(proposal->id.tx_id, tx_id)
                     && proposal->procedure.deposit == st.params().gov_action_deposit;
             }));
-            expect(std::ranges::any_of(indexed_updates, [](const auto &item) {
+            expect(std::ranges::any_of(delta.timed, [](const auto &item) {
                 const auto *prelude = std::get_if<index::timed_update::conway_tx_prelude>(&item.update);
                 return prelude && prelude->has_proposals;
             }));
-            expect(std::ranges::any_of(indexed_updates, [&](const auto &item) {
+            expect(std::ranges::any_of(delta.timed, [&](const auto &item) {
                 const auto *vote = std::get_if<conway::vote_info_t>(&item.update);
                 if (!vote)
                     return false;
                 return vote->action_id == gov_action_id_t { tx_id, 0 } && std::ranges::equal(vote->voter.hash, key);
             }));
-            expect(std::ranges::any_of(indexed_updates, [&](const auto &item) {
+            expect(std::ranges::any_of(delta.timed, [&](const auto &item) {
                 const auto *prelude = std::get_if<index::timed_update::conway_tx_prelude>(&item.update);
                 return prelude && prelude->voting_dreps.contains(credential_t { key, false });
             }));
-            std::vector<index::block_fees::item> indexed_fees;
-            turbo::zpp::load_zstd(indexed_fees, fees.chunk_path("update", 0) + ".bin");
-            expect(fatal(indexed_fees.size() == 1));
-            expect_equal(indexed_fees.front().donations, donation);
-            expect_equal(indexed_fees.front().fees, 2 * fee);
+            expect(fatal(delta.blocks.size() == 1));
+            expect_equal(delta.blocks.front().donations, donation);
+            expect_equal(delta.blocks.front().fees, 2 * fee);
 
             storage::chunk_fixture_t fixture { dir.path(), cfg };
             fixture.add(0, block.cbor());
@@ -292,16 +280,10 @@ suite txwit_validator_suite = [] {
 
             const file::tmp_directory dir { "same-block-collateral-return" };
             scheduler sched { 4 };
-            index::utxo::indexer index { dir.path(), "utxo", sched };
-            {
-                indexer::chunk_indexer_list_t indices;
-                indices.emplace_back(index.make_chunk_indexer("update", 0));
-                indices.index_block(parsed.blk);
-            }
-            cardano::txo_map indexed;
-            turbo::zpp::load_zstd(indexed, index.chunk_path("update", 0) + ".bin");
-            expect_equal(indexed.size(), 1);
-            expect(!indexed.contains(returned));
+            index::ledger_updates delta;
+            delta.collect(parsed.blk);
+            expect_equal(delta.utxos.size(), 1);
+            expect(!delta.utxos.contains(returned));
 
             storage::chunk_fixture_t fixture { dir.path(), cfg };
             fixture.add(0, bytes);
@@ -324,7 +306,7 @@ suite txwit_validator_suite = [] {
             txwit::processor proc { source, st };
             proc.apply({ &source.chunks().begin()->second }, {}, {}, txwit::witness_type::none);
             expect_equal(st.end_offset(), bytes.size());
-            expect(st.utxos() == indexed);
+            expect(st.utxos() == delta.utxos);
         };
 
         "direct and queued batches reject invalid signatures before ledger application"_test = [] {
@@ -382,7 +364,7 @@ suite txwit_validator_suite = [] {
             }
         };
 
-        "epoch setup gates ledger application"_test = [&] {
+        "epoch setup precedes ledger application"_test = [&] {
             cardano::ledger::state st { cr.config(), cr.sched() };
             txwit::processor proc { cr, st };
             storage::chunk_cptr_list chunks;
@@ -392,19 +374,11 @@ suite txwit_validator_suite = [] {
                 chunks.push_back(&chunk);
             }
             size_t setup_calls = 0;
-            proc.apply({}, {}, target, txwit::witness_type::all, [&] {
-                ++setup_calls;
-                return false;
-            });
+            proc.apply({}, {}, target, txwit::witness_type::all, [&] { ++setup_calls; });
             expect_equal(setup_calls, 1);
-            proc.apply(chunks, {}, target, txwit::witness_type::all, [&] {
-                ++setup_calls;
-                return false;
-            });
-            expect_equal(setup_calls, 2);
             expect_equal(st.end_offset(), 0);
             expect(throws([&] {
-                proc.apply(chunks, {}, target, txwit::witness_type::all, [&]() -> bool {
+                proc.apply(chunks, {}, target, txwit::witness_type::all, [&] {
                     throw error("epoch setup failed");
                 });
             }));
@@ -413,9 +387,8 @@ suite txwit_validator_suite = [] {
                 ++setup_calls;
                 expect_equal(st.end_offset(), 0);
                 st.start_epoch(0);
-                return true;
             });
-            expect_equal(setup_calls, 3);
+            expect_equal(setup_calls, 2);
             expect_equal(proc.end_offset(), target->end_offset);
             expect_equal(st.end_offset(), target->end_offset);
         };

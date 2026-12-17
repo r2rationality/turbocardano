@@ -3,7 +3,7 @@
 >
 > TurboCardano is transitioning to a full, block-producing Cardano node. To simplify conformance testing, audits and further development, several legacy features have been removed from the `main` branch, including Turbo validation and on-the-fly wallet history indexing.
 >
-> Going forward, all transaction witnesses will be fully validated. Depending on the use case (e.g., bulk synchronization or block forwarding), validation will be either **immediate** or **optimistic**. Optimistic validation defers verification for parallel execution and rolls back to the latest fully validated chain point if verification fails.
+> `sync` and `revalidate` verify all transaction witnesses by default. Both accept `--validation=none` to skip witness checks. The `node-api` follower always verifies witnesses.
 >
 > If you encounter issues or have questions, please [open a GitHub issue](https://github.com/r2rationality/turbocardano/issues/new).
 
@@ -50,12 +50,11 @@ With the core functionally mostly complete now, the focus has shifted to testing
 - **Parallelized validation mechanisms:**
   - Consensus validation according to Ouroboros Praos/Genesis rules.
   - Parallelized transaction witness validation via the [C++ Plutus Machine](lib/turbo/plutus).
-  - Consensus-based witness validation ("Turbo validation"), as detailed in [On the Security of Wallet Nodes in the Cardano Blockchain](./doc/2024-sierkov-on-wallet-security.pdf)
 - **Optimized blockchain data storage:**
   - Compressed local storage of blockchain data (**~4.5x reduction in size**).
-- **Advanced transaction and balance querying mechanisms**
-  - Interactive balance and transaction history reconstruction for both stake and payment addresses.
-  - Searchable transaction data with fast query capabilities.
+- **On-demand queries**
+  - Reconstruct balances and transaction histories for stake and payment addresses.
+  - Look up transactions by hash.
 
 ## Features deprecated due to lack of funding
 - **Standalone Desktop UI**
@@ -71,10 +70,7 @@ With the core functionally mostly complete now, the focus has shifted to testing
 - **RAM:**
   - **16–32 GB** depending on the CPU core count (*mores cores require more RAM*).
   - The more cores a CPU has, the more RAM is needed.
-- **Storage:** A fast (PCIe gen 4) SSD with at least 120 GB of free space, allocated as follows:
-  - **50 GB** – Compressed blockchain data.
-  - **50 GB** – Indices and temporary storage for indexing.
-  - **20 GB** – Ledger state snapshots.
+- **Storage** – A fast SSD with space for the compressed chain, ledger snapshots and temporary validation data.
 - **Internet:** A stable **250 Mbps or faster** connection is required for efficient incremental blockchain synchronization.
 
 # Test it yourself
@@ -107,7 +103,7 @@ docker build -t tada -f Dockerfile.test .
 >   As a result, sync from a bootstrap server will be **four-to-five times slower** than it can be once compression is enabled in the future.
 > - An example of how to launch the experimental service supporting **CIP-0150** is provided below. 
 
-Download, validate, and prepare for querying a copy of the Cardano blockchain from Cardano bootstrap nodes:
+Download and validate the Cardano blockchain from Cardano bootstrap nodes.
 ```
 docker run -it --rm -v turbo:/data tada sync /data
 ```
@@ -132,7 +128,9 @@ The `node-api` server follows a random upstream peer by default and publishes va
 docker run -it --rm -v turbo2:/data tada sync /data --peer-host=172.17.0.2
 ```
 
-Reconstruct the latest balance and transaction history of a stake key:
+The following queries scan local chain data in parallel. `tx-info` looks for the transaction hash in one pass. `stake-history` and `pay-history` first find matching outputs, then scan for spends starting with the first partition that contained a match. Query time grows with chain size. Existing wallet indexes are ignored and left on disk.
+
+Reconstruct the latest balance and transaction history of a stake key.
 ```
 docker run -it --rm -v turbo:/data tada stake-history /data stake1uxw70wgydj63u4faymujuunnu9w2976pfeh89lnqcw03pksulgcrg
 ```
@@ -147,7 +145,7 @@ Show information about a transaction:
 docker run -it --rm -v turbo:/data tada tx-info /data 357D47E9916B7FE949265F23120AEED873B35B97FB76B9410C323DDAB5B96D1A
 ```
 
-(Optional) Revalidate consensus since genesis for benchmark purposes:
+(Optional) Revalidate consensus and transaction witnesses from genesis.
 ```
 docker run -it --rm -v turbo:/data tada revalidate /data
 ```

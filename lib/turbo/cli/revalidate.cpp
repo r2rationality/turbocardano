@@ -16,7 +16,7 @@ namespace turbo::cli::validate {
             cmd.desc = "revalidate the blockchain in <data-dir> from scratch";
             cmd.args.expect({ "<data-dir>" });
             cmd.opts.emplace("max-epoch", "validate and keep data only up to and including this epoch");
-            cmd.opts.try_emplace("validation", "validation mode to use: none, turbo, full", "turbo");
+            cmd.opts.try_emplace("validation", "transaction witness validation (full or none)", "full");
         }
 
         void run(const arguments &args, const options &opts) const override
@@ -27,8 +27,8 @@ namespace turbo::cli::validate {
             if (const auto opt_it = opts.find("max-epoch"); opt_it != opts.end() && opt_it->second)
                 max_epoch = std::stoull(*opt_it->second);
             const auto validation_mode = sync::validation_mode_from_text(opts.at("validation").value());
-            progress_guard pg { "parse", "merge", "validate" };
-            chunk_registry cr { data_dir };
+            progress_guard pg { "parse", "validate" };
+            chunk_registry cr { data_dir, chunk_registry_settings_t { .validation=validation_mode } };
             auto max_block = cr.tip();
             if (max_epoch) {
                 max_block.reset();
@@ -53,7 +53,6 @@ namespace turbo::cli::validate {
                 const scope_exit progress_proc_cleanup { [&] {
                     cr.remove_processor(progress_proc);
                 } };
-                cr.validation(validation_mode);
                 cr.revalidate(max_block);
                 if (max_epoch)
                     cr.remover().remove();

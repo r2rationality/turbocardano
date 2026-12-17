@@ -39,7 +39,7 @@ namespace turbo::cli::test_ledger_export {
             };
             const auto refs = node_snapshot::discover(orig_dir, epoch_option("from", 0),
                 epoch_option("to", std::numeric_limits<uint64_t>::max()));
-            chunk_registry cr { data_dir };
+            chunk_registry cr { data_dir, chunk_registry_settings_t { .validation=sync::validation_mode_t::none } };
             sync::p2p::syncer syncr { cr };
             std::optional<cardano::network::address> addr;
             if (const auto it = opts.find("host"); it != opts.end() && it->second)
@@ -62,7 +62,7 @@ namespace turbo::cli::test_ledger_export {
                 if (cr.validator().can_export(point) != target.slot) {
                     if (point && cr.max_slot() > target.slot) cr.truncate(*point);
                     if (const auto tip = cr.tip(); !tip || tip->slot < target.slot)
-                        syncr.sync(syncr.find_peer(addr), target.slot, sync::validation_mode_t::none);
+                        syncr.sync(syncr.find_peer(addr), target.slot);
                     point = cr.tip();
                     if (!point || point->slot != target.slot || point->hash != target.hash || point->height != target.height)
                         throw error{"could not reach the reference chain point for epoch {}", ref.epoch};

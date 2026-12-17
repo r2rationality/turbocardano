@@ -56,32 +56,6 @@ namespace turbo::cardano {
 
     using multi_balance_change = flat_map<std::string, int64_t>;
 
-    struct tx_size {
-        constexpr static auto serialize(auto &archive, auto &self)
-        {
-            return archive(self._size);
-        }
-
-        tx_size(): _size { 0 }
-        {
-        }
-        
-        tx_size(size_t sz)
-        {
-            size_t packed_sz = sz >> 8;
-            if (packed_sz >= 256 || (packed_sz == 255 && sz & 0xFF)) [[unlikely]] throw error{"tx size is too big: {}!", sz};
-            if (sz & 0xFF) ++packed_sz;
-            _size = (uint8_t)packed_sz;
-        }
-
-        operator std::size_t() const
-        {
-            return (size_t)(_size) << 8;
-        }
-    private:
-        uint8_t _size;
-    };
-
     struct cert_idx {
 
         cert_idx(): _idx { 0 } {}
@@ -456,8 +430,6 @@ namespace turbo::cardano {
         static block_meta_map from_cbor(cbor::zero2::value &);
     };
 
-    using tail_relative_stake_map = flat_map<point, double>;
-
     struct wit_cnt {
         size_t vkey = 0;
         size_t native_script = 0;
@@ -637,15 +609,6 @@ namespace turbo::cardano {
     };
 
     struct tx_base {
-        static double slot_relative_stake(const tail_relative_stake_map &tail_relative_stake, const uint64_t slot)
-        {
-            if (tail_relative_stake.empty())
-                return 0.0;
-            if (const auto it = tail_relative_stake.lower_bound(point { .slot=slot }); it != tail_relative_stake.end())
-                return it->second;
-            return 1.0;
-        }
-
         tx_base(const block_base &blk, const uint64_t blk_offset, const size_t idx, const bool invalid):
             _blk { blk },
             _blk_offset { numeric_cast<uint32_t>(blk_offset) },
@@ -760,7 +723,7 @@ namespace turbo::cardano {
             throw error{"transaction witnesses have not been parsed for TX #{}", hash()};
         }
 
-        json::object to_json(const tail_relative_stake_map &) const;
+        json::object to_json() const;
     protected:
         friend block_base;
 

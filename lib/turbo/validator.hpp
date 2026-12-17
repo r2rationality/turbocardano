@@ -6,23 +6,20 @@
 
 #include <chrono>
 #include <span>
-#include <turbo/indexer.hpp>
+#include <turbo/chunk-registry-fwd.hpp>
+#include <turbo/storage/chunk-info.hpp>
 #include <turbo/cardano/ledger/node-format.hpp>
 
 namespace turbo::cardano::ledger {
     struct state;
 }
 
-namespace turbo::validator {
-    enum class validation_mode { turbo, full, none };
-    struct deferred_validation_error: error {
-        uint64_t validated_offset;
+namespace turbo::index {
+    struct chunk_updates;
+}
 
-        deferred_validation_error(uint64_t offset, const std::exception &cause)
-            : error{"deferred validation failed", cause}, validated_offset{offset}
-        {
-        }
-    };
+namespace turbo::validator {
+    enum class validation_mode { full, none };
 
     static constexpr std::string_view validate_task{"validate"};
     static constexpr std::string_view validate_leaders_task{"validate-epoch"};
@@ -53,34 +50,19 @@ namespace turbo::validator {
         uint64_t end_offset;
         uint64_t last_slot;
         bool exportable;
-        std::optional<uint64_t> trusted_authority_epoch;
-        uint64_t certified_core_offset;
         uint64_t format_version = snapshot_format_version;
         std::optional<cardano::block_hash> block_hash {};
         bool full_validation = false;
 
         static snapshot from_json(const json::value &j);
-        snapshot(const cardano::ledger::state &st, std::optional<uint64_t> trusted_authority_epoch_,
-            uint64_t certified_core_offset_);
+        explicit snapshot(const cardano::ledger::state &st);
         snapshot(uint64_t epoch_, uint64_t end_offset_, uint64_t last_slot_, bool exportable_,
             uint64_t format_version_=snapshot_format_version);
-        snapshot(uint64_t epoch_, uint64_t end_offset_, uint64_t last_slot_, bool exportable_,
-            std::optional<uint64_t> trusted_authority_epoch_, uint64_t certified_core_offset_,
-            uint64_t format_version_);
         json::object to_json() const;
         bool matches(const storage::chunk_map &chunks) const;
 
-        bool operator==(const snapshot &o) const
-        {
-            return epoch == o.epoch && end_offset == o.end_offset && last_slot == o.last_slot
-                && exportable == o.exportable && trusted_authority_epoch == o.trusted_authority_epoch
-                && certified_core_offset == o.certified_core_offset && format_version == o.format_version
-                && block_hash == o.block_hash && full_validation == o.full_validation;
-        }
-
+        bool operator==(const snapshot &) const =default;
     };
-
-    extern indexer::indexer_map default_indexers(const std::string &data_dir, scheduler &sched=scheduler::get());
 
     struct undo_window_t {
         uint64_t begin_offset;
@@ -90,10 +72,11 @@ namespace turbo::validator {
 
     struct incremental {
         explicit incremental(chunk_registry &cr, const storage::chunk_map &chunks, bool validate_vrf=true,
-            std::optional<validation_mode> mode={}, size_t max_undo_bytes=0);
+            validation_mode mode=validation_mode::full, size_t max_undo_bytes=0);
         ~incremental();
         [[nodiscard]] cardano::amount unspent_reward(const cardano::stake_ident &id) const;
-        [[nodiscard]] cardano::optional_point core_tip() const;
+        index::chunk_updates make_updates() const;
+        void submit_updates(const storage::chunk_info &, buffer, index::chunk_updates &&);
         [[nodiscard]] cardano::optional_slot can_export(const cardano::optional_point &immutable_tip) const;
         std::string node_export(const std::filesystem::path &ledger_dir, const cardano::optional_point &immutable_tip, int prio=1000,
             cardano::ledger::node_format format=cardano::ledger::node_format::legacy) const;

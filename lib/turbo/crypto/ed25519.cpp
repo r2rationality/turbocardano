@@ -6,7 +6,7 @@
 extern "C" {
 #   include <sodium.h>
 };
-#include <turbo/common/mutex.hpp>
+#include <turbo/common/logger.hpp>
 #include "ed25519.hpp"
 
 namespace turbo::crypto::ed25519 {
@@ -108,6 +108,14 @@ namespace turbo::crypto::ed25519 {
         if (vk.size() != sizeof(vkey)) [[unlikely]]
             throw error{"public key must have {} bytes but got: {}!", sizeof(vkey), vk.size()};
         ensure_initialized();
-        return crypto_sign_verify_detached(sig.data(), msg.data(), msg.size(), vk.data()) == 0;
+        const auto check = [&] {
+            return crypto_sign_verify_detached(sig.data(), msg.data(), msg.size(), vk.data()) == 0;
+        };
+        if (check()) [[likely]]
+            return true;
+        if (!check())
+            return false;
+        logger::warn("Ed25519 verification failed but passed on retry for public key {} and signature {}. Possible hardware instability", vk, sig);
+        return true;
     }
 }

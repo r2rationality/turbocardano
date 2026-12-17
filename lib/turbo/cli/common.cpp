@@ -8,7 +8,7 @@
 namespace turbo::cli::common {
     void add_opts(config &cmd)
     {
-        cmd.opts.try_emplace("mode", "<store|index|validate> the activities to performed during synchronization", "validate");
+        cmd.opts.try_emplace("mode", "<store|validate> open stored blocks read-only or maintain the ledger", "validate");
     }
 
     chunk_registry::mode cr_mode(const options &opts)
@@ -16,8 +16,6 @@ namespace turbo::cli::common {
         const auto &mode_s = opts.at("mode").value();
         if (mode_s == "store")
             return chunk_registry::mode::store;
-        if (mode_s == "index")
-            return chunk_registry::mode::index;
         if (mode_s == "validate")
             return chunk_registry::mode::validate;
         throw error{"unsupported mode: '{}'", mode_s};

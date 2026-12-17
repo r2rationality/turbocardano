@@ -4,6 +4,7 @@
  * Copyright (c) 2024-2026 R2 Rationality OÜ (info at r2rationality dot com)
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
+#include <numeric>
 #include <turbo/chunk-registry.hpp>
 
 namespace turbo::storage {

@@ -14,7 +14,7 @@ namespace turbo::cli::stake_history {
         {
             cmd.name = "stake-history";
             cmd.desc = "list all transactions referencing a given stake address";
-            cmd.args.expect({ "<data-dir>", "<pay-addr>" });
+            cmd.args.expect({ "<data-dir>", "<stake-addr>" });
         }
 
         void run(const arguments &args) const override
@@ -24,7 +24,7 @@ namespace turbo::cli::stake_history {
             cardano::address_buf addr_raw { args.at(1) };
             if (addr_raw.size() == 28)
                 addr_raw.insert(addr_raw.begin(), 0xE1);
-            chunk_registry cr { data_dir, chunk_registry_settings_t { .mode=chunk_registry::mode::index } };
+            chunk_registry cr { data_dir, chunk_registry_settings_t { .mode=chunk_registry::mode::store } };
             reconstructor r { cr };
             cardano::address addr { addr_raw };
             const auto id = addr.stake_id();

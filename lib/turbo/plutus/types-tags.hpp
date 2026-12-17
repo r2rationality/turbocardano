@@ -223,9 +223,9 @@ namespace fmt {
                 case type::pair: return fmt::format_to(ctx.out(), "pair");
                 case type::application: return fmt::format_to(ctx.out(), "apply");
                 case type::data: return fmt::format_to(ctx.out(), "data");
-                case type::bls12_381_g1_element: return fmt::format_to(ctx.out(), "bls12_381_g1_element");
-                case type::bls12_381_g2_element: return fmt::format_to(ctx.out(), "bls12_381_g2_element");
-                case type::bls12_381_ml_result: return fmt::format_to(ctx.out(), "bls12_381_ml_result");
+                case type::bls12_381_g1_element: return fmt::format_to(ctx.out(), "bls12_381_G1_element");
+                case type::bls12_381_g2_element: return fmt::format_to(ctx.out(), "bls12_381_G2_element");
+                case type::bls12_381_ml_result: return fmt::format_to(ctx.out(), "bls12_381_mlresult");
                 case type::array: return fmt::format_to(ctx.out(), "array");
                 case type::value: return fmt::format_to(ctx.out(), "value");
                 [[unlikely]] default: throw turbo::error{"unknown type: {}", static_cast<int>(v)};

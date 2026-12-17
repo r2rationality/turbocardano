@@ -90,20 +90,36 @@ suite plutus_flat_encoder_suite = [] {
                 expect(throws<scope_error>([&] { encode_cbor(open.version(), open.program()); })) << src;
             }
         };
+        "BLS types are allowed in empty containers"_test = [] {
+            for (const std::string_view code: {
+                    "(program 1.0.0 (con (list (list bls12_381_G1_element)) [[]]))",
+                    "(program 1.0.0 (con (list bls12_381_G2_element) []))",
+                    "(program 1.0.0 (con (list bls12_381_mlresult) []))" }) {
+                allocator alloc {};
+                const uplc::script source { alloc, uint8_vector { code } };
+                const auto bytes = encode_cbor(source.version(), source.program());
+                const script decoded { alloc, bytes, cardano::script_type::plutus_v3, 10 };
+                expect_equal(source.program(), decoded.program());
+                expect_equal(code, fmt::format("{}", decoded));
+            }
+        };
         "BLS literals are limited to generated test inputs"_test = [] {
             allocator alloc {};
-            const uplc::script source { alloc, uint8_vector { std::string_view {
-                "(program 1.0.0 (con (list bls12_381_G1_element) []))" } } };
-            const term g1 { alloc, value { alloc, *blst_p1_generator() }.as_const() };
-            const term g2 { alloc, value { alloc, *blst_p2_generator() }.as_const() };
-            for (const auto &expr: { source.program(), g1, g2 }) {
-                expect(throws([&] { encode(source.version(), expr); }));
-                const auto bytes = encode(source.version(), expr, bls_literals::allow_for_testing);
-                expect(throws([&] { script invalid { alloc, bytes, false }; }));
+            const version ver { 1, 0, 0 };
+            const value g1 { alloc, *blst_p1_generator() };
+            const value g2 { alloc, *blst_p2_generator() };
+            const constant list { alloc, constant_list::make_one(alloc, g1.as_const()) };
+            for (const auto &c: { g1.as_const(), g2.as_const(), list }) {
+                const term expr { alloc, c };
+                expect(throws([&] { encode(ver, expr); }));
+                const auto bytes = encode(ver, expr, bls_literals::allow_for_testing);
+                expect(throws([&] { script invalid { alloc, bytes, cardano::script_type::plutus_v3, 11, false }; }));
                 const script decoded { alloc, bytes, cardano::script_type::plutus_v3, 11, false,
                     term_mode::generic, bls_literals::allow_for_testing };
                 expect_equal(expr, decoded.program());
             }
+            const term ml { alloc, value { alloc, *blst_fp12_one() }.as_const() };
+            expect(throws([&] { encode(ver, ml, bls_literals::allow_for_testing); }));
         };
         "UPLC to Flat round trips"_test = [] {
             const auto &root = conformance_data_dir();

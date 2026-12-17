@@ -4,8 +4,8 @@
  * Copyright (c) 2024-2026 R2 Rationality OÜ (info at r2rationality dot com)
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
-#include <turbo/cardano/babbage/block.hpp>
-#include <turbo/index/common.hpp>
+#include <turbo/cardano/conway/transaction.hpp>
+#include <turbo/cardano/common/common.hpp>
 
 namespace turbo::index::timed_update {
     struct stake_withdraw {
@@ -95,21 +95,4 @@ namespace turbo::index::timed_update {
     };
 
 #include <turbo/cardano/ledger/rules/ledger/updates.ipp>
-
-    struct chunk_indexer: chunk_indexer_one_epoch<item> {
-        using chunk_indexer_one_epoch::chunk_indexer_one_epoch;
-    protected:
-#include <turbo/cardano/ledger/rules/ledger/index.ipp>
-
-        void _index_epoch(const cardano::block_container &blk, data_type &idx) override
-        {
-            blk->foreach_update_proposal([&](const auto &prop) {
-                idx.emplace_back(cardano::cert_loc_t { blk->slot(), 0, 0 }, prop);
-            });
-            blk->foreach_update_vote([&](const auto &vote) {
-                idx.emplace_back(cardano::cert_loc_t { blk->slot(), 0, 0 }, vote);
-            });
-        }
-    };
-    using indexer = indexer_one_epoch<chunk_indexer>;
 }

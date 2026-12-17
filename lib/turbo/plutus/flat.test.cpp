@@ -24,6 +24,7 @@ suite turbo_plutus_flat_suite = [] {
         "complete Flat programs and CBOR wrappers"_test = [] {
             for (const auto hex: {
                     "0100004981", "0100004bded399", "0100004bd661", "0100004bf261",
+                    "0100004bd721", "0100004bd741", "0100004bd761", "0100004bf321",
                     "010000200101", "01000048810001", "01000049010001",
                     "010000488102aabb0001", "010000490102c3a90001" }) {
                 const auto bytes = uint8_vector::from_hex(hex);
@@ -52,13 +53,29 @@ suite turbo_plutus_flat_suite = [] {
                 }
             }
         };
-        "Flat Data constants reject indefinite maps and constructor pairs"_test = [] {
-            for (const auto hex: { "0100004c0104bf0001ff0001", "0100004c010381bfff0001", "0100004c0106d8669f0080ff0001" }) {
+        "Flat Data accepts indefinite maps and tag 102 pairs like PlutusCore.Data"_test = [] {
+            for (const auto &[input, canonical]: std::initializer_list<std::pair<std::string_view, std::string_view>> {
+                    { "0100004c0104bf0001ff0001", "0100004c0103a100010001" },
+                    { "0100004c010381bfff0001", "0100004c01039fa0ff0001" },
+                    { "0100004c0106bf00010002ff0001", "0100004c0105a2000100020001" },
+                    { "0100004c0106d8669f0080ff0001", "0100004c0103d879800001" } }) {
+                const auto bytes = uint8_vector::from_hex(input);
+                for (const auto mode: { term_mode::generic, term_mode::optimized }) {
+                    allocator alloc {};
+                    const script decoded { alloc, bytes, cardano::script_type::plutus_v3, 11, false, mode };
+                    expect_equal(uint8_vector::from_hex(canonical), encode(decoded.version(), decoded.program()), input);
+                }
+            }
+        };
+        "Flat Data rejects incomplete maps and malformed tag 102 pairs"_test = [] {
+            for (const auto hex: {
+                    "0100004c0103bf00ff0001", "0100004c0103bf00010001",
+                    "0100004c0105d8669f00ff0001", "0100004c0105d8669f00800001", "0100004c0107d8669f008000ff0001" }) {
                 const auto bytes = uint8_vector::from_hex(hex);
                 for (const auto mode: { term_mode::generic, term_mode::optimized }) {
-                    allocator alloc{};
+                    allocator alloc {};
                     expect(throws([&] {
-                        script invalid{ alloc, bytes, cardano::script_type::plutus_v3, 11, false, mode };
+                        script invalid { alloc, bytes, cardano::script_type::plutus_v3, 11, false, mode };
                     })) << hex;
                 }
             }

@@ -24,7 +24,7 @@ namespace turbo::sync {
     struct syncer {
         syncer(chunk_registry &cr, cardano::network::peer_selection &pr=cardano::network::peer_selection_simple::get());
         virtual ~syncer();
-        virtual bool sync(const std::shared_ptr<peer_info> &peer, cardano::optional_slot max_slot={}, validation_mode_t mode=validation_mode_t::turbo);
+        virtual bool sync(const std::shared_ptr<peer_info> &peer, cardano::optional_slot max_slot={});
         chunk_registry &local_chain() noexcept;
         cardano::network::peer_selection &peer_list() noexcept;
     protected:
@@ -38,21 +38,5 @@ namespace turbo::sync {
     private:
         struct impl;
         std::unique_ptr<impl> _impl;
-    };
-}
-
-namespace fmt {
-    template<>
-    struct formatter<turbo::sync::validation_mode_t>: formatter<int32_t> {
-        template<typename FormatContext>
-        auto format(const turbo::sync::validation_mode_t &v, FormatContext &ctx) const -> decltype(ctx.out()) {
-            using turbo::sync::validation_mode_t;
-            switch (v) {
-                case validation_mode_t::full: return fmt::format_to(ctx.out(), "full");
-                case validation_mode_t::turbo: return fmt::format_to(ctx.out(), "turbo");
-                case validation_mode_t::none: return fmt::format_to(ctx.out(), "none");
-                [[unlikely]] default: throw turbo::error{"unsupported validation_mode_t value: {}", static_cast<int>(v)};
-            }
-        }
     };
 }

@@ -15,7 +15,6 @@
 #include <turbo/common/timer.hpp>
 #include <turbo/file-remover.hpp>
 #include <turbo/file.hpp>
-#include <turbo/indexer.hpp>
 #include <turbo/json.hpp>
 #include <turbo/storage/chunk-info.hpp>
 #include <turbo/storage/commit.hpp>
@@ -27,10 +26,6 @@
 #include "utfcpp/utf8/checked.h"
 
 namespace turbo {
-
-    namespace indexer {
-        struct incremental;
-    }
 
     typedef uint64_t chunk_offset_t;
 
@@ -172,16 +167,14 @@ namespace turbo {
         std::function<void()> commit_tx {};
         std::function<void(const cardano::optional_point &, bool)> truncate {};
         std::function<void(const cardano::block_base &)> on_block_validate {};
-        std::function<void(const storage::chunk_info &)> on_chunk_add {};
         std::function<void(uint64_t, const epoch_info &)> on_epoch_update {};
         std::function<void(std::string_view, uint64_t, uint64_t)> on_progress {};
-        std::function<void(const storage::chunk_info &, buffer)> on_chunk_data {};
         // Called after final truncation; persist and register the accepted state.
         std::function<void()> stage_tx {};
     };
 
     struct chunk_registry_settings_t {
-        enum class mode_t { store, index, validate };
+        enum class mode_t { store, validate };
 
         mode_t mode = mode_t::validate;
         bool validate_vrf = true;
@@ -192,7 +185,7 @@ namespace turbo {
         // Existing committed state is authoritative unless salvage is requested.
         // A database without registry state is salvaged automatically.
         bool recover_orphans = false;
-        std::optional<validator::validation_mode> validation {};
+        validator::validation_mode validation = validator::validation_mode::full;
         size_t max_undo_bytes = 0;
         std::optional<cardano::block_hash> recover_to{};
     };
@@ -288,7 +281,6 @@ namespace turbo {
         void report_progress(const std::string_view name, const progress_point &tip) const;
 
         void validation_failure_handler(const std::function<void(uint64_t)> &);
-        const indexer::incremental &indexer() const;
         const validator::incremental &validator() const;
         validator::validation_mode validation(validator::validation_mode);
 
@@ -330,7 +322,6 @@ namespace turbo {
         cardano::amount unspent_reward(const cardano::stake_ident &id) const;
 
         cardano::optional_point tip() const;
-        cardano::optional_point core_tip() const;
         cardano::optional_point immutable_tip() const;
 
         std::optional<storage::block_info> last_valid_block() const;
@@ -376,7 +367,7 @@ namespace turbo {
         // The caller guarantees that compressed decodes exactly to uncompressed.
         // Only that correspondence is trusted; normal block/chunk validation still applies.
         progress_point add_buffer_trusted(uint64_t offset, buffer uncompressed, buffer compressed, int32_t compression_level=0);
-        // Consumes the compressed allocation after writing, before parsing/indexing.
+        // Consumes the compressed allocation after writing, before parsing.
         progress_point add_buffer_trusted(uint64_t offset, buffer uncompressed, uint8_vector &&compressed, int32_t compression_level=0);
         void add_file(uint64_t offset, const std::string &local_path, int32_t compression_level=0);
         // Ingestion requires an explicit target; a target at slot zero is valid.
@@ -402,7 +393,7 @@ namespace turbo {
         void _require_clean_storage(const maintenance_scan_t &scan, const chunk_map &chunks) const;
         void _repair_or_require_clean_storage(const maintenance_scan_t &scan, chunk_map &chunks,
             const file_remover::remove_point_map &marked);
-        indexer::slice_list _inspect_derived_state(const chunk_map &chunks, const file_remover::remove_point_map &marked) const;
+        void _inspect_derived_state(const chunk_map &chunks, const file_remover::remove_point_map &marked) const;
         void _maintenance(maintenance_scan_t scan, bool recover_orphans, const std::optional<cardano::block_hash> &recover_to={});
         void _recover_orphans(const std::vector<std::string> &paths, const maintenance_scan_t &scan,
             const std::optional<cardano::block_hash> &recover_to);
@@ -417,7 +408,6 @@ namespace turbo {
         repack_stats_t _commit_repack(repack_plan_t &plan);
 
         const bool _continuous;
-        const validator::validation_mode _recovery_validation;
         uint64_t _last_repack_snapshot_offset = 0;
         std::atomic_bool _commit_requested { false };
         std::function<void()> _before_commit {};
@@ -430,8 +420,7 @@ namespace turbo {
         scheduler &_sched;
         file_remover &_file_remover;
         mutable mutex::unique_lock::mutex_type _processors_mutex alignas(mutex::alignment) {};
-        std::set<const chunk_processor *> _processors {}; // initialize before indexer and validator who call register_processor/remove_processor
-        std::unique_ptr<indexer::incremental> _indexer {};
+        std::set<const chunk_processor *> _processors {}; // initialize before the validator which calls register_processor/remove_processor
         std::unique_ptr<validator::incremental> _validator {};
         std::optional<active_transaction> _transaction {};
         std::unique_ptr<storage::commit_journal> _journal {};

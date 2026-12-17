@@ -59,9 +59,6 @@ namespace turbo::plutus::flat {
 
         void encode(const type_tag tag)
         {
-            if (tag == type_tag::bls12_381_ml_result || (_bls == bls_literals::reject
-                    && (tag == type_tag::bls12_381_g1_element || tag == type_tag::bls12_381_g2_element))) [[unlikely]]
-                throw error{"unsupported Flat constant type: {}", tag};
             fixed_uint(4, static_cast<uint64_t>(tag));
         }
 
@@ -324,6 +321,8 @@ namespace turbo::plutus::flat {
 
         void encode_val(const bls12_381_g1_element &v)
         {
+            if (_bls == bls_literals::reject) [[unlikely]]
+                throw error{"unsupported Flat constant value: {}", type_tag::bls12_381_g1_element};
             byte_array<48> comp {};
             blst_p1_compress(reinterpret_cast<byte *>(comp.data()), &v.get());
             bytestring(comp);
@@ -331,6 +330,8 @@ namespace turbo::plutus::flat {
 
         void encode_val(const bls12_381_g2_element &v)
         {
+            if (_bls == bls_literals::reject) [[unlikely]]
+                throw error{"unsupported Flat constant value: {}", type_tag::bls12_381_g2_element};
             byte_array<96> comp {};
             blst_p2_compress(reinterpret_cast<byte *>(comp.data()), &v.get());
             bytestring(comp);
@@ -338,7 +339,7 @@ namespace turbo::plutus::flat {
 
         void encode_val(const bls12_381_ml_result &)
         {
-            throw error("bls12_381_ml_result should not be serialized!");
+            throw error{"unsupported Flat constant value: {}", type_tag::bls12_381_ml_result};
         }
 
         void encode_val(const std::monostate)

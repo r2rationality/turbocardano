@@ -13,10 +13,7 @@
 #include <turbo/cardano/ledger/updates.hpp>
 #include <turbo/chunk-registry.hpp>
 #include <turbo/storage/replay.hpp>
-#include <turbo/index/block-fees.hpp>
-#include <turbo/index/timed-update.hpp>
-#include <turbo/index/utxo.hpp>
-#include <turbo/index/vrf.hpp>
+#include <turbo/index/updates.hpp>
 #include <turbo/validator.hpp>
 #include <turbo/txwit/validator.hpp>
 #include <turbo/common/scope-exit.hpp>
@@ -27,7 +24,6 @@ namespace turbo::validator {
 
     struct overlay_slot {
         bool reserved = false;
-        const cardano::key_hash *genesis_key = nullptr;
         const cardano::shelley_delegate *delegate = nullptr;
     };
 
@@ -60,10 +56,10 @@ namespace turbo::validator {
             throw error("the overlay schedule has no active-slot coefficient or genesis delegates");
         const auto asc_inv = f.denominator / f.numerator;
         if (!asc_inv || position % asc_inv)
-            return { true, nullptr, nullptr };
+            return { true, nullptr };
         const auto idx = position / asc_inv % delegs.size();
         const auto it = std::next(delegs.begin(), idx);
-        return { true, &it->first, &it->second };
+        return { true, &it->second };
     }
 
     snapshot snapshot::from_json(const json::value &j)
@@ -74,10 +70,6 @@ namespace turbo::validator {
             json::value_to<uint64_t>(obj.at("endOffset")),
             json::value_to<uint64_t>(obj.at("lastSlot")),
             json::value_to<bool>(obj.at("exportable")),
-            obj.at("trustedAuthorityEpoch").is_null()
-                ? std::optional<uint64_t>{}
-                : std::optional<uint64_t>{ json::value_to<uint64_t>(obj.at("trustedAuthorityEpoch")) },
-            json::value_to<uint64_t>(obj.at("certifiedCoreOffset")),
             json::value_to<uint64_t>(obj.at("formatVersion"))
         };
         if (!obj.at("blockHash").is_null())
@@ -86,25 +78,15 @@ namespace turbo::validator {
         return snap;
     }
 
-    snapshot::snapshot(const cardano::ledger::state &st,
-            std::optional<uint64_t> trusted_authority_epoch_, const uint64_t certified_core_offset_)
-        : epoch { st.epoch() }, end_offset { st.end_offset() }, last_slot { st.last_slot() }, exportable { st.exportable() },
-        trusted_authority_epoch { trusted_authority_epoch_ }, certified_core_offset { certified_core_offset_ }
+    snapshot::snapshot(const cardano::ledger::state &st)
+        : snapshot { st.epoch(), st.end_offset(), st.last_slot(), st.exportable() }
     {
     }
 
     snapshot::snapshot(const uint64_t epoch_, const uint64_t end_offset_, const uint64_t last_slot_,
             const bool exportable_, const uint64_t format_version_)
-        : snapshot { epoch_, end_offset_, last_slot_, exportable_, {}, 0, format_version_ }
-    {
-    }
-
-    snapshot::snapshot(const uint64_t epoch_, const uint64_t end_offset_, const uint64_t last_slot_,
-            const bool exportable_, std::optional<uint64_t> trusted_authority_epoch_, const uint64_t certified_core_offset_,
-            const uint64_t format_version_)
         : epoch { epoch_ }, end_offset { end_offset_ }, last_slot { last_slot_ },
-        exportable { exportable_ }, trusted_authority_epoch { trusted_authority_epoch_ }, certified_core_offset { certified_core_offset_ },
-        format_version { format_version_ }
+        exportable { exportable_ }, format_version { format_version_ }
     {
     }
 
@@ -115,9 +97,6 @@ namespace turbo::validator {
             { "endOffset", end_offset },
             { "lastSlot", last_slot },
             { "exportable", exportable },
-            { "trustedAuthorityEpoch", trusted_authority_epoch
-                ? json::value(*trusted_authority_epoch) : json::value(nullptr) },
-            { "certifiedCoreOffset", certified_core_offset },
             { "fullValidation", full_validation },
             { "formatVersion", format_version },
             { "blockHash", block_hash ? json::value(fmt::format("{}", *block_hash)) : json::value(nullptr) }
@@ -126,7 +105,7 @@ namespace turbo::validator {
 
     bool snapshot::matches(const storage::chunk_map &chunks) const
     {
-        if (!end_offset || format_version != snapshot_format_version || certified_core_offset > end_offset
+        if (!end_offset || format_version != snapshot_format_version
                 || !storage::matches_block_boundary(chunks, end_offset, last_slot))
             return false;
         if (!block_hash)
@@ -135,17 +114,6 @@ namespace turbo::validator {
         const auto &blocks = chunk->second.blocks;
         const auto block = std::ranges::lower_bound(blocks, end_offset, {}, &storage::block_info::end_offset);
         return block != blocks.end() && block->hash == *block_hash;
-    }
-
-    indexer::indexer_map default_indexers(const std::string &data_dir, scheduler &sched)
-    {
-        const auto idx_dir = indexer::incremental::storage_dir(data_dir);
-        auto indexers = indexer::default_list(data_dir, sched);
-        indexers.emplace(std::make_shared<index::block_fees::indexer>(idx_dir, indexer::index_layout_t::block_fees, sched));
-        indexers.emplace(std::make_shared<index::timed_update::indexer>(idx_dir, indexer::index_layout_t::timed_update, sched));
-        indexers.emplace(std::make_shared<index::vrf::indexer>(idx_dir, indexer::index_layout_t::vrf, sched));
-        indexers.emplace(std::make_shared<index::utxo::indexer>(idx_dir, indexer::index_layout_t::utxo, sched));
-        return indexers;
     }
 
     struct undo_record_t {
@@ -212,13 +180,14 @@ namespace turbo::validator {
         uint64_t begin, end;
         size_t num_blocks;
         bool full;
-        std::optional<uint64_t> authority;
-        uint64_t core;
         std::vector<undo_record_t> records{};
 
         static constexpr auto serialize(auto &archive, auto &v)
         {
-            return archive(v.begin, v.end, v.num_blocks, v.full, v.authority, v.core, v.records);
+            // Keep the version 13 undo layout readable across upgrades.
+            std::optional<uint64_t> reserved_epoch;
+            uint64_t reserved_offset = 0;
+            return archive(v.begin, v.end, v.num_blocks, v.full, reserved_epoch, reserved_offset, v.records);
         }
 
         size_t bytes() const
@@ -306,12 +275,12 @@ namespace turbo::validator {
     };
 
     struct incremental::impl {
-        impl(chunk_registry &cr, const storage::chunk_map &chunks, const bool validate_vrf, const std::optional<validation_mode> mode, size_t max_undo_bytes)
+        impl(chunk_registry &cr, const storage::chunk_map &chunks, const bool validate_vrf, const validation_mode mode, size_t max_undo_bytes)
         : _cr { cr }, _validate_vrf { validate_vrf },
             _validate_dir { chunk_registry::init_db_dir((_cr.data_dir() / "validate").string()) },
             _state_path { (_validate_dir / "state.json").string() },
             _state { _cr.config(), _cr.sched(), cardano::ledger::state::init_mode::empty },
-            _witnesses { _cr, _state }, _mode { mode.value_or(cr.continuous() ? validation_mode::full : validation_mode::none) }
+            _witnesses { _cr, _state }, _mode { mode }
         {
             _undo_limit = max_undo_bytes ? max_undo_bytes
                 : std::max<size_t>(size_t{ 1 } << 30, storage::chunk_work_policy_t::default_budget(cr.sched().num_workers()));
@@ -321,6 +290,8 @@ namespace turbo::validator {
                 _save_metadata(_state_path);
             }
             _cr.register_processor(_proc);
+            if (_mode == validation_mode::none)
+                logger::warn("transaction witness validation is disabled");
             if (!_validate_vrf)
                 logger::warn("block VRF proof and leader eligibility validation is disabled");
             logger::info("protocol magic: {} byron genesis: {}", _cr.config().byron_protocol_magic, _cr.config().byron_genesis_hash);
@@ -380,14 +351,14 @@ namespace turbo::validator {
             _next_tasks.clear();
             _snapshot_tip_height = _cr.tx()->target ? _cr.tx()->target->height : std::nullopt;
             _final_snapshot = _cr.tx()->target && _cr.tx()->target->final_snapshot;
-            _pending_commit_offset.reset();
+            _snapshot_requested = false;
         }
 
         void flush()
         {
             if (_cr.num_bytes() > _state.end_offset())
                 _drain_validation(false);
-            _prune_undo(true);
+            _prune_undo();
             _check_budget();
             if (_validation_failed) [[unlikely]]
                 throw error("cannot commit after a validation failure");
@@ -395,7 +366,6 @@ namespace turbo::validator {
                 throw error{"validation reached offset {}, ledger {}, stored chain {}",
                     my_end_offset(), _state.end_offset(), _cr.num_bytes()};
             }
-            _request_commit_if_ready();
         }
 
         void my_prepare_tx()
@@ -403,11 +373,7 @@ namespace turbo::validator {
             timer t { "validator::_prepare_tx" };
             const auto recovering = std::exchange(_replay_failed, false);
             flush();
-            const auto turbo_tail = _mode == validation_mode::turbo && _state.end_offset() > _cr.tx()->start_offset();
-            if (turbo_tail)
-                _validate_tail();
-            _prune_undo(false);
-            if (turbo_tail || recovering || _pending_commit_offset || (!_snapshot && _committed_snapshot))
+            if (recovering || _snapshot_requested || (!_snapshot && _committed_snapshot))
                 _save_current_snapshot(true);
         }
 
@@ -443,18 +409,16 @@ namespace turbo::validator {
 
         void request_commit()
         {
-            if (!_pending_commit_offset && _state.end_offset()) {
-                _pending_commit_offset = _state.end_offset();
+            if (_state.end_offset()) {
+                _snapshot_requested = true;
+                _cr.request_commit();
             }
-            _request_commit_if_ready();
         }
 
         void recover()
         {
-            if (_state.end_offset() < _cr.num_bytes()) {
+            if (_state.end_offset() < _cr.num_bytes())
                 _apply_ledger_updates_fast();
-                _remove_temporary_data();
-            }
         }
 
         std::optional<uint64_t> prepare_prefix_recovery()
@@ -475,28 +439,19 @@ namespace turbo::validator {
             for (const auto &snap: snapshots())
                 _cr.remover().unmark(_storage_path("ledger", snap.end_offset));
             _replay_failed = false;
-            _remove_temporary_data();
         }
 
         void my_commit_tx()
         {
             _committed_snapshot.reset();
-            // Disk state was installed by the registry journal. Temporary ledger
-            // indexes belonged to the staging directory and were discarded with it.
-            for (const auto &[name, index]: _cr.indexer().indexers()) {
-                if (!index->mergeable())
-                    index->reset();
-            }
+            _pending_vrf.clear();
         }
 
         void my_on_epoch_update(const uint64_t epoch, const epoch_info &info)
         {
             mutex::unique_lock lk { _next_task_mutex };
-            auto &work = _next_tasks.try_emplace(epoch, info.first_slot(), info.last_slot()).first->second;
-            work.slots = cardano::slot_range {
-                std::min(work.slots.min(), info.first_slot()), std::max(work.slots.max(), info.last_slot())
-            };
-            work.chunks.insert(work.chunks.end(), info.chunks().begin(), info.chunks().end());
+            auto &chunks = _next_tasks[epoch].chunks;
+            chunks.insert(chunks.end(), info.chunks().begin(), info.chunks().end());
             _schedule_validation(false);
         }
 
@@ -505,43 +460,25 @@ namespace turbo::validator {
             return _state.unspent_reward(id);
         }
 
-        cardano::optional_point core_tip() const
+        index::chunk_updates make_updates() const
         {
-            timer t { "core_tip estimation", logger::level::debug };
-            if (!_validate_vrf || _cr.empty())
-                return {};
-            if (_cr.crbegin()->era < 2)
-                return _byron_core_tip();
-            const auto epoch = _state.epoch();
-            if (!_trusted_shelley_authority_epoch || *_trusted_shelley_authority_epoch < epoch)
-                return _saved_certified_core();
-            if (const auto current = _shelley_core_tip(epoch, _state.pool_stake_dist(),
-                    _state.params().decentralization, _state.shelley_delegs_schedule()); current)
-                return current;
-            return _saved_certified_core();
+            index::chunk_updates updates;
+            if (_mode == validation_mode::none)
+                updates.ledger = std::make_unique<index::ledger_updates>();
+            return updates;
         }
 
-        cardano::optional_point _saved_certified_core() const
+        void submit_updates(const storage::chunk_info &chunk, const buffer data, index::chunk_updates &&updates)
         {
-            if (_certified_core)
-                return _certified_core;
-            if (_certified_core_offset) {
-                try {
-                    const auto block = _cr.find_block_by_offset(_certified_core_offset - 1);
-                    if (block.end_offset() != _certified_core_offset) [[unlikely]]
-                        throw error("not a block boundary");
-                    return block.point();
-                } catch (const std::exception &ex) {
-                    logger::warn("ignoring certified core offset {}: {}", _certified_core_offset, ex.what());
-                }
+            if (updates.ledger)
+                zpp::save_zstd(_updates_path(chunk.offset), *updates.ledger);
+            else
+                _witnesses.cache(chunk.data_hash, data);
+            if (!updates.leaders.empty()) {
+                mutex::scoped_lock lk { _next_task_mutex };
+                if (!_pending_vrf.try_emplace(chunk.offset, std::move(updates.leaders)).second) [[unlikely]]
+                    throw error{"duplicate VRF updates at offset {}", chunk.offset};
             }
-            return {};
-        }
-
-        void _set_certified_core(cardano::optional_point core)
-        {
-            _certified_core = std::move(core);
-            _certified_core_offset = _certified_core ? _certified_core->end_offset : 0;
         }
 
 #include <turbo/cardano/ledger/rules/chain/block.ipp>
@@ -638,12 +575,8 @@ namespace turbo::validator {
         }
     private:
         struct epoch_work_t {
-            cardano::slot_range slots;
             storage::chunk_cptr_list chunks{};
             size_t next = 0;
-
-            epoch_work_t(const uint64_t first, const uint64_t last) : slots { first, last } {}
-            explicit epoch_work_t(const uint64_t slot) : slots { slot } {}
         };
         using epoch_task_map_t = std::map<uint64_t, epoch_work_t>;
 
@@ -655,24 +588,20 @@ namespace turbo::validator {
         txwit::processor _witnesses;
         validation_mode _mode;
         bool _full_validation = true;
-        bool _replay_witnesses = false;
         bool _replay_failed = false;
-        cardano::optional_point _witness_from {};
         std::atomic_uint64_t _applied_offset { 0 };
-        std::optional<uint64_t> _trusted_shelley_authority_epoch {};
-        cardano::optional_point _certified_core {};
-        uint64_t _certified_core_offset = 0;
         std::atomic_bool _validation_running { false };
         std::atomic_bool _validation_failed { false };
         mutable mutex::unique_lock::mutex_type _next_task_mutex alignas(mutex::alignment) {};
         epoch_task_map_t _next_tasks {};
+        std::map<uint64_t, std::vector<index::vrf::item>> _pending_vrf;
         size_t _undo_limit = 0;
         undo_history_t _undo{};
         std::optional<snapshot> _snapshot{}, _committed_snapshot{};
         std::chrono::steady_clock::time_point _committed_time{};
         std::optional<uint64_t> _snapshot_tip_height {};
         bool _final_snapshot = false;
-        std::optional<uint64_t> _pending_commit_offset {};
+        bool _snapshot_requested = false;
         std::chrono::steady_clock::time_point _last_snapshot_time = std::chrono::steady_clock::now();
         chunk_processor _proc {
             .end_offset=[this] { return my_end_offset(); },
@@ -683,230 +612,8 @@ namespace turbo::validator {
             .truncate=[this](const auto &new_tip, const auto track) { my_truncate(new_tip, track); },
             .on_block_validate=[this](const auto &block) { my_on_block_validate(block); },
             .on_epoch_update=[this](const auto epoch, const auto &info) { my_on_epoch_update(epoch, info); },
-            .on_chunk_data=[this](const auto &chunk, const auto bytes) {
-                if (_mode == validation_mode::full)
-                    _witnesses.cache(chunk.data_hash, bytes);
-            },
             .stage_tx=[this] { my_stage_tx(); }
         };
-
-        using authority_control_map = std::map<uint64_t, uint64_t>;
-
-        authority_control_map _authority_controls(const cardano::ledger::timed_update_list &updates) const
-        {
-            authority_control_map controls {};
-            for (const auto &item: updates) {
-                std::visit([&](const auto &update) {
-                    using T = std::decay_t<decltype(update)>;
-                    uint64_t activation = 0;
-                    if constexpr (std::is_same_v<T, cardano::genesis_deleg_cert>) {
-                        if (item.loc.slot > std::numeric_limits<uint64_t>::max()
-                                - _cr.config().shelley_stability_window) [[unlikely]]
-                            throw error("shelley genesis delegation activation slot overflows");
-                        activation = item.loc.slot + _cr.config().shelley_stability_window;
-                    } else if constexpr (std::is_same_v<T, cardano::param_update_proposal>) {
-                        if (_state.params().protocol_ver.major >= 2 && update.update.decentralization) {
-                            const auto epoch = _cr.make_slot(item.loc.slot).epoch();
-                            if (!update.epoch || *update.epoch == epoch) {
-                                const auto next_epoch = cardano::slot::from_epoch(epoch + 1, _cr.config());
-                                if (item.loc.slot < next_epoch - 2 * _cr.config().shelley_stability_window)
-                                    activation = next_epoch;
-                            } else if (*update.epoch == epoch + 1) {
-                                activation = cardano::slot::from_epoch(epoch + 2, _cr.config());
-                            }
-                        }
-                    }
-                    if (activation) {
-                        const auto [it, created] = controls.try_emplace(item.loc.slot, activation);
-                        if (!created && activation < it->second)
-                            it->second = activation;
-                    }
-                }, item.update);
-            }
-            return controls;
-        }
-
-        void _certify_authority_controls(const authority_control_map &controls, const uint64_t epoch)
-        {
-            for (const auto &[slot, activation]: controls) {
-                if (_authority_control_confirmed(slot, activation, epoch)) {
-                    logger::debug("authority control at slot {} was certified before activation at slot {}",
-                        slot, activation);
-                    continue;
-                }
-                logger::warn("authority control at slot {} was not certified before activation at slot {}; "
-                    "freezing the certified core at end offset {}", slot, activation, _certified_core_offset);
-                _trusted_shelley_authority_epoch.reset();
-                return;
-            }
-        }
-
-        struct quorum_weight {
-            using wide = boost::multiprecision::uint256_t;
-            wide signed_weight = 0;
-            wide pool_unit;
-            wide genesis_unit;
-            wide threshold;
-
-            quorum_weight(const operating_pool_map &dist, const rational_u64 &d, const size_t num_genesis)
-            {
-                if (!d.denominator || d.numerator > d.denominator) [[unlikely]]
-                    throw error("invalid decentralization parameter");
-                if (d.numerator && !num_genesis) [[unlikely]]
-                    throw error("a positive decentralization parameter requires genesis delegates");
-                const wide n = num_genesis ? num_genesis : 1;
-                const wide total = dist.total_stake ? dist.total_stake : 1;
-                pool_unit = wide { d.denominator - d.numerator } * n;
-                genesis_unit = wide { d.numerator } * total;
-                threshold = wide { d.denominator } * total * n;
-            }
-
-            bool majority() const
-            {
-                return 2 * signed_weight > threshold;
-            }
-        };
-
-        void _add_shelley_signer(const cardano::block_info &block, const uint64_t epoch,
-            const operating_pool_map &dist, const rational_u64 &d,
-            const cardano::shelley_delegate_map &delegs, flat_set<cardano::pool_hash> &seen_pools,
-            flat_set<cardano::key_hash> &seen_genesis, quorum_weight &weight) const
-        {
-            if (block.era < 2)
-                return;
-            const auto overlay = _overlay_slot(epoch, block.slot, d, delegs, _cr.config());
-            if (overlay.reserved) {
-                if (overlay.delegate && block.pool_id == overlay.delegate->delegate
-                        && seen_genesis.emplace(*overlay.genesis_key).second)
-                    weight.signed_weight += weight.genesis_unit;
-            } else if (const auto pool_it = dist.find(block.pool_id); pool_it != dist.end()) {
-                if (seen_pools.emplace(block.pool_id).second)
-                    weight.signed_weight += quorum_weight::wide { pool_it->second.active_stake } * weight.pool_unit;
-            }
-        }
-
-        bool _authority_control_confirmed(const uint64_t source_slot, const uint64_t activation_slot,
-            const uint64_t epoch) const
-        {
-            if (!_validate_vrf || !_trusted_shelley_authority_epoch
-                    || *_trusted_shelley_authority_epoch < epoch || activation_slot <= source_slot)
-                return false;
-            const auto &delegs = _state.shelley_delegs_schedule();
-            const auto &d = _state.params().decentralization;
-            if (!delegs.complete && d.numerator)
-                return false;
-            const auto epoch_end = static_cast<uint64_t>(cardano::slot::from_epoch(
-                epoch + 1, _cr.config())) - 1;
-            auto last_slot = std::min(activation_slot - 1, epoch_end);
-            if (d.numerator) {
-                if (const auto next = delegs.changes.upper_bound(source_slot);
-                        next != delegs.changes.end() && next->first <= last_slot)
-                    last_slot = next->first - 1;
-            }
-            if (last_slot <= source_slot)
-                return false;
-
-            const auto &dist = _state.pool_stake_dist();
-            flat_set<cardano::pool_hash> seen_pools {};
-            flat_set<cardano::key_hash> seen_genesis {};
-            quorum_weight weight { dist, d, delegs.initial.size() };
-            auto end = _cr.latest_block_before_or_at_slot(last_slot);
-            if (end == _cr.cend())
-                return false;
-            for (storage::const_reverse_iterator rit { ++end }, rend = _cr.crend(); rit != rend; ++rit) {
-                if (rit->slot <= source_slot || _cr.make_slot(rit->slot).epoch() < epoch)
-                    break;
-                const auto &block_delegs = d.numerator ? delegs.at(rit->slot) : delegs.initial;
-                _add_shelley_signer(*rit, epoch, dist, d, block_delegs,
-                    seen_pools, seen_genesis, weight);
-                if (weight.majority())
-                    return true;
-            }
-            return false;
-        }
-
-        cardano::optional_point _shelley_core_tip(const uint64_t epoch, const operating_pool_map &dist,
-            const rational_u64 &d, const cardano::shelley_delegate_schedule &delegs) const
-        {
-            if (!delegs.complete && d.numerator)
-                return {};
-            const auto epoch_start = static_cast<uint64_t>(
-                cardano::slot::from_epoch(epoch, _cr.config()));
-            const auto authority_start = d.numerator && !delegs.changes.empty()
-                ? std::max(epoch_start, delegs.changes.rbegin()->first) : epoch_start;
-            flat_set<cardano::pool_hash> seen_pools {};
-            flat_set<cardano::key_hash> seen_genesis {};
-            quorum_weight weight { dist, d, delegs.initial.size() };
-            auto end = _cr.latest_block_before_or_at_slot(
-                static_cast<uint64_t>(cardano::slot::from_epoch(epoch + 1, _cr.config())) - 1);
-            if (end == _cr.cend())
-                return {};
-            for (storage::const_reverse_iterator rit { ++end }, rend = _cr.crend(); rit != rend; ++rit) {
-                const auto block_epoch = _cr.make_slot(rit->slot).epoch();
-                if (block_epoch < epoch || rit->slot < authority_start)
-                    return weight.majority() ? cardano::optional_point { rit->point() } : cardano::optional_point {};
-                if (weight.majority())
-                    return rit->point();
-                const auto &block_delegs = d.numerator ? delegs.at(rit->slot) : delegs.initial;
-                _add_shelley_signer(*rit, epoch, dist, d, block_delegs,
-                    seen_pools, seen_genesis, weight);
-            }
-            return {};
-        }
-
-        cardano::optional_point _byron_core_tip() const
-        {
-            flat_set<cardano::pool_hash> issuers {};
-            for (const auto &issuer: _cr.config().byron_issuers)
-                issuers.emplace(crypto::blake2b::digest<cardano::pool_hash>(issuer));
-            flat_set<cardano::pool_hash> seen {};
-            auto rit = _cr.crbegin();
-            if (_cr.config().shelley_start_known()) {
-                const auto shelley_start = _cr.config().shelley_start_slot();
-                if (!shelley_start)
-                    return {};
-                auto end = _cr.latest_block_before_or_at_slot(shelley_start - 1);
-                if (end == _cr.cend())
-                    return {};
-                rit = storage::const_reverse_iterator { ++end };
-            }
-            for (const auto rend = _cr.crend(); rit != rend; ++rit) {
-                if (2 * seen.size() > issuers.size())
-                    return rit->point();
-                if (rit->era == 1 && issuers.contains(rit->pool_id))
-                    seen.emplace(rit->pool_id);
-            }
-            return {};
-        }
-
-        void _advance_trusted_authority(const uint64_t new_epoch)
-        {
-            if (!_validate_vrf)
-                return;
-            const auto &cfg = _cr.config();
-            if (!cfg.shelley_start_known() || new_epoch < cfg.shelley_start_epoch())
-                return;
-            const auto root = cfg.shelley_start_epoch() + 1;
-            if (new_epoch == cfg.shelley_start_epoch()) {
-                _set_certified_core(_byron_core_tip());
-                _trusted_shelley_authority_epoch = root;
-                return;
-            }
-            bool previous_epoch_certified = false;
-            if (_trusted_shelley_authority_epoch
-                    && *_trusted_shelley_authority_epoch >= new_epoch - 1) {
-                if (const auto core = _shelley_core_tip(new_epoch - 1, _state.pool_stake_dist(),
-                        _state.params().decentralization, _state.shelley_delegs_schedule()); core) {
-                    _set_certified_core(core);
-                    previous_epoch_certified = true;
-                }
-            }
-            if (new_epoch > root && _trusted_shelley_authority_epoch
-                    && *_trusted_shelley_authority_epoch >= new_epoch - 1
-                    && previous_epoch_certified) {
-                _trusted_shelley_authority_epoch = new_epoch;
-            }
-        }
 
         void _load_state(const storage::chunk_map &chunks)
         {
@@ -928,8 +635,6 @@ namespace turbo::validator {
                         if (_undo.begin_offset(snap.end_offset) && _undo.num_blocks < _cr.config().shelley_security_param) [[unlikely]]
                             throw error("incomplete checkpoint undo window");
                         _snapshot = snap;
-                        _trusted_shelley_authority_epoch = snap.trusted_authority_epoch;
-                        _certified_core_offset = snap.certified_core_offset;
                         _full_validation = snap.full_validation;
                         known = path;
                         _cr.remover().unmark(path);
@@ -978,9 +683,6 @@ namespace turbo::validator {
         {
             segment.revert(_state);
             _full_validation = segment.full;
-            _trusted_shelley_authority_epoch = segment.authority;
-            _certified_core.reset();
-            _certified_core_offset = segment.core;
         }
 
         void _rewind(const uint64_t target)
@@ -988,13 +690,12 @@ namespace turbo::validator {
             _validation_failed = false;
             _validation_running = false;
             _next_tasks.clear();
+            _pending_vrf.clear();
             if (target < _undo.begin_offset(_state.end_offset())) {
                 logger::info("requested offset {} precedes retained undo, rebuilding from genesis", target);
                 _undo = {};
                 _state.clear();
                 _full_validation = true;
-                _trusted_shelley_authority_epoch.reset();
-                _set_certified_core({});
             }
             while (_state.end_offset() > target) {
                 const auto &last = _undo.segments.back();
@@ -1008,43 +709,11 @@ namespace turbo::validator {
             _witnesses.reset();
         }
 
-        void _prune_undo(const bool speculative)
+        void _prune_undo()
         {
-            auto valid = my_end_offset();
             const auto k = _cr.config().shelley_security_param;
-            if (valid > _undo.pruned_through && _undo.num_blocks > k) {
-                if (speculative && _mode == validation_mode::turbo) {
-                    const auto core = core_tip();
-                    valid = std::min(valid, std::max(_cr.tx()->start_offset(), core ? core->end_offset : 0));
-                }
-                _undo.prune(valid, k);
-            }
-        }
-
-        void _validate_tail()
-        {
-            auto from = _cr.tx()->start;
-            if (const auto core = core_tip(); core && (!from || core->end_offset > from->end_offset))
-                from = core;
-            const auto target = _state.end_offset();
-            const auto first_checked = from ? from->end_offset : 0;
-            if (first_checked == target)
-                return;
-            _rewind(first_checked);
-            _witness_from = from;
-            _replay_witnesses = true;
-            scope_exit reset { [&] {
-                _witness_from.reset();
-                _replay_witnesses = false;
-            }};
-            try {
-                _apply_ledger_updates_fast();
-                if (_state.end_offset() != target || my_end_offset() != target) [[unlikely]]
-                    throw error{"turbo witness replay did not reach the candidate tip"};
-            } catch (const std::exception &ex) {
-                _replay_failed = true;
-                throw deferred_validation_error{ my_end_offset(), ex };
-            }
+            if (_undo.num_blocks > k)
+                _undo.prune(my_end_offset(), k);
         }
 
         std::string _storage_path(const std::string_view &prefix, uint64_t end_offset) const
@@ -1089,8 +758,7 @@ namespace turbo::validator {
             if (my_end_offset() != _state.end_offset()) [[unlikely]]
                 throw error("cannot persist an unvalidated ledger tip");
             _state.save_zpp(path, [&] { return _undo.encode(); });
-            snapshot latest { _state, _trusted_shelley_authority_epoch,
-                _certified_core_offset };
+            snapshot latest { _state };
             latest.block_hash = _cr.find_block_by_offset(latest.end_offset - 1).hash;
             latest.full_validation = _full_validation && _validate_vrf;
             for (const auto &old: snapshots())
@@ -1114,8 +782,10 @@ namespace turbo::validator {
             const auto begin = _undo.begin_offset(_state.end_offset());
             if (begin && _undo.num_blocks < k) {
                 // A shortened branch can need predecessors already pruned at the old tip.
-                _replay_witnesses = _full_validation;
-                scope_exit reset{ [&] { _replay_witnesses = false; } };
+                const auto mode = _mode;
+                if (_full_validation)
+                    _mode = validation_mode::full;
+                scope_exit reset { [&] { _mode = mode; } };
                 _rewind(0);
                 recover();
             }
@@ -1123,86 +793,51 @@ namespace turbo::validator {
             _last_snapshot_time = std::chrono::steady_clock::now();
         }
 
-        void _request_commit_if_ready()
+        std::string _updates_path(const uint64_t offset) const
         {
-            if (!_pending_commit_offset || _state.end_offset() < *_pending_commit_offset)
-                return;
-            if (_mode != validation_mode::turbo || !_validate_vrf) {
-                _cr.request_commit();
-                return;
-            }
-            const auto core = core_tip();
-            if (core && core->end_offset >= *_pending_commit_offset)
-                _cr.request_commit();
-        }
-
-        void _remove_temporary_data()
-        {
-            timer t { "validator::remove_temporary_data" };
-            const auto &indexer = _cr.indexer();
-            indexer::clean_up_ledger_data(indexer.indexers(), indexer.idx_dir());
+            const auto file = fmt::format("updates-{}.bin", offset);
+            return _cr.tx() ? _cr.stage_path(std::filesystem::path { "validate" } / file) : (_validate_dir / file).string();
         }
 
         void _apply_ledger_updates_fast()
         {
-            _remove_temporary_data();
-            std::vector<index::indexer_base *> idxrs {};
-            for (const auto &[name, idxr]: _cr.indexer().indexers()) {
-                if (!idxr->mergeable())
-                    idxrs.emplace_back(idxr.get());
-            }
             const auto target_offset = _cr.num_bytes();
             _next_tasks.clear();
             const auto state_start_offset = _state.end_offset();
             storage::replay_batch_t batch { _cr.sched() };
             std::optional<uint64_t> window_epoch;
             const auto apply_window = [&] {
-                batch.drain(); // Indexer destructors must finish before consuming their files.
+                batch.drain();
                 _drain_validation(true);
             };
             if (state_start_offset < target_offset) {
                 auto it = _cr.find_offset_it(state_start_offset);
                 for (; it != _cr.chunks().end() && it->second.offset < target_offset; ++it) {
-                    auto chunk = it->second;
+                    const auto &chunk = it->second;
                     const auto epoch = _cr.make_slot(chunk.first_slot).epoch();
                     if (window_epoch && *window_epoch != epoch) {
                         apply_window();
                     }
                     window_epoch = epoch;
                     batch.admit(chunk.data_size, chunk.compressed_size);
-                    const auto raw_offset = chunk.offset;
+                    const auto offset = std::max(chunk.offset, state_start_offset);
+                    const auto first = std::ranges::lower_bound(chunk.blocks, offset, {}, &storage::block_info::offset);
+                    if (first == chunk.blocks.end() || first->offset != offset) [[unlikely]]
+                        throw error("snapshot does not end at a block boundary");
+                    _next_tasks[epoch].chunks.emplace_back(&chunk);
                     const auto chunk_path = _cr.full_path(chunk.rel_path());
-                    if (chunk.offset < state_start_offset) {
-                        std::erase_if(chunk.blocks, [state_start_offset](const auto &b) { return b.end_offset() <= state_start_offset; });
-                        if (chunk.blocks.empty() || chunk.blocks.front().offset != state_start_offset) [[unlikely]] {
-                            throw error("snapshot does not end at a block boundary");
-                        }
-                        chunk.data_size -= state_start_offset - chunk.offset;
-                        chunk.offset = state_start_offset;
-                        chunk.first_slot = chunk.blocks.front().slot;
-                        chunk.num_blocks = chunk.blocks.size();
-                    }
-                    for (const auto slot: { chunk.first_slot, chunk.last_block.slot }) {
-                        const auto chunk_slot = _cr.make_slot(slot);
-                        const auto [task_it, task_created] = _next_tasks.try_emplace(chunk_slot.epoch(), slot);
-                        if (!task_created) {
-                            task_it->second.slots.update(slot);
-                        }
-                    }
-                    _next_tasks.at(_cr.make_slot(chunk.first_slot).epoch()).chunks.emplace_back(&it->second);
-                    _cr.sched().submit("parse-fast", 100, [this, chunk = std::move(chunk), raw_offset, chunk_path, idxrs] {
-                        indexer::chunk_indexer_list_t chunk_indexers {};
-                        for (auto *idxr_ptr: idxrs)
-                            chunk_indexers.emplace_back(idxr_ptr->make_chunk_indexer("update", chunk.offset));
+                    _cr.sched().submit("parse-fast", 100, [this, &chunk, offset, chunk_path] {
+                        auto updates = make_updates();
                         const auto raw_data = zstd::read(chunk_path);
-                        const auto replay_data = static_cast<buffer>(raw_data).subbuf(chunk.offset - raw_offset, chunk.data_size);
-                        storage::block_reader_t reader { replay_data, chunk.offset, _cr.config() };
+                        const auto replay_data = static_cast<buffer>(raw_data).subbuf(offset - chunk.offset, chunk.end_offset() - offset);
+                        storage::block_reader_t reader { replay_data, offset, _cr.config() };
                         while (!reader.done()) {
                             const auto block = reader.next();
-                            if (_mode == validation_mode::full || _replay_witnesses)
+                            if (_mode == validation_mode::full)
                                 my_on_block_validate(*block);
-                            chunk_indexers.index_block(block);
+                            updates.collect(block);
                         }
+                        submit_updates(chunk, raw_data, std::move(updates));
                     });
                 }
             }
@@ -1221,7 +856,7 @@ namespace turbo::validator {
                 if (_state.end_offset() == before && !_next_tasks.empty()) [[unlikely]]
                     throw error("ledger validation failed to advance");
             } while (!_next_tasks.empty());
-            _prune_undo(!fast);
+            _prune_undo();
             _check_budget();
         }
 
@@ -1261,16 +896,15 @@ namespace turbo::validator {
                             if (my_end_offset() < _state.end_offset()
                                     && !storage::chunk_work_policy_t::can_admit(_undo.bytes, cost, _undo_limit))
                                 break;
-                            epoch_work_t work{ queued.slots.min(), std::min(queued.slots.max(), (*std::prev(end))->last_block.slot) };
+                            epoch_work_t work;
                             work.chunks.assign(chunks.begin(), end);
                             if (end == chunks.end()) {
                                 _next_tasks.erase(it);
                             } else {
                                 queued.next += work.chunks.size();
-                                queued.slots = cardano::slot_range{ (*end)->first_slot, queued.slots.max() };
                             }
                             lk.unlock();
-                            _prune_undo(!fast);
+                            _prune_undo();
                             _check_budget();
                             _apply_ledger_state_updates_for_epoch(epoch, work, fast);
                             lk.lock();
@@ -1299,88 +933,64 @@ namespace turbo::validator {
             }
         }
 
-        template<typename indexer_t, typename item_t>
-        void _gather_updates(std::vector<item_t> &updates, const std::string &name, const cardano::slot_range &slots, const uint64_t min_offset)
+        updates_t _load_updates(const epoch_work_t &work) const
         {
-            const auto &updated_chunks = dynamic_cast<indexer_t &>(*_cr.indexer().indexers().at(name)).chunks(slots);
-            updates.clear();
-            if (!updated_chunks.empty()) {
-                for (const uint64_t chunk_id: updated_chunks) {
-                    if (chunk_id >= min_offset) {
-                        const auto chunk_path = fmt::format("{}.bin", _cr.indexer().indexers().at(name)->chunk_path("update", chunk_id));
-                        std::vector<item_t> chunk_updates{};
-                        zpp::load_zstd(chunk_updates, chunk_path);
-                        for (auto &u: chunk_updates)
-                            updates.emplace_back(std::move(u));
-                    }
+            std::vector<index::ledger_updates> parts(work.chunks.size());
+            static const std::string group { "ledger-state:load-updates" };
+            _cr.sched().wait_all(group, [&](const auto &, const auto &submit) {
+                for (size_t i = 0; i < parts.size(); ++i) {
+                    const auto path = _updates_path(work.chunks[i]->offset);
+                    submit({ 1000, group, [&, i, path] {
+                        zpp::load_zstd(parts[i], path);
+                        auto &timed = parts[i].timed;
+                        std::sort(timed.begin(), timed.end());
+                        std::filesystem::remove(path);
+                    } });
                 }
-                std::sort(updates.begin(), updates.end());
+            });
+            updates_t updates;
+            size_t blocks = 0, events = 0;
+            for (const auto &part: parts) {
+                blocks += part.blocks.size();
+                events += part.timed.size();
             }
-        }
-
-        void _load_utxo_updates(updates_t &updates, const uint64_t epoch, const uint64_t min_offset, const std::string &name, const index::chunk_list &updated_chunks)
-        {
-            index::chunk_list relevant_chunks {};
-            for (const uint64_t c_id: updated_chunks) {
-                if (c_id >= min_offset)
-                    relevant_chunks.emplace_back(c_id);
+            updates.blocks.reserve(blocks);
+            updates.timed.reserve(events);
+            updates.utxos.reserve(parts.size());
+            for (auto &part: parts) {
+                updates.utxos.emplace_back(std::move(part.utxos));
+                for (auto &item: part.blocks)
+                    updates.blocks.emplace_back(std::move(item));
+                for (auto &item: part.timed)
+                    updates.timed.push_back({ std::move(item) });
             }
-            if (!relevant_chunks.empty()) {
-                turbo::timer t { fmt::format("validator epoch {} load utxo updates chunks: {}", epoch, relevant_chunks.size()), logger::level::trace };
-                const std::string task_group = fmt::format("ledger-state:load-utxo-updates:epoch-{}", epoch);
-                updates.utxos.resize(relevant_chunks.size());
-                _cr.sched().wait_all(task_group, [&](const auto &, const auto &submit_f) {
-                    for (size_t ci = 0; ci < relevant_chunks.size(); ++ci) {
-                        const auto chunk_path = fmt::format("{}.bin", _cr.indexer().indexers().at(name)->chunk_path("update", relevant_chunks[ci]));
-                        submit_f({ 1000, task_group, [ci, chunk_path, &updates] {
-                            zpp::load_zstd(updates.utxos[ci], chunk_path);
-                            std::filesystem::remove(chunk_path);
-                        }});
-                    }
-                });
-            }
+            return updates;
         }
 
         void _apply_ledger_state_updates_for_epoch(const uint64_t epoch, const epoch_work_t &work, const bool fast)
         {
             const auto begin = _state.end_offset();
-            const auto &slots = work.slots;
             const auto &last = work.chunks.back()->blocks.back();
-            auto &segment = _undo.segments.emplace_back(begin, last.end_offset(), size_t{ 0 }, _full_validation,
-                _trusted_shelley_authority_epoch, _certified_core_offset);
+            auto &segment = _undo.segments.emplace_back(begin, last.end_offset(), size_t{ 0 }, _full_validation);
             try {
-                updates_t updates{};
-                authority_control_map controls{};
-                const auto witnesses = _mode == validation_mode::full || _replay_witnesses;
+                const auto witnesses = _mode == validation_mode::full;
                 const auto prepare = [&] {
-                    if (!begin || _state.epoch() < epoch) {
-                        _advance_trusted_authority(epoch);
+                    if (!begin || _state.epoch() < epoch)
                         _record(_state.start_epoch(epoch));
-                    }
-                    _gather_updates<index::timed_update::indexer>(updates.timed, "timed-update", slots, begin);
-                    controls = _authority_controls(updates.timed);
-                    if (witnesses)
-                        timed_update_list{}.swap(updates.timed);
-                    return true;
                 };
                 if (witnesses) {
-                    _witnesses.apply(work.chunks, _witness_from, {}, txwit::witness_type::all, prepare);
-                    if (_witness_from && _witness_from->end_offset > begin)
-                        _full_validation = false;
+                    _witnesses.apply(work.chunks, {}, {}, txwit::witness_type::all, prepare);
                 } else {
                     prepare();
-                    _gather_updates<index::block_fees::indexer>(updates.blocks, "block-fees", slots, begin);
-                    const auto chunks = dynamic_cast<index::utxo::indexer &>(*_cr.indexer().indexers().at("utxo")).chunks(slots);
-                    _load_utxo_updates(updates, epoch, begin, "utxo", chunks);
+                    auto updates = _load_updates(work);
                     const auto scope = updates.blocks.size() == 1 ? update_scope_t::block
-                        : _cr.make_slot(slots.min()).chunk_id() == _cr.make_slot(slots.max()).chunk_id()
+                        : _cr.make_slot(work.chunks.front()->first_slot).chunk_id() == _cr.make_slot(last.slot).chunk_id()
                         ? update_scope_t::chunk : update_scope_t::epoch;
                     _record(_state.process_updates(scope, std::move(updates)));
                     _full_validation = false;
                 }
                 if (_state.end_offset() != segment.end || segment.end <= begin) [[unlikely]]
                     throw error{"ledger update ended at {}, expected {}", _state.end_offset(), segment.end};
-                _certify_authority_controls(controls, epoch);
                 segment.num_blocks = _process_vrf_update_chunks(begin, work, fast && !witnesses);
                 _undo.account(segment);
             } catch (...) {
@@ -1392,9 +1002,8 @@ namespace turbo::validator {
             if (!fast) {
                 if (_undo.bytes >= _undo_limit - _undo_limit / 4)
                     _cr.request_commit();
-                if (!_pending_commit_offset && std::chrono::steady_clock::now() - _last_snapshot_time >= snapshot_policy::catchup_interval)
+                if (!_snapshot_requested && std::chrono::steady_clock::now() - _last_snapshot_time >= snapshot_policy::catchup_interval)
                     request_commit();
-                _request_commit_if_ready();
             }
         }
 
@@ -1470,9 +1079,24 @@ namespace turbo::validator {
             if (blocks->empty() || blocks->front()->offset != epoch_min_offset) [[unlikely]]
                 throw error("ledger segment does not start on a block boundary");
             const auto vrf_updates_ptr = std::make_shared<std::vector<index::vrf::item>>();
-            if (blocks->front()->era >= 2)
-                vrf_updates_ptr->reserve(blocks->size());
-            _gather_updates<index::vrf::indexer>(*vrf_updates_ptr, "vrf", work.slots, epoch_min_offset);
+            if (blocks->front()->era >= 2) {
+                if (work.chunks.size() > 1)
+                    vrf_updates_ptr->reserve(blocks->size());
+                for (const auto *chunk: work.chunks) {
+                    std::vector<index::vrf::item> items;
+                    {
+                        mutex::scoped_lock lk { _next_task_mutex };
+                        auto node = _pending_vrf.extract(chunk->offset);
+                        if (node.empty()) [[unlikely]]
+                            throw error{"missing VRF updates at offset {}", chunk->offset};
+                        items = std::move(node.mapped());
+                    }
+                    if (work.chunks.size() == 1)
+                        *vrf_updates_ptr = std::move(items);
+                    else
+                        vrf_updates_ptr->insert(vrf_updates_ptr->end(), items.begin(), items.end());
+                }
+            }
             const auto checked = !fast && _validate_vrf && blocks->front()->era >= 2;
             if (blocks->front()->era >= 2 && vrf_updates_ptr->size() != blocks->size()) [[unlikely]]
                 throw error("missing VRF updates for ledger segment");
@@ -1513,7 +1137,7 @@ namespace turbo::validator {
     };
 
     incremental::incremental(chunk_registry &cr, const storage::chunk_map &chunks, const bool validate_vrf,
-            const std::optional<validation_mode> mode, const size_t max_undo_bytes)
+            const validation_mode mode, const size_t max_undo_bytes)
         : _impl{ std::make_unique<impl>(cr, chunks, validate_vrf, mode, max_undo_bytes) }
     {
     }
@@ -1541,9 +1165,14 @@ namespace turbo::validator {
         _impl->visit_exportable_state(tip, exact, visit);
     }
 
-    cardano::optional_point incremental::core_tip() const
+    index::chunk_updates incremental::make_updates() const
     {
-        return _impl->core_tip();
+        return _impl->make_updates();
+    }
+
+    void incremental::submit_updates(const storage::chunk_info &chunk, const buffer data, index::chunk_updates &&updates)
+    {
+        _impl->submit_updates(chunk, data, std::move(updates));
     }
 
     const cardano::ledger::state &incremental::state() const

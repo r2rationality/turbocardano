@@ -4,30 +4,21 @@
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
 // Audit: Ledger.Conway.Specification.Utxo.
-// Included at class scope by lib/turbo/index/utxo.hpp.
+// Included at class scope by lib/turbo/index/updates.hpp.
 
-        void index_tx(const cardano::tx_base &tx) override
+        void _del_utxo(const cardano::tx_out_ref &ref)
         {
-            cardano::ledger::rules::apply_utxos(tx, static_cast<const cardano::tx_output *>(nullptr),
-                [&](const auto &input) { _del_utxo(_data, input); },
-                [&](const auto &out, size_t i) { _add_utxo(_data, tx, out, i); });
-        }
-
-        void _del_utxo(data_type &idx, const cardano::tx_out_ref &txo_id)
-        {
-            auto [it, created] = idx.try_emplace(txo_id);
-            // If a txo is created and consumed within the same chunk, don't report it.
-            if (!created) [[unlikely]] {
-                if (!it->second.address_raw.empty()) [[likely]] {
-                    idx.erase(it);
-                } else {
-                    throw error{"found a non-unique TXO in the same chunk {}", txo_id};
-                }
+            auto [it, created] = utxos.try_emplace(ref);
+            if (!created) {
+                if (it->second.address_raw.empty()) [[unlikely]]
+                    throw error{"duplicate input in chunk {}", ref};
+                utxos.erase(it);
             }
         }
 
-        static void _add_utxo(data_type &idx, const cardano::tx_base &tx, const cardano::tx_output &tx_out, const size_t txo_idx)
+        void _add_utxo(const cardano::tx_base &tx, const cardano::tx_output &out, const size_t idx)
         {
-            if (const auto [it, created] = idx.try_emplace(cardano::tx_out_ref { tx.hash(), txo_idx }, tx_out ); !created) [[unlikely]]
-                throw error{"found a non-unique TXO {}#{}", tx.hash(), txo_idx};
+            const cardano::tx_out_ref ref { tx.hash(), idx };
+            if (!utxos.try_emplace(ref, out).second) [[unlikely]]
+                throw error{"duplicate output in chunk {}", ref};
         }

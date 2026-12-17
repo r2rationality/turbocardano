@@ -358,54 +358,6 @@ namespace turbo::cardano {
 
     struct config;
 
-    struct slot_range {
-        static constexpr auto serialize(auto &archive, auto &self)
-        {
-            return archive(self._min, self._max);
-        }
-
-        explicit slot_range(const uint64_t slot): _min { slot}, _max { slot }
-        {
-        }
-
-        explicit slot_range(const uint64_t min, const uint64_t max): _min { min }, _max { max }
-        {
-        }
-
-        explicit slot_range(const slot_range &o): _min { o._min }, _max { o._max }
-        {
-        }
-
-        slot_range &operator=(const slot_range &) =default;
-
-        bool operator<(const slot_range &o) const
-        {
-            return _min < o._min;
-        }
-
-        void update(const uint64_t slot)
-        {
-            if (slot < _min) [[unlikely]]
-                throw error{"block supplied not in order slot {} observed after slot {}", slot, _min};
-            if (slot < _max) [[unlikely]]
-                throw error{"block supplied not in order slot {} observed after slot {}", slot, _max};
-            _max = slot;
-        }
-
-        uint64_t min() const
-        {
-            return _min;
-        }
-
-        uint64_t max() const
-        {
-            return _max;
-        }
-    private:
-        uint64_t _min;
-        uint64_t _max;
-    };
-
     struct slot {
         static constexpr auto serialize(auto &archive, auto &self)
         {
@@ -687,24 +639,6 @@ namespace turbo::cardano {
     struct credential_t {
         key_hash hash {};
         bool script { false };
-
-        // Standalone index keys sort scripts before keys. This tag is not the CBOR tag.
-        using index_key_type = byte_array<29>;
-
-        index_key_type index_key() const noexcept
-        {
-            index_key_type bytes;
-            bytes[0] = script ? 0 : 1;
-            std::copy(hash.begin(), hash.end(), bytes.begin() + 1);
-            return bytes;
-        }
-
-        static credential_t from_index_key(const buffer bytes)
-        {
-            if (bytes.size() != 29 || bytes[0] > 1) [[unlikely]]
-                throw error("invalid credential index key");
-            return { bytes.subbuf(1), bytes[0] == 0 };
-        }
 
         static constexpr auto serialize(auto &archive, auto &self)
         {
@@ -2730,14 +2664,6 @@ namespace fmt {
                 ctx.out(),
                 "motion_of_no_confidence: {} committee_normal: {} committee_no_confidence: {} hard_fork_initiation: {} security_voting_threshold: {}",
                 v.motion_of_no_confidence, v.committee_normal, v.committee_no_confidence, v.hard_fork_initiation, v.security_voting_threshold);
-        }
-    };
-
-    template<>
-    struct formatter<turbo::cardano::slot_range>: formatter<uint64_t> {
-        template<typename FormatContext>
-        auto format(const auto &v, FormatContext &ctx) const -> decltype(ctx.out()) {
-            return fmt::format_to(ctx.out(), "[{}, {}]", v.min(), v.max());
         }
     };
 

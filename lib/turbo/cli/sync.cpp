@@ -21,7 +21,7 @@ namespace turbo::cli::sync_p2p {
             cmd.opts.emplace("max-slot", "do not synchronize beyond this slot");
             cmd.opts.emplace("peer-host", "a Cardano Network host to connect to");
             cmd.opts.try_emplace("peer-port", "a TCP port to use for connecting to a Cardano Network peer", "3001");
-            cmd.opts.try_emplace("validation", "validation mode to use: none, turbo, full", "turbo");
+            cmd.opts.try_emplace("validation", "transaction witness validation (full or none)", "full");
             cmd.opts.emplace("no-vrf-validation", "trust block VRF proofs and leader eligibility without validating them");
             cmd.opts.emplace("max-inflight-mib", fmt::format(
                 "maximum estimated memory for queued and active sync chunks; defaults to {} MiB per scheduler worker",
@@ -61,12 +61,13 @@ namespace turbo::cli::sync_p2p {
                 logger::info("max_slot: {}", slot{*max_slot, cardano::config::get()});
             if (addr)
                 logger::info("addr: {}", *addr);
+            const auto validation = sync::validation_mode_from_text(opts.at("validation").value());
             chunk_registry cr{ data_dir, chunk_registry_settings_t{
-                .validate_vrf=!opts.contains("no-vrf-validation"), .max_undo_bytes=budget("max-undo-mib")
+                .validate_vrf=!opts.contains("no-vrf-validation"), .validation=validation, .max_undo_bytes=budget("max-undo-mib")
             }};
             sync::p2p::syncer syncer{cr, budget("max-inflight-mib")};
             const auto peer = syncer.find_peer(addr, versions);
-            syncer.sync(peer, max_slot, sync::validation_mode_from_text(opts.at("validation").value()));
+            syncer.sync(peer, max_slot);
         }
     };
     static auto instance = command::reg(std::make_shared<cmd>());

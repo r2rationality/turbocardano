@@ -144,14 +144,12 @@ namespace turbo::sync::p2p {
 
         void follow(const std::stop_token stop, const std::function<void(const optional_point &)> &publish,
             const std::optional<network::address> &addr, const version_config_t &versions,
-            const std::chrono::seconds snapshot_interval, const validator::validation_mode validation)
+            const std::chrono::seconds snapshot_interval)
         {
             auto &cr = _parent.local_chain();
             if (!cr.continuous() || snapshot_interval.count() <= 0)
                 throw error{ "follow requires a continuous registry and a positive snapshot interval" };
-            if (validation != validator::validation_mode::full && validation != validator::validation_mode::turbo) [[unlikely]]
-                throw error{"following requires full or turbo validation"};
-            cr.validation(validation);
+            cr.validation(validator::validation_mode::full);
             auto last_snapshot = std::chrono::steady_clock::now();
             auto snapshot_tip = cr.tip();
             if (cr.save_state(false).partial_groups_merged)
@@ -668,9 +666,9 @@ namespace turbo::sync::p2p {
 
     void syncer::follow(const std::stop_token stop, const std::function<void(const optional_point &)> &on_update,
         const std::optional<network::address> addr, const version_config_t &versions,
-        const std::chrono::seconds snapshot_interval, const validator::validation_mode validation)
+        const std::chrono::seconds snapshot_interval)
     {
-        _impl->follow(stop, on_update, addr, versions, snapshot_interval, validation);
+        _impl->follow(stop, on_update, addr, versions, snapshot_interval);
     }
 
     void syncer::cancel_tasks(const uint64_t max_valid_offset)

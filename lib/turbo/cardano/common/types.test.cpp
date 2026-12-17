@@ -71,32 +71,22 @@ suite cardano_type_test = [] {
             check(&protocol_params::drep_activity, uint32_t { 30 });
             check(&protocol_params::min_fee_ref_script_cost_per_byte, rational_u64 { 17, 1 });
         };
-        "credential ordering and index encoding"_test = [] {
-            static_assert(sizeof(credential_t::index_key_type) == 29);
+        "credential ordering and CBOR encoding"_test = [] {
             credential_t script { {}, true }, key { {}, false };
             script.hash.fill(0xff);
             expect(script < key);
             expect(!(key < script));
             expect(script != key);
-            expect(script.index_key() < key.index_key());
             for (const bool is_script: { true, false }) {
                 credential_t id { {}, is_script };
                 for (size_t i = 0; i < id.hash.size(); ++i)
                     id.hash[i] = static_cast<uint8_t>(i * 7);
-                const auto bytes = id.index_key();
-                expect(bytes[0] == (is_script ? 0 : 1));
-                expect(std::equal(id.hash.begin(), id.hash.end(), bytes.begin() + 1));
-                expect(credential_t::from_index_key(bytes) == id);
                 era_encoder enc { era_t::conway };
                 id.to_cbor(enc);
                 expect(enc.cbor()[1] == (is_script ? 1 : 0));
                 auto parsed = cbor::zero2::parse(enc.cbor());
                 expect(credential_t::from_cbor(parsed.get()) == id);
             }
-            credential_t::index_key_type invalid {};
-            invalid[0] = 2;
-            expect(throws([&] { credential_t::from_index_key(invalid); }));
-            expect(throws([] { credential_t::from_index_key(buffer {}); }));
         };
         "reward address ordering and equality"_test = [] {
             const auto address = [](const uint8_t header, const uint8_t hash_prefix) {

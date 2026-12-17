@@ -5,15 +5,12 @@
 
 #include <thread>
 #include <turbo/sync/base.hpp>
-#include <turbo/common/scope-exit.hpp>
 
 namespace turbo::sync {
     validation_mode_t validation_mode_from_text(const std::string_view s)
     {
         if (s == "none")
             return validation_mode_t::none;
-        if (s == "turbo")
-            return validation_mode_t::turbo;
         if (s == "full")
             return validation_mode_t::full;
         throw error{"unsupported validation mode: {}", s};
@@ -31,21 +28,14 @@ namespace turbo::sync {
             _cr.remove_processor(_proc);
         }
 
-        bool sync(peer_info &peer, cardano::optional_slot max_slot, const validation_mode_t mode)
+        bool sync(peer_info &peer, cardano::optional_slot max_slot)
         {
-            logger::info("attempting to sync with {} with the tip {}; validation mode: {}", peer.id(), peer.tip(), mode);
+            logger::info("attempting to sync with {} with the tip {}", peer.id(), peer.tip());
             // An empty upstream must not cause a local rollback.
             if (!peer.tip()) {
                 _cr.save_state();
                 return false;
             }
-            const auto near_tip = peer.intersection() && peer.tip().height >= peer.intersection()->height
-                && peer.tip().height - peer.intersection()->height <= _cr.config().shelley_security_param;
-            const auto previous_mode = _cr.validation(mode == validation_mode_t::turbo && near_tip ? validation_mode_t::full : mode);
-            scope_exit restore_mode { [&] {
-                if (!_cr.tx())
-                    _cr.validation(previous_mode);
-            }};
             const auto start_tip = _cr.tip();
             static constexpr size_t max_retries = 3;
             static constexpr size_t repack_fragment_threshold = 128;
@@ -134,11 +124,11 @@ namespace turbo::sync {
 
     syncer::~syncer() =default;
 
-    bool syncer::sync(const std::shared_ptr<peer_info> &peer, const cardano::optional_slot max_slot, const validation_mode_t mode)
+    bool syncer::sync(const std::shared_ptr<peer_info> &peer, const cardano::optional_slot max_slot)
     {
         if (!peer) [[unlikely]]
             throw error("peer must be initialized!");
-        return _impl->sync(*peer, max_slot, mode);
+        return _impl->sync(*peer, max_slot);
     }
 
     chunk_registry &syncer::local_chain() noexcept
@@ -163,14 +153,6 @@ namespace turbo::sync {
         const auto end = cr.tip();
         if (!failure || (end && start < end))
             cr.remover().remove();
-        if (failure) {
-            try {
-                std::rethrow_exception(failure);
-            } catch (const validator::deferred_validation_error &) {
-                throw;
-            } catch (...) {
-            }
-        }
         return failure;
     }
 

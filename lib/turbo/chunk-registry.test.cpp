@@ -225,15 +225,9 @@ suite chunk_registry_suite = [] {
             const std::string local_path = install_path(tmp_data_dir + "/chang/9326B83719AEAB06A671EA653EE297F1DA601A4FC279A759503D79F55DA6EEC7.zstd");
             const auto bytes = zstd::read(local_path);
             storage::block_reader_t reader { bytes, 0, cardano::config::get() };
-            auto indexers = indexer::default_list(tmp_data_dir);
-            indexer::chunk_indexer_list_t writers;
-            for (const auto &[name, indexer]: indexers) {
-                writers.emplace_back(indexer->make_chunk_indexer("update", 0));
-            }
             uint64_t end_offset = 0;
             while (!reader.done()) {
                 const auto block = reader.next();
-                writers.index_block(block);
                 end_offset = block.end_offset();
             }
             expect_equal(end_offset, 10746832);
@@ -289,8 +283,7 @@ suite chunk_registry_suite = [] {
                 chunk_registry cr { dir.path(), settings };
                 expect_equal(cr.valid_end_offset(), chain.data.size());
                 expect_equal(cr.tip(), chain.tip);
-                expect(fatal(!cr.indexer().slices().empty()));
-                expect_equal(cr.indexer().slices().back().end_offset(), cr.num_bytes());
+                expect(!std::filesystem::exists(cr.data_dir() / "index"));
                 expect_equal(std::distance(std::filesystem::directory_iterator(dir.path() + "/compressed/chunk"),
                     std::filesystem::directory_iterator {}), cr.chunks().size());
             }
@@ -451,23 +444,21 @@ suite chunk_registry_suite = [] {
             expect(std::filesystem::is_empty(root / "transactions"));
         };
 
-        "unregistered chunks require validation before other registry modes"_test = [] {
+        "unregistered chunks require validation before read-only access"_test = [] {
             const auto chain = sync::gen_chain({ .height=1 });
-            for (const auto mode: { chunk_registry::mode::store, chunk_registry::mode::index }) {
-                const file::tmp_directory dir { "chunk-registry-mandatory-maintenance" };
-                const auto download = write_unregistered_chunk(dir.path(), chain.data);
-                expect(throws([&] {
-                    chunk_registry rejected { dir.path(), chunk_registry_settings_t { .mode=mode, .ccfg=chain.cardano_cfg } };
-                }));
-                expect(std::filesystem::exists(download));
-                {
-                    chunk_registry repaired { dir.path(), chunk_registry_settings_t { .ccfg=chain.cardano_cfg } };
-                    expect_equal(repaired.tip(), chain.tip);
-                }
-                chunk_registry cr { dir.path(), chunk_registry_settings_t { .mode=mode, .ccfg=chain.cardano_cfg } };
-                expect_equal(cr.tip(), chain.tip);
-                expect_equal(cr.valid_end_offset(), cr.max_end_offset());
+            const file::tmp_directory dir { "chunk-registry-mandatory-maintenance" };
+            const auto download = write_unregistered_chunk(dir.path(), chain.data);
+            expect(throws([&] {
+                chunk_registry rejected { dir.path(), chunk_registry_settings_t { .mode=chunk_registry::mode::store, .ccfg=chain.cardano_cfg } };
+            }));
+            expect(std::filesystem::exists(download));
+            {
+                chunk_registry repaired { dir.path(), chunk_registry_settings_t { .ccfg=chain.cardano_cfg } };
+                expect_equal(repaired.tip(), chain.tip);
             }
+            chunk_registry cr { dir.path(), chunk_registry_settings_t { .mode=chunk_registry::mode::store, .ccfg=chain.cardano_cfg } };
+            expect_equal(cr.tip(), chain.tip);
+            expect_equal(cr.valid_end_offset(), cr.max_end_offset());
         };
 
         "validating opens and maintenance preserve clean registry state"_test = [] {
@@ -502,165 +493,115 @@ suite chunk_registry_suite = [] {
             expect_equal(zstd::read(chunk_path), chain.data);
         };
 
-        "store and index opens require repair without modifying files"_test = [] {
+        "store opens require repair without modifying files"_test = [] {
             const auto chain = sync::gen_chain({ .height=2 });
-            enum class damage_t { temporary, orphan, missing_chunk, compression_metadata, index_gap, index_file, index_update,
-                index_boundary, epoch_delta, outflow, pending_state, ledger_metadata, ledger_slot, deletion_mark,
-                unused_index, index_deletion_mark, snapshot_deletion_mark, temporary_registry, temporary_index, restore_state };
+            enum class damage_t { temporary, orphan, missing_chunk, compression_metadata, pending_state,
+                ledger_metadata, ledger_slot, deletion_mark, snapshot_deletion_mark, temporary_registry, restore_state };
             const std::pair<damage_t, const char *> cases[] {
                 { damage_t::temporary, "temporary chunk" },
                 { damage_t::orphan, "orphan chunk" },
                 { damage_t::missing_chunk, "missing chunk" },
                 { damage_t::compression_metadata, "compression metadata" },
-                { damage_t::index_gap, "index gap" },
-                { damage_t::index_file, "missing index file" },
-                { damage_t::index_update, "unfinished ledger index" },
-                { damage_t::index_boundary, "index boundary" },
-                { damage_t::epoch_delta, "epoch delta" },
-                { damage_t::outflow, "outflow" },
                 { damage_t::pending_state, "pending state" },
                 { damage_t::ledger_metadata, "ledger metadata" },
                 { damage_t::ledger_slot, "ledger slot" },
                 { damage_t::deletion_mark, "chunk deletion mark" },
-                { damage_t::unused_index, "unused index slice" },
-                { damage_t::index_deletion_mark, "index deletion mark" },
                 { damage_t::snapshot_deletion_mark, "snapshot deletion mark" },
                 { damage_t::temporary_registry, "temporary registry metadata" },
-                { damage_t::temporary_index, "temporary index metadata" },
                 { damage_t::restore_state, "unfinished metadata restoration" }
             };
             scheduler sched { 4 };
             const auto baseline = test_directory("registry-base");
             std::filesystem::path chunk_file, snapshot_file;
-            std::string slice_id;
             {
                 file_remover remover;
                 chunk_registry cr { baseline.path(), chunk_registry_settings_t { .ccfg=chain.cardano_cfg, .fr=remover, .sched=sched } };
                 cr.accept_anything_or_throw({}, *chain.tip, [&] { cr.add_buffer(0, chain.data); });
                 cr.save_state();
                 chunk_file = std::filesystem::relative(cr.full_path(cr.chunks().begin()->second.rel_path()), cr.data_dir());
-                slice_id = cr.indexer().slices().front().slice_id;
+                expect(!std::filesystem::exists(cr.data_dir() / "index"));
                 snapshot_file = std::filesystem::path { "validate" }
                     / fmt::format("ledger-{:013}.bin", cr.validator().snapshots().rbegin()->end_offset);
             }
-            for (const auto mode: { chunk_registry::mode::store, chunk_registry::mode::index }) {
-                for (const auto &[damage, name]: cases) {
-                    const auto context = fmt::format("{}: {}", mode == chunk_registry::mode::store ? "store" : "index", name);
-                    const auto dir = test_directory("registry-case");
-                    const auto root = std::filesystem::canonical(dir.path());
-                    std::filesystem::copy(baseline.path(), root, std::filesystem::copy_options::recursive);
-                    file_remover remover;
-                    const chunk_registry_settings_t writer { .ccfg=chain.cardano_cfg, .fr=remover, .sched=sched };
-                    const chunk_registry_settings_t reader { .mode=mode, .ccfg=chain.cardano_cfg, .fr=remover, .sched=sched };
-                    const auto chunk_path = (root / chunk_file).string();
-                    const auto index_path = index::indexer_base::reader_path((root / "index").string(), "tx", slice_id);
-                    const auto snapshot_path = (root / snapshot_file).string();
-                    std::string unnecessary_path;
-                    const auto state_path = dir.path() + "/compressed/state.bin";
-                    switch (damage) {
-                        case damage_t::temporary:
-                            file::write(chunk_path + ".tmp", std::string_view { "unfinished" });
-                            break;
-                        case damage_t::orphan:
-                            write_unregistered_chunk(dir.path(), chain.blocks.back()->blk.raw());
-                            break;
-                        case damage_t::missing_chunk:
-                            std::filesystem::remove(chunk_path);
-                            break;
-                        case damage_t::compression_metadata: {
-                            auto chunks = turbo::zpp::load<storage::chunk_map>(state_path);
-                            ++chunks.begin()->second.compressed_size;
-                            turbo::zpp::save(state_path, chunks);
-                            break;
-                        }
-                        case damage_t::index_gap:
-                            json::save_pretty(dir.path() + "/index/state.json", json::array {});
-                            break;
-                        case damage_t::index_file:
-                            std::filesystem::remove(index_path);
-                            break;
-                        case damage_t::index_update:
-                            std::filesystem::create_directories(dir.path() + "/index/utxo");
-                            file::write(dir.path() + "/index/utxo/index-update-0.data.bin", std::string_view { "unfinished" });
-                            break;
-                        case damage_t::index_boundary: {
-                            const auto path = dir.path() + "/index/state.json";
-                            auto state = json::load(path);
-                            state.as_array().back().as_object()["maxSlot"] = chain.tip->slot + 1;
-                            json::save_pretty(path, state);
-                            break;
-                        }
-                        case damage_t::epoch_delta:
-                        case damage_t::outflow: {
-                            const auto path = dir.path() + "/index/" + (damage == damage_t::epoch_delta ? "epoch-delta" : "outflow");
-                            std::filesystem::create_directories(path);
-                            file::write(path + "/unfinished.bin", std::string_view { "unfinished" });
-                            break;
-                        }
-                        case damage_t::pending_state:
-                            file::write(dir.path() + "/compressed/state-pre.bin", std::string_view { "unfinished" });
-                            break;
-                        case damage_t::ledger_metadata:
-                            json::save_pretty(dir.path() + "/validate/state.json", json::array {
-                                validator::snapshot { 0, chain.data.size() + 1, chain.tip->slot, false }.to_json()
-                            });
-                            break;
-                        case damage_t::ledger_slot: {
-                            const auto path = dir.path() + "/validate/state.json";
-                            auto state = json::load(path);
-                            state.as_array().back().as_object()["lastSlot"] = chain.tip->slot + 1;
-                            json::save_pretty(path, state);
-                            break;
-                        }
-                        case damage_t::unused_index:
-                            unnecessary_path = dir.path() + "/index/tx/index-slice-unused.data";
-                            std::filesystem::copy_file(index_path, unnecessary_path);
-                            break;
-                        case damage_t::index_deletion_mark:
-                            remover.mark(index_path);
-                            break;
-                        case damage_t::snapshot_deletion_mark:
-                            remover.mark(snapshot_path);
-                            break;
-                        case damage_t::temporary_registry:
-                            unnecessary_path = state_path + ".tmp";
-                            file::write(unnecessary_path, std::string_view { "unfinished" });
-                            break;
-                        case damage_t::temporary_index:
-                            unnecessary_path = dir.path() + "/index/state.json.tmp";
-                            file::write(unnecessary_path, std::string_view { "unfinished" });
-                            break;
-                        case damage_t::restore_state:
-                            unnecessary_path = state_path + ".restore";
-                            file::write(unnecessary_path, std::string_view { "unfinished" });
-                            break;
-                        case damage_t::deletion_mark:
-                            remover.mark(chunk_path);
-                            break;
+            for (const auto &[damage, context]: cases) {
+                const auto dir = test_directory("registry-case");
+                const auto root = std::filesystem::canonical(dir.path());
+                std::filesystem::copy(baseline.path(), root, std::filesystem::copy_options::recursive);
+                file_remover remover;
+                const chunk_registry_settings_t writer { .ccfg=chain.cardano_cfg, .fr=remover, .sched=sched };
+                const chunk_registry_settings_t reader { .mode=chunk_registry::mode::store, .ccfg=chain.cardano_cfg, .fr=remover, .sched=sched };
+                const auto chunk_path = (root / chunk_file).string();
+                const auto snapshot_path = (root / snapshot_file).string();
+                std::string unnecessary_path;
+                const auto state_path = dir.path() + "/compressed/state.bin";
+                switch (damage) {
+                    case damage_t::temporary:
+                        file::write(chunk_path + ".tmp", std::string_view { "unfinished" });
+                        break;
+                    case damage_t::orphan:
+                        write_unregistered_chunk(dir.path(), chain.blocks.back()->blk.raw());
+                        break;
+                    case damage_t::missing_chunk:
+                        std::filesystem::remove(chunk_path);
+                        break;
+                    case damage_t::compression_metadata: {
+                        auto chunks = turbo::zpp::load<storage::chunk_map>(state_path);
+                        ++chunks.begin()->second.compressed_size;
+                        turbo::zpp::save(state_path, chunks);
+                        break;
                     }
-                    const auto before = directory_snapshot(dir.path());
-                    const auto marks = remover.removable();
-                    expect(throws([&] { chunk_registry rejected { dir.path(), reader }; })) << context;
-                    expect(directory_snapshot(dir.path()) == before) << context;
-                    expect(remover.removable() == marks) << context;
-                    {
-                        chunk_registry repaired { dir.path(), writer };
-                        expect_equal(repaired.valid_end_offset(), repaired.num_bytes(), context);
-                        expect_equal(repaired.num_bytes(), damage == damage_t::missing_chunk ? 0 : chain.data.size(), context);
+                    case damage_t::pending_state:
+                        file::write(dir.path() + "/compressed/state-pre.bin", std::string_view { "unfinished" });
+                        break;
+                    case damage_t::ledger_metadata:
+                        json::save_pretty(dir.path() + "/validate/state.json", json::array {
+                            validator::snapshot { 0, chain.data.size() + 1, chain.tip->slot, false }.to_json()
+                        });
+                        break;
+                    case damage_t::ledger_slot: {
+                        const auto path = dir.path() + "/validate/state.json";
+                        auto state = json::load(path);
+                        state.as_array().back().as_object()["lastSlot"] = chain.tip->slot + 1;
+                        json::save_pretty(path, state);
+                        break;
                     }
-                    if (!unnecessary_path.empty()) {
-                        expect(!std::filesystem::exists(unnecessary_path)) << context;
-                    }
-                    expect_equal(remover.size(), 0, context);
-                    const auto clean = directory_snapshot(dir.path());
-                    chunk_registry cr { dir.path(), reader };
-                    cr.maintenance();
-                    expect(directory_snapshot(dir.path()) == clean) << context;
+                    case damage_t::snapshot_deletion_mark:
+                        remover.mark(snapshot_path);
+                        break;
+                    case damage_t::temporary_registry:
+                        unnecessary_path = state_path + ".tmp";
+                        file::write(unnecessary_path, std::string_view { "unfinished" });
+                        break;
+                    case damage_t::restore_state:
+                        unnecessary_path = state_path + ".restore";
+                        file::write(unnecessary_path, std::string_view { "unfinished" });
+                        break;
+                    case damage_t::deletion_mark:
+                        remover.mark(chunk_path);
+                        break;
                 }
+                const auto before = directory_snapshot(dir.path());
+                const auto marks = remover.removable();
+                expect(throws([&] { chunk_registry rejected { dir.path(), reader }; })) << context;
+                expect(directory_snapshot(dir.path()) == before) << context;
+                expect(remover.removable() == marks) << context;
+                {
+                    chunk_registry repaired { dir.path(), writer };
+                    expect_equal(repaired.valid_end_offset(), repaired.num_bytes(), context);
+                    expect_equal(repaired.num_bytes(), damage == damage_t::missing_chunk ? 0 : chain.data.size(), context);
+                }
+                if (!unnecessary_path.empty()) {
+                    expect(!std::filesystem::exists(unnecessary_path)) << context;
+                }
+                expect_equal(remover.size(), 0, context);
+                const auto clean = directory_snapshot(dir.path());
+                chunk_registry cr { dir.path(), reader };
+                cr.maintenance();
+                expect(directory_snapshot(dir.path()) == clean) << context;
             }
         };
 
-        "store and index accept an older ledger snapshot"_test = [] {
+        "store accepts an older ledger snapshot and ignores obsolete indexes"_test = [] {
             const auto chain = sync::gen_chain({ .height=2 });
             const file::tmp_directory dir { "chunk-registry-older-snapshot" };
             {
@@ -677,35 +618,33 @@ suite chunk_registry_suite = [] {
                 expect(fatal(!cr.validator().snapshots().empty()));
                 expect(cr.validator().snapshots().rbegin()->end_offset < cr.num_bytes());
             }
+            std::filesystem::create_directories(dir.path() + "/index");
+            file::write(dir.path() + "/index/state.json", std::string_view { "obsolete" });
             const auto before = directory_snapshot(dir.path());
-            for (const auto mode: { chunk_registry::mode::store, chunk_registry::mode::index }) {
-                chunk_registry cr { dir.path(), chunk_registry_settings_t { .mode=mode, .ccfg=chain.cardano_cfg } };
-                expect_equal(cr.tip(), chain.tip);
-            }
+            chunk_registry cr { dir.path(), chunk_registry_settings_t { .mode=chunk_registry::mode::store, .ccfg=chain.cardano_cfg } };
+            expect_equal(cr.tip(), chain.tip);
             expect(directory_snapshot(dir.path()) == before);
         };
 
-        "store and index require an existing registry and reject chain changes"_test = [] {
-            for (const auto mode: { chunk_registry::mode::store, chunk_registry::mode::index }) {
-                const file::tmp_directory dir { "chunk-registry-existing-only" };
-                const auto path = dir.path() + "/registry";
-                const chunk_registry_settings_t settings { .mode=mode };
-                expect(throws([&] { chunk_registry missing { path, settings }; }));
-                expect(!std::filesystem::exists(path));
-                {
-                    chunk_registry created { path };
-                }
-                const auto before = directory_snapshot(path);
-                chunk_registry cr { path, settings };
-                bool action_called = false;
-                expect(throws([&] {
-                    cr.accept_anything_or_throw({}, progress_point { 0 }, [&] { action_called = true; });
-                }));
-                expect(!action_called);
-                expect(throws([&] { cr.truncate({}); }));
-                cr.maintenance();
-                expect(directory_snapshot(path) == before);
+        "store requires an existing registry and rejects chain changes"_test = [] {
+            const file::tmp_directory dir { "chunk-registry-existing-only" };
+            const auto path = dir.path() + "/registry";
+            const chunk_registry_settings_t settings { .mode=chunk_registry::mode::store };
+            expect(throws([&] { chunk_registry missing { path, settings }; }));
+            expect(!std::filesystem::exists(path));
+            {
+                chunk_registry created { path };
             }
+            const auto before = directory_snapshot(path);
+            chunk_registry cr { path, settings };
+            bool action_called = false;
+            expect(throws([&] {
+                cr.accept_anything_or_throw({}, progress_point { 0 }, [&] { action_called = true; });
+            }));
+            expect(!action_called);
+            expect(throws([&] { cr.truncate({}); }));
+            cr.maintenance();
+            expect(directory_snapshot(path) == before);
         };
 
         "chunk scan preserves sibling files"_test = [] {

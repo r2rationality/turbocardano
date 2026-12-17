@@ -249,17 +249,10 @@ namespace turbo::plutus::flat {
         data _decode_data()
         {
             cbor::zero2::decoder dec { _decode_bytestring() };
-            return data::from_flat_constant(_alloc, dec.read());
-        }
-
-        bls12_381_g1_element _decode_bls_g1()
-        {
-            return { _alloc, bls_g1_decompress(_decode_bytestring()) };
-        }
-
-        bls12_381_g2_element _decode_bls_g2()
-        {
-            return { _alloc, bls_g2_decompress(_decode_bytestring()) };
+            auto result = data::from_cbor(_alloc, dec.read());
+            // FlatViaSerialise consumes one complete CBOR value and ignores any remainder.
+            static_cast<void>(dec.done());
+            return result;
         }
 
         type_tag _decode_next_type_tag()
@@ -308,11 +301,9 @@ namespace turbo::plutus::flat {
                 case type_tag::boolean:
                 case type_tag::data:
                 case type_tag::value:
-                    return { _alloc, typ };
                 case type_tag::bls12_381_g1_element:
                 case type_tag::bls12_381_g2_element:
-                    if (_bls == bls_literals::reject) [[unlikely]]
-                        throw error{"unsupported Flat constant type: {}", typ};
+                case type_tag::bls12_381_ml_result:
                     return { _alloc, typ };
                 case type_tag::list:
                 case type_tag::array:
@@ -345,8 +336,14 @@ namespace turbo::plutus::flat {
                 case type_tag::unit: return { _alloc, std::monostate{} };
                 case type_tag::boolean: return { _alloc, _decode_boolean() };
                 case type_tag::data: return { _alloc, _decode_data() };
-                case type_tag::bls12_381_g1_element: return { _alloc, _decode_bls_g1() };
-                case type_tag::bls12_381_g2_element: return { _alloc, _decode_bls_g2() };
+                case type_tag::bls12_381_g1_element:
+                case type_tag::bls12_381_g2_element:
+                case type_tag::bls12_381_ml_result:
+                    if (_bls == bls_literals::reject || typ->typ == type_tag::bls12_381_ml_result) [[unlikely]]
+                        throw error{"unsupported Flat constant value: {}", typ->typ};
+                    if (typ->typ == type_tag::bls12_381_g1_element)
+                        return { _alloc, bls12_381_g1_element { _alloc, bls_g1_decompress(_decode_bytestring()) } };
+                    return { _alloc, bls12_381_g2_element { _alloc, bls_g2_decompress(_decode_bytestring()) } };
                 case type_tag::value: {
                     asset_value::input_type entries {};
                     _decode_list([&] {

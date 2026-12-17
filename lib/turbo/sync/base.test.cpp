@@ -94,7 +94,7 @@ suite turbo_sync_base_suite = [] {
                 const file::tmp_directory dir { "sync-final-snapshot" };
                 const auto chain = gen_chain({ .height=3 });
                 file_remover remover;
-                chunk_registry cr { dir.path(), chunk_registry_settings_t { .validate_vrf=false, .ccfg=chain.cardano_cfg, .fr=remover } };
+                chunk_registry cr { dir.path(), chunk_registry_settings_t { .validate_vrf=false, .ccfg=chain.cardano_cfg, .fr=remover, .validation=validation_mode_t::none } };
                 const auto split = chain.blocks.front()->blk.raw().size();
                 uint8_vector first { static_cast<buffer>(chain.data).subbuf(0, split) };
                 uint8_vector second { static_cast<buffer>(chain.data).subbuf(split) };
@@ -106,7 +106,7 @@ suite turbo_sync_base_suite = [] {
                     expect(cr.validator().snapshots().empty());
                 }, fail_after_progress };
                 auto peer = std::make_shared<test_peer_info>(*chain.tip);
-                expect(syncer.sync(peer, {}, validation_mode_t::none));
+                expect(syncer.sync(peer));
                 expect(retried);
                 expect_equal(cr.validator().snapshots().size(), 1);
                 expect_equal(cr.validator().snapshots().rbegin()->end_offset, cr.num_bytes());
@@ -118,7 +118,7 @@ suite turbo_sync_base_suite = [] {
                 const auto chain = gen_chain({ .height=3 });
                 file_remover remover;
                 chunk_registry cr { dir.path(), chunk_registry_settings_t {
-                    .validate_vrf=false, .ccfg=chain.cardano_cfg, .fr=remover } };
+                    .validate_vrf=false, .ccfg=chain.cardano_cfg, .fr=remover, .validation=validation_mode_t::none } };
                 const auto first = chain.blocks.front()->blk.raw();
                 const auto obsolete = dir.path() + "/obsolete";
                 file::write(obsolete, std::string_view{"obsolete"});
@@ -129,39 +129,23 @@ suite turbo_sync_base_suite = [] {
                 else
                     syncer.failure = std::make_exception_ptr(std::logic_error{"action failed"});
                 auto peer = std::make_shared<test_peer_info>(*chain.tip);
-                expect(throws<std::logic_error>([&] { syncer.sync(peer, {}, validation_mode_t::none); }));
+                expect(throws<std::logic_error>([&] { syncer.sync(peer); }));
                 expect_equal(retries, 0);
                 expect_equal(cr.valid_end_offset(), fail_commit ? 0 : first.size());
                 expect(!cr.tx());
             }
         };
-        "deferred validation failures stop retries without losing committed progress"_test = [] {
-            const file::tmp_directory dir{"sync-deferred-failure"};
-            const auto chain = gen_chain({ .height=3 });
-            file_remover remover;
-            chunk_registry cr{dir.path(), chunk_registry_settings_t{ .validate_vrf=false, .ccfg=chain.cardano_cfg, .fr=remover }};
-            const auto first = chain.blocks.front()->blk.raw();
-            const auto obsolete = dir.path() + "/obsolete";
-            file::write(obsolete, std::string_view{"obsolete"});
-            size_t retries = 0;
-            partial_progress_syncer syncer{cr, uint8_vector{first}, {}, obsolete, [&] {
-                ++retries;
-                throw validator::deferred_validation_error{cr.num_bytes(), error{"invalid witness"}};
-            }};
-            auto peer = std::make_shared<test_peer_info>(*chain.tip);
-            expect(throws<validator::deferred_validation_error>([&] {
-                syncer.sync(peer, {}, validation_mode_t::none);
-            }));
-            expect_equal(retries, 1);
-            expect_equal(cr.valid_end_offset(), first.size());
-            expect(!cr.tx());
+        "witness validation modes"_test = [] {
+            expect(validation_mode_from_text("full") == validation_mode_t::full);
+            expect(validation_mode_from_text("none") == validation_mode_t::none);
+            expect(throws([] { validation_mode_from_text("turbo"); }));
         };
         "cleanup after recoverable progress"_test = [] {
             const auto directory = test_directory("test-sync-base-cleanup");
             const auto &data_dir = directory.path();
             const auto chain = gen_chain();
             file_remover remover {};
-            chunk_registry cr { data_dir, chunk_registry_settings_t { .ccfg=chain.cardano_cfg, .fr=remover } };
+            chunk_registry cr { data_dir, chunk_registry_settings_t { .ccfg=chain.cardano_cfg, .fr=remover, .validation=validation_mode_t::none } };
             const auto obsolete_path = fmt::format("{}/obsolete-ledger.bin", data_dir);
             file::write(obsolete_path, std::string_view { "obsolete" });
             uint8_vector first_chunk {}, second_chunk {};
@@ -174,7 +158,7 @@ suite turbo_sync_base_suite = [] {
             auto peer = std::make_shared<test_peer_info>(*chain.tip);
             partial_progress_syncer syncer { cr, std::move(first_chunk), std::move(second_chunk), obsolete_path };
 
-            expect(syncer.sync(peer, {}, validation_mode_t::none));
+            expect(syncer.sync(peer));
             expect(!std::filesystem::exists(obsolete_path));
         };
     };

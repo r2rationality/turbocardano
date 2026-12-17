@@ -6,8 +6,6 @@
 #include <turbo/cardano/ledger/state.hpp>
 #include <turbo/cardano/babbage/block.hpp>
 #include <turbo/chunk-registry.hpp>
-#include <turbo/index/merge-zpp.hpp>
-#include <turbo/index/utxo.hpp>
 #include <turbo/plutus/context.hpp>
 #include <turbo/plutus/cost-model-history.hpp>
 #include <turbo/storage/partition.hpp>

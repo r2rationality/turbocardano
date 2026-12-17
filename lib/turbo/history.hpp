@@ -4,311 +4,38 @@
  * Copyright (c) 2024-2026 R2 Rationality OÜ (info at r2rationality dot com)
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
-#include <string>
-#include <turbo/cardano/common/mocks.hpp>
-#include <turbo/common/scheduler.hpp>
-#include <turbo/chunk-registry.hpp>
-#include <turbo/index/pay-ref.hpp>
-#include <turbo/index/stake-ref.hpp>
-#include <turbo/index/tx.hpp>
-#include <turbo/index/txo-use.hpp>
-#include <turbo/indexer.hpp>
-#include <turbo/json.hpp>
-#include <turbo/util.hpp>
+#include <turbo/cardano/babbage/block.hpp>
+#include <turbo/storage/partition.hpp>
+#include <concepts>
+#include <functional>
+#include <unordered_map>
 #include <utility>
 
 namespace turbo {
-    struct transaction_output {
-        uint64_t use_offset = 0;
-        uint16_t out_idx = 0;
-        cardano::tx_size use_size {};
-        cardano::amount amount {};
-        cardano::multi_balance assets {};
+    struct account_history {
+        struct transaction {
+            cardano::tx_hash hash;
+            uint64_t slot;
+            cardano::multi_balance_change change {};
+        };
+
+        std::map<uint64_t, transaction> transactions {};
+        size_t total_tx_outputs = 0;
+        size_t total_tx_outputs_unspent = 0;
+        cardano::amount balance {};
+        cardano::multi_balance balance_assets {};
     };
-
-    struct transaction_input {
-        uint64_t tx_offset = 0;
-        cardano::amount amount {};
-        cardano::multi_balance assets {};
-    };
-
-    struct transaction {
-        std::vector<transaction_output> outputs {};
-        std::vector<transaction_input> inputs {};
-        cardano::tx_size size {};
-        cardano::tx_hash hash {};
-        uint64_t slot = 0;
-
-        bool operator<(const auto &b) const
-        {
-            return slot < b.slot;
-        }
-
-        cardano::multi_balance_change balance_change() const
-        {
-            cardano::multi_balance_change changes {};
-            for (const auto &out: outputs) {
-                changes["ADA"] += out.amount;
-                for (const auto &[asset_name, amount]: out.assets) {
-                    changes[asset_name] += amount;
-                }
-            }
-            for (const auto &in: inputs) {
-                changes["ADA"] -= (int64_t)in.amount;
-                for (const auto &[asset_name, amount]: in.assets) {
-                    changes[asset_name] -= amount;
-                }
-            }
-            return changes;
-        }
-
-        template<typename IT>
-        IT to_string(IT it, const cardano::config &cfg) const
-        {
-            return fmt::format_to(it, "slot: {} tx: {} change: {}\n", cardano::slot { slot, cfg }, hash, balance_change());
-        }
-
-        json::object to_json(const cardano::tail_relative_stake_map &tail_relative_stake, const cardano::config &cfg) const
-        {
-            json::object j {
-                { "hash", fmt::format("{}", hash) },
-                { "slot", cardano::slot { slot, cfg }.to_json() },
-                { "balanceChange", fmt::format("{}", balance_change()) },
-                { "spentInputs", inputs.size() },
-                { "newOutputs", outputs.size() },
-                { "relativeStake", cardano::tx_base::slot_relative_stake(tail_relative_stake, slot) }
-            };
-            return j;
-        }
-    };
-
-    struct transaction_map: std::map<uint64_t, transaction> {
-        using std::map<uint64_t, transaction>::map;
-
-        inline json::array to_json(const cardano::tail_relative_stake_map &tail_relative_stake, const cardano::config &cfg,
-                                   size_t offset=0, size_t max_items=1000) const
-        {
-            size_t end_offset = offset + max_items;
-            if (end_offset > size())
-                end_offset = size();
-            json::array txs {};
-            // transactions are returned in descending order!
-            size_t i = 0;
-            for (const auto &[cr_offset, tx]: *this | std::views::reverse) {
-                if (i >= offset)
-                    txs.emplace_back(tx.to_json(tail_relative_stake, cfg));
-                if (++i >= end_offset)
-                    break;
-            }
-            return txs;
-        }
-    };
-
-    struct reconstructor;
 
     template<typename T>
-    struct history {
+    struct history: account_history {
         const cardano::config &cfg;
-        T id {};
-        transaction_map transactions {};
-        uint64_t last_slot = 0;
-        uint64_t num_disk_reads = 0;
-        uint64_t num_idx_reads = 0;
-        uint64_t total_tx_outputs = 0;
-        uint64_t total_tx_outputs_unspent = 0;
-        uint64_t total_utxo_balance = 0;
-        cardano::multi_balance balance_assets {};
-        uint64_t total_withdrawals = 0;
-        bool full_history = false;
-
-        static constexpr auto serialize(auto &archive, auto &self)
-        {
-            return archive(self.id, self.transactions, self.last_slot, self.num_disk_reads, self.num_idx_reads,
-                self.total_tx_outputs, self.total_tx_outputs_unspent, self.total_utxo_balance, self.balance_assets,
-                self.total_withdrawals, self.full_history);
-        }
-
-        template<typename Reader>
-        bool find_incoming_txos(Reader &ref_idx)
-        {
-            timer t { "find referenced tx outputs", logger::level::debug };
-            typename Reader::value_type search_item { id };
-            auto [ ref_count, ref_item ] = ref_idx.find(search_item);
-            for (size_t i = 0; i < ref_count; i++) {
-                auto it = transactions.emplace_hint(transactions.end(), static_cast<uint64_t>(ref_item.offset), transaction { .size=ref_item.size });
-                it->second.outputs.emplace_back(0, static_cast<uint16_t>(ref_item.out_idx));
-                if (i < ref_count - 1)
-                    ref_idx.read(ref_item);
-            }
-            return !transactions.empty();
-        }
-
-        std::vector<uint64_t> find_used_txos(scheduler &sched, const index::reader_multi_mt<index::txo_use::item> &txo_use_idx)
-        {
-            timer t { "identify used tx outputs", logger::level::debug };
-            auto &p = progress::get();
-            size_t num_txos = 0;
-            std::vector<uint64_t> txo_tasks {};
-            txo_tasks.reserve(transactions.size());
-            for (const auto &it: transactions) {
-                txo_tasks.emplace_back(it.first);
-                num_txos += it.second.outputs.size();
-            }
-            if (transactions.size() < 100000)
-                _find_used_txos_small(p, sched, txo_tasks, txo_use_idx);
-            else
-                _find_used_txos_large(p, sched, num_txos, txo_use_idx);
-            p.done("find spent txos");
-            p.inform();
-            return txo_tasks;
-        }
-
-        void add_spending_txs(std::vector<uint64_t> &txo_tasks)
-        {
-            timer t { "add spending transactions", logger::level::debug };
-            // use txo_tasks because txos map is being updated in this loop
-            for (auto tx_off: txo_tasks) {
-                auto &txo_item = transactions.at(tx_off);
-                for (const auto &out: txo_item.outputs) {
-                    if (out.use_offset != 0) {
-                        auto it = transactions.emplace_hint(transactions.end(), out.use_offset, transaction { .size=out.use_size });
-                        it->second.inputs.emplace_back(tx_off, out.amount, out.assets);
-                    }
-                }
-            }
-        }
-
-        inline void fill_raw_tx_data(scheduler &sched, chunk_registry &cr, const reconstructor &r, const bool spending_only=false);
-
-        void compute_balances()
-        {
-            timer t { "compute account balance", logger::level::debug };
-            for (const auto &[offset, tx]: transactions) {
-                for (const auto &out: tx.outputs) {
-                    ++total_tx_outputs;
-                    if (out.use_offset != 0)
-                        continue;
-                    ++total_tx_outputs_unspent;
-                    total_utxo_balance += out.amount;
-                    for (const auto &[asset_name, amount]: out.assets) {
-                        balance_assets[asset_name] += amount;
-                    }
-                }
-            }
-        }
-
-        cardano::amount utxo_balance() const
-        {
-            return cardano::amount { total_utxo_balance };
-        }
-
-        uint64_t reward_withdrawals() const
-        {
-            return total_withdrawals;
-        }
-
-        json::object to_json(const cardano::tail_relative_stake_map &tail_relative_stake, const cardano::config &cfg, const size_t max_items=1000) const
-        {
-            return json::object {
-                { "id", id.to_json() },
-                { "txCount", transactions.size() },
-                { "balance", fmt::format("{}", cardano::amount { total_utxo_balance }) },
-                { "assetCount", balance_assets.size() },
-                { "assets", balance_assets.to_json(0, max_items) },
-                { "withdrawals", total_withdrawals },
-                { "transactions", transactions.to_json(tail_relative_stake, cfg, 0, max_items) }
-            };
-        }
-
-    private:
-        struct parse_task {
-            chunk_registry::chunk_info chunk {};
-            std::vector<typename transaction_map::value_type *> tasks {};
-        };
-        using parse_tasks = std::map<uint64_t, parse_task>;
-
-        void _find_used_txos_small(progress &p, scheduler &sched, std::vector<uint64_t> &txo_tasks, const index::reader_multi_mt<index::txo_use::item> &txo_use_idx)
-        {
-            const size_t num_parts = sched.num_workers();
-            std::atomic_size_t num_ready { 0 };
-            std::atomic_size_t new_reads { 0 };
-            for (size_t i = 0; i < num_parts; ++i) {
-                const size_t start_idx = i * txo_tasks.size() / num_parts;
-                const size_t end_idx = (i + 1) * txo_tasks.size() / num_parts;
-                sched.submit("search-txo-use", 100, [this, start_idx, end_idx, &txo_tasks, &txo_use_idx, &p, &num_ready, &new_reads]() {
-                    auto txo_use_data = txo_use_idx.init_thread();
-                    index::txo_use::item search_item {};
-                    for (size_t j = start_idx; j < end_idx; ++j) {
-                        auto &txo_item = transactions.at(txo_tasks[j]);
-                        search_item.hash = txo_item.hash;
-                        for (auto &out: txo_item.outputs) {
-                            search_item.out_idx = out.out_idx;
-                            const auto [ use_count, use_item ] = txo_use_idx.find(search_item, txo_use_data);
-                            if (use_count > 0) {
-                                if (use_count > 1) [[unlikely]]
-                                    throw error{"internal error: multiple txo-use entries for the same tx offset {}!", txo_tasks[j]};
-                                out.use_offset = use_item.offset;
-                                out.use_size = use_item.size;
-                            }
-                        }
-                        if (num_ready.fetch_add(1) % 1000 == 0) {
-                            p.update("find spent txos", num_ready, transactions.size());
-                        }
-                    }
-                    new_reads.fetch_add(txo_use_data.num_reads, std::memory_order_relaxed);
-                });
-            }
-            sched.process(true);
-            const auto new_reads_val = new_reads.load(std::memory_order_acquire);
-            num_disk_reads += new_reads_val;
-            num_idx_reads += new_reads_val;
-        }
-
-        void _find_used_txos_large(progress &p, scheduler &sched, size_t num_txos, const index::reader_multi_mt<index::txo_use::item> &txo_use_idx)
-        {
-            std::atomic_size_t num_ready { 0 };
-            std::atomic_size_t new_reads { 0 };
-            const size_t num_parts = txo_use_idx.num_parts();
-            for (size_t pi = 0; pi < num_parts; ++pi) {
-                sched.submit("search-txo-use", 100, [this, pi, num_txos, &txo_use_idx, &p, &num_ready, &new_reads]() {
-                    auto txo_use_data = txo_use_idx.init_thread(pi);
-                    index::txo_use::item item {};
-                    while (txo_use_idx.read_part(pi, item, txo_use_data)) {
-                        auto it = transactions.find(item.offset);
-                        if (it == transactions.end())
-                            continue;
-                        auto &txo_item = it->second;
-                        for (auto &out: txo_item.outputs) {
-                            if (item.out_idx != out.out_idx)
-                                continue;
-                            out.use_offset = item.offset;
-                            out.use_size = item.size;
-                            if (num_ready.fetch_add(1) % 1000 == 0) {
-                                p.update("find spent txos", num_ready, num_txos);
-                            }
-                        }
-                    }
-                    new_reads.fetch_add(txo_use_data.num_reads, std::memory_order_relaxed);
-                    return txo_use_data.num_reads;
-                });
-            }
-            sched.process(true);
-            const auto new_reads_val = new_reads.load(std::memory_order_acquire);
-            num_disk_reads += new_reads_val;
-            num_idx_reads += new_reads_val;
-        }
+        T id;
+        uint64_t last_slot;
     };
 
     struct reconstructor {
-        using find_tx_res = cardano::tx_container;
-
-        reconstructor(chunk_registry &cr):
-            _cr { cr },
-            _stake_ref_idx { _cr.indexer().reader_paths(index::stake_ref::script_index_name),
-                _cr.indexer().reader_paths(index::stake_ref::key_index_name) },
-            _pay_ref_idx { _cr.indexer().reader_paths("pay-ref") },
-            _tx_idx { _cr.indexer().reader_paths("tx") },
-            _txo_use_idx { _cr.indexer().reader_paths("txo-use") }
+        explicit reconstructor(const chunk_registry &cr)
+            : _cr { cr }, _parts { cr, 8 * cr.sched().num_workers() }
         {
         }
 
@@ -317,151 +44,175 @@ namespace turbo {
             return _cr.max_slot();
         }
 
-        std::optional<find_tx_res> find_tx(const buffer &tx_hash)
+        std::optional<std::string> find_tx(const cardano::tx_hash &hash) const
         {
-            std::optional<find_tx_res> res {};
-            if (const auto [tx_count, tx_item] = _tx_idx.find(index::tx::item { tx_hash }); tx_count > 0) {
-                res.emplace(_cr.find_block_by_offset(tx_item.offset), tx_item.offset, _cr.read(tx_item.offset).get(), 0, _cr.config());
-            }
-            return res;
+            auto matches = _scan<std::optional<std::string>>(_parts, "find transaction", [&](auto &match, const auto &tx) {
+                if (!match && tx.hash() == hash) [[unlikely]]
+                    match = fmt::format("{}", tx);
+            });
+            for (auto &match: matches)
+                if (match)
+                    return std::move(match);
+            return {};
         }
 
         template<typename T>
-        history<T> find_history(const T &id)
+        history<T> find_history(const T &id) const
         {
-            if constexpr (std::is_same_v<T, cardano::stake_ident>)
-                return _history(_stake_ref_idx, id);
-            if constexpr (std::is_same_v<T, cardano::pay_ident>)
-               return _history(_pay_ref_idx, id);;
-            throw error{"unsupported type for find_history: {}", typeid(T).name()};
+            history<T> result { {}, _cr.config(), id, last_slot() };
+            _reconstruct([&](const cardano::address &addr) -> account_history * {
+                if constexpr (std::same_as<T, cardano::stake_ident>)
+                    return addr.has_stake_id() && addr.stake_id() == id ? &result : nullptr;
+                else
+                    return addr.has_pay_id() && addr.pay_id() == id ? &result : nullptr;
+            });
+            return result;
         }
 
-        storage::block_info find_block(uint64_t tx_offset) const
+        auto find_stake_histories(std::span<const cardano::stake_ident> ids) const
         {
-            return _cr.find_block_by_offset(tx_offset);
-        }
-    private:
-        chunk_registry &_cr;
-        index::stake_ref::reader _stake_ref_idx;
-        index::reader_multi<index::pay_ref::item> _pay_ref_idx;
-        index::reader_multi<index::tx::item> _tx_idx;
-        index::reader_multi_mt<index::txo_use::item> _txo_use_idx;
-
-        template<typename Reader, typename ID>
-        const history<ID> _history(Reader &ref_idx, const ID &id)
-        {
-            timer t { "history reconstruction", logger::level::debug };
-            progress_guard pg { "fetch incoming txos", "find spent txos", "load spent txo data" };
-            history<ID> hist { _cr.config(), id };
-            if (_cr.empty())
-                return hist;
-            hist.last_slot = _cr.max_slot();
-            if (!hist.find_incoming_txos(ref_idx))
-                return hist;
-            hist.fill_raw_tx_data(_cr.sched(), _cr, *this);
-            {
-                auto txo_tasks = hist.find_used_txos(_cr.sched(), _txo_use_idx);
-                hist.add_spending_txs(txo_tasks);
-            }
-            hist.fill_raw_tx_data(_cr.sched(), _cr, *this, true);
-            hist.compute_balances();
-            hist.full_history = true;
-            return hist;
-        }
-    };
-
-    template<typename T>
-    void history<T>::fill_raw_tx_data(scheduler &sched, chunk_registry &cr, const reconstructor &r, const bool spending_only)
-    {
-        const timer t1 { "fill_raw_tx_data - full", logger::level::debug };
-        const std::string progress_id { spending_only ? "load spent txo data" : "fetch incoming txos" };
-        // group txos by their chunk based on their offsets
-        parse_tasks chunk_tasks {};
-        for (auto &tx_it: transactions) {
-            if (spending_only && !tx_it.second.outputs.empty())
-                continue;
-            const auto &chunk = cr.find_offset(tx_it.first);
-            const auto [task_it, created] = chunk_tasks.emplace(chunk.offset, parse_task { chunk });
-            task_it->second.tasks.emplace_back(&tx_it);
-        }
-
-        const timer t2 { fmt::format("fill_raw_tx_data - {} load and parse tasks", chunk_tasks.size()), logger::level::debug };
-        // extract transaction data
-        auto &p = progress::get();
-        if (!chunk_tasks.empty()) {
-            std::atomic_size_t num_ready = 0;
-            for (auto &[chunk_offset, chunk_info]: chunk_tasks) {
-                sched.submit("parse-chunk", 100, [&] {
-                    const auto data = zstd::read(cr.full_path(chunk_info.chunk.rel_path()));
-                    const buffer buf { data };
-                    for (auto tx_ptr: chunk_info.tasks) {
-                        auto &[tx_offset, tx_item] = *tx_ptr;
-                        if (tx_offset < chunk_offset) [[unlikely]]
-                            throw error{"task offset: {} < chunk_offset: {}!", tx_offset, chunk_offset};
-                        auto tx_size = static_cast<size_t>(tx_item.size);
-                        const size_t tx_chunk_offset = tx_offset - chunk_offset;
-                        // tx_size is imprecise so bound it down to the chunk size
-                        if (tx_size > buf.size() - tx_chunk_offset)
-                            tx_size = buf.size() - tx_chunk_offset;
-                        const auto tx_buf = buf.subbuf(tx_chunk_offset, tx_size);
-                        try {
-                            auto tx_raw = cbor::zero2::parse(tx_buf);
-                            const auto block_meta = r.find_block(tx_offset);
-                            const auto tx = cardano::tx_container(block_meta, tx_offset, tx_raw.get(), 0, cr.config());
-                            tx_item.hash = tx->hash();
-                            tx_item.slot = cr.make_slot(block_meta.slot);
-                            for (auto &txo_req: tx_item.outputs) {
-                                const auto &txo = tx->outputs().at(txo_req.out_idx);
-                                txo_req.amount = txo.coin;
-                                for (const auto &[policy_id, policy_assets]: txo.assets) {
-                                    for (const auto &[asset_name, coin]: policy_assets) {
-                                        txo_req.assets[asset_name.to_string(policy_id)] = coin;
-                                    }
-                                }
-                            }
-                        } catch (const std::exception &ex) {
-                            throw error{"cannot parse tx at offset {} size {}: {}", tx_offset, static_cast<size_t>(tx_item.size), ex.what()};
-                        }
-                    }
-                    const auto new_num_ready = num_ready.fetch_add(1, std::memory_order_relaxed) + 1;
-                    p.update(progress_id, new_num_ready, chunk_tasks.size());
+            std::unordered_map<cardano::stake_ident, account_history> results;
+            results.reserve(ids.size());
+            for (const auto &id: ids)
+                results.try_emplace(id);
+            if (!results.empty()) {
+                _reconstruct([&](const cardano::address &addr) -> account_history * {
+                    if (!addr.has_stake_id())
+                        return nullptr;
+                    const auto it = results.find(addr.stake_id());
+                    return it == results.end() ? nullptr : &it->second;
                 });
             }
-            sched.process(true);
-            num_disk_reads += chunk_tasks.size();
+            return results;
         }
-        p.done(progress_id);
-        p.inform();
-    }
+    private:
+        void _reconstruct(const auto &account_for) const
+        {
+            auto receipts = _scan<std::vector<receipt>>(_parts, "find outputs", [&](auto &found, const cardano::tx_base &tx) {
+                const auto add = [&](const cardano::tx_output &out, size_t idx) {
+                    auto *account = account_for(out.addr());
+                    if (!account) [[likely]]
+                        return;
+                    auto &item = found.emplace_back(account, tx.offset(), tx.block().slot(), cardano::tx_out_ref { tx.hash(), idx }, out.coin);
+                    for (const auto &[policy, assets]: out.assets)
+                        for (const auto &[name, quantity]: assets)
+                            item.assets[name.to_string(policy)] = quantity;
+                };
+                if (tx.invalid()) [[unlikely]] {
+                    if (const auto *babbage = dynamic_cast<const cardano::babbage::tx_base *>(&tx))
+                        if (const auto &refund = babbage->collateral_return())
+                            add(*refund, tx.outputs().size());
+                } else {
+                    size_t idx = 0;
+                    for (const auto &out: tx.outputs())
+                        add(out, idx++);
+                }
+            });
+            size_t count = 0;
+            for (const auto &part: receipts)
+                count += part.size();
+            if (!count)
+                return;
 
+            std::unordered_map<cardano::tx_out_ref, receipt *> outputs;
+            outputs.reserve(count);
+            for (auto &part: receipts) {
+                for (auto &out: part) {
+                    if (!outputs.try_emplace(out.ref, &out).second) [[unlikely]]
+                        throw error{"duplicate output {}", out.ref};
+                    ++out.account->total_tx_outputs;
+                    out.apply(out.account->transactions.try_emplace(out.offset, out.ref.hash, out.slot).first->second.change, 1);
+                }
+            }
+
+            const auto first = std::ranges::find_if(receipts, [](const auto &part) { return !part.empty(); });
+            const storage::partition_map tail { _parts.begin() + (first - receipts.begin()), _parts.end() };
+            const auto &lookup = std::as_const(outputs);
+            const auto spends = _scan<std::vector<spend>>(tail, "find spends", [&](auto &found, const cardano::tx_base &tx) {
+                const auto use = [&](const cardano::tx_out_ref &ref) {
+                    if (const auto it = lookup.find(ref); it != lookup.end()) [[unlikely]]
+                        found.emplace_back(tx.offset(), tx.block().slot(), tx.hash(), it->second);
+                };
+                if (tx.invalid()) [[unlikely]]
+                    tx.foreach_collateral(std::cref(use));
+                else
+                    tx.foreach_input(std::cref(use));
+            });
+            for (const auto &part: spends) {
+                for (const auto &in: part) {
+                    auto &out = *in.output;
+                    if (out.spent || in.offset <= out.offset) [[unlikely]]
+                        throw error{"invalid spend of {}", out.ref};
+                    out.spent = true;
+                    out.apply(out.account->transactions.try_emplace(in.offset, in.hash, in.slot).first->second.change, -1);
+                }
+            }
+            for (const auto &part: receipts) {
+                for (const auto &out: part) {
+                    if (out.spent)
+                        continue;
+                    auto &result = *out.account;
+                    ++result.total_tx_outputs_unspent;
+                    result.balance.coins += out.coin;
+                    for (const auto &[name, quantity]: out.assets)
+                        result.balance_assets[name] += quantity;
+                }
+            }
+        }
+
+        struct receipt {
+            account_history *account;
+            uint64_t offset, slot;
+            cardano::tx_out_ref ref;
+            uint64_t coin;
+            cardano::multi_balance assets {};
+            bool spent = false;
+
+            void apply(cardano::multi_balance_change &change, int sign) const
+            {
+                change["ADA"] += sign * numeric_cast<int64_t>(coin);
+                for (const auto &[name, quantity]: assets)
+                    change[name] += sign * numeric_cast<int64_t>(quantity);
+            }
+        };
+
+        struct spend {
+            uint64_t offset, slot;
+            cardano::tx_hash hash;
+            receipt *output;
+        };
+
+        const chunk_registry &_cr;
+        storage::partition_map _parts;
+
+        template<typename Part>
+        std::vector<Part> _scan(const storage::partition_map &parts, const std::string &name, const auto &visit) const
+        {
+            std::vector<Part> results(parts.size());
+            storage::parse_parallel<Part>(_cr, parts, [&](Part &part, const cardano::block_container &block) {
+                for (const auto *tx: block->txs())
+                    visit(part, *tx);
+            }, [](size_t, const auto &) { return Part {}; },
+            [&](Part &&part, size_t i, const auto &) { results[i] = std::move(part); }, name);
+            return results;
+        }
+    };
 }
 
 namespace fmt {
-    template<>
-    struct formatter<turbo::transaction>: formatter<size_t> {
-        template<typename FormatContext>
-        auto format(const auto &tx, FormatContext &ctx) const -> decltype(ctx.out()) {
-            return tx.to_string(ctx.out(), turbo::cardano::config::get());
-        }
-    };
-
     template<typename T>
     struct formatter<turbo::history<T>>: formatter<size_t> {
         template<typename FormatContext>
         auto format(const auto &h, FormatContext &ctx) const -> decltype(ctx.out()) {
-            auto out_it = ctx.out();
-            if (h.full_history) {
-                for (const auto &[offset, tx]: h.transactions)
-                   out_it = tx.to_string(out_it, h.cfg);
-            }
-            out_it = fmt::format_to(out_it, "transaction outputs affecting {}: {} of them unspent: {}\n",
+            auto out = ctx.out();
+            for (const auto &[offset, tx]: h.transactions)
+                out = fmt::format_to(out, "slot: {} tx: {} change: {}\n", turbo::cardano::slot { tx.slot, h.cfg }, tx.hash, tx.change);
+            out = fmt::format_to(out, "transaction outputs affecting {}: {} of them unspent: {}\n",
                 h.id, h.total_tx_outputs, h.total_tx_outputs_unspent);
-            out_it = fmt::format_to(out_it, "available balance without rewards: {}\n", turbo::cardano::amount { h.utxo_balance() });
-            if (h.balance_assets.size() > 0)
-                out_it = fmt::format_to(out_it, "asset balances: {}\n", h.balance_assets);
-            return fmt::format_to(out_it, "last indexed slot: {}, # random reads: {} of them from indices: {} ({:0.1f}%)\n",
-                h.last_slot, h.num_disk_reads, h.num_idx_reads,
-                h.num_disk_reads > 0 ? 100 * (double)h.num_idx_reads / h.num_disk_reads: 0.0);
+            out = fmt::format_to(out, "available balance without rewards: {}\n", h.balance);
+            if (!h.balance_assets.empty())
+                out = fmt::format_to(out, "asset balances: {}\n", h.balance_assets);
+            return fmt::format_to(out, "last scanned slot: {}\n", h.last_slot);
         }
     };
 }

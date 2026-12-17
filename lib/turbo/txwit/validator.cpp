@@ -284,7 +284,7 @@ namespace turbo::txwit {
         }
 
         void apply(storage::chunk_cptr_list chunks, const optional_point &from,
-            const optional_point &to, const witness_type type, const std::function<bool()> &before_apply,
+            const optional_point &to, const witness_type type, const std::function<void()> &before_apply,
             const validation_mode mode, const uint32_t transaction_index_offset)
         {
             if (mode != validation_mode::transaction && transaction_index_offset)
@@ -295,12 +295,11 @@ namespace turbo::txwit {
             _cfg.mode = mode;
             _cfg.transaction_index_offset = transaction_index_offset;
             _cfg.replay_offset = mode == validation_mode::block ? _st.end_offset() : 0;
-            const auto ready_to_apply = [&] {
-                if (before_apply && !before_apply())
-                    return false;
+            const auto prepare_ledger = [&] {
+                if (before_apply)
+                    before_apply();
                 // Epoch setup may have changed the protocol parameters during preparation.
                 _processor.refresh();
-                return true;
             };
             std::ranges::sort(chunks, {}, &storage::chunk_info::offset);
             std::vector<storage::chunk_cptr_list> batches;
@@ -314,7 +313,7 @@ namespace turbo::txwit {
                 batches.back().emplace_back(chunk);
             }
             if (batches.empty()) {
-                ready_to_apply();
+                prepare_ledger();
                 return;
             }
             const auto batch_bytes = [&](const size_t i) {
@@ -328,8 +327,8 @@ namespace turbo::txwit {
                     _direct = std::make_unique<batch_info>();
                 _direct->reset();
                 _prepare(batches.front(), 0, true, false, *_direct);
-                if (ready_to_apply())
-                    _apply(*_direct);
+                prepare_ledger();
+                _apply(*_direct);
                 return;
             }
             _direct.reset();
@@ -371,8 +370,7 @@ namespace turbo::txwit {
             };
             // Fill the preparation window before epoch setup, within the worker and memory limits.
             replenish();
-            if (!ready_to_apply())
-                return;
+            prepare_ledger();
             while (!pending.empty()) {
                 auto part = pending.front().value.get();
                 _apply(*part);
@@ -1133,7 +1131,7 @@ namespace turbo::txwit {
     }
 
     void processor::apply(storage::chunk_cptr_list chunks, const optional_point &from,
-        const optional_point &to, const witness_type type, const std::function<bool()> &before_apply,
+        const optional_point &to, const witness_type type, const std::function<void()> &before_apply,
         const validation_mode mode, const uint32_t transaction_index_offset)
     {
         _impl->apply(std::move(chunks), from, to, type, before_apply, mode, transaction_index_offset);

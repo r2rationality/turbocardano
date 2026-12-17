@@ -2,8 +2,10 @@
 
 #include "test-process.hpp"
 #include <cerrno>
+#include <cstdint>
 #include <cstdlib>
 #include <system_error>
+#include <turbo/common/format.hpp>
 #ifdef _WIN32
 #   include <process.h>
 #else
@@ -14,7 +16,7 @@ extern char **environ;
 #endif
 
 namespace turbo {
-    int run_test_worker(std::string binary, std::string directory)
+    std::string run_test_worker(std::string binary, std::string directory)
     {
 #ifdef _WIN32
         const auto exe = '"' + binary + '"';
@@ -23,7 +25,11 @@ namespace turbo {
         const auto status = _spawnvp(_P_WAIT, binary.c_str(), args);
         if (status == -1)
             throw std::system_error(errno, std::generic_category(), "spawn test worker");
-        return static_cast<int>(status);
+        const auto code = static_cast<uint32_t>(status);
+        if (code == 0xC0000005)
+            return "crashed with an access violation (0xC0000005)";
+        if (code >= 0xC0000000)
+            return fmt::format("crashed with exception 0x{:08X}", code);
 #else
         char option[] = "--test-worker";
         char *args[] { binary.data(), option, directory.data(), nullptr };
@@ -35,8 +41,13 @@ namespace turbo {
             if (errno != EINTR)
                 throw std::system_error(errno, std::generic_category(), "wait for test worker");
         }
-        return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+        if (WIFSIGNALED(status))
+            return fmt::format("terminated by signal {}", WTERMSIG(status));
+        const auto code = WEXITSTATUS(status);
 #endif
+        if (code != 0)
+            return fmt::format("exited with status {}", code);
+        return {};
     }
 
     void set_test_env(const char *name, const std::string &value)

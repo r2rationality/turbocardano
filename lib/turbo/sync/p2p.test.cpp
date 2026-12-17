@@ -57,7 +57,7 @@ suite sync_p2p_suite = [] {
             scheduler sched { 4 };
             file_remover remover;
             chunk_registry cr { dir.path(), chunk_registry_settings_t {
-                .validate_vrf=false, .ccfg=ccfg, .fr=remover, .sched=sched } };
+                .validate_vrf=false, .ccfg=ccfg, .fr=remover, .sched=sched, .validation=validation_mode_t::none } };
             struct compressed_client: cardano_client_mock {
                 const mock_chain &chain;
                 const size_t blocks_per_message;
@@ -111,7 +111,7 @@ suite sync_p2p_suite = [] {
             const point3 announced_tip { point2 { last->slot(), last->hash() }, last->height() };
             auto peer = std::make_shared<p2p::peer_info>(std::move(client), announced_tip);
             p2p::syncer syncer { cr, ps, ccm };
-            expect(syncer.sync(peer, max_slot, validation_mode_t::none));
+            expect(syncer.sync(peer, max_slot));
             expect_equal(cr.num_blocks(), expected_blocks);
             expect_equal(observed->requests, 1);
             expect_equal(observed->requested_tip->hash, announced_tip.hash);
@@ -134,7 +134,7 @@ suite sync_p2p_suite = [] {
             check_compressed_sync(good_chain.blocks.size() - 1, good_chain.blocks.size(), limit,
                 static_cast<size_t>(next - good_chain.blocks.begin()));
         };
-        const auto check_follow = [&](const validator::validation_mode validation) {
+        "continuous imports reuse one connection and publish validated boundaries"_test = [&] {
             const file::tmp_directory dir { "sync-p2p-follow" };
             constexpr size_t num_updates = 2;
             std::stop_source stop;
@@ -171,26 +171,21 @@ suite sync_p2p_suite = [] {
                 }
             } manager { good_chain, stop };
             file_remover remover;
-            chunk_registry cr { dir.path(), chunk_registry_settings_t { .continuous=true, .ccfg=ccfg, .fr=remover, .validation=validation } };
+            chunk_registry cr { dir.path(), chunk_registry_settings_t { .continuous=true, .ccfg=ccfg, .fr=remover } };
             p2p::syncer syncer { cr, ps, manager };
             size_t updates = 0;
             syncer.follow(stop.get_token(), [&](const auto &intersection) {
                 expect_equal(cr.num_blocks(), ++updates);
                 expect_equal(cr.valid_end_offset(), cr.num_bytes());
                 expect_equal(intersection.has_value(), updates > 1);
-                if (validation == validator::validation_mode::full)
-                    expect(cr.validator().snapshots().empty());
+                expect(cr.validator().snapshots().empty());
                 if (updates == num_updates)
                     stop.request_stop();
-            }, network::address { "mock", "0" }, {}, std::chrono::seconds { 600 }, validation);
+            }, network::address { "mock", "0" });
             expect_equal(manager.connections, 1);
             expect_equal(updates, num_updates);
             expect(fatal(!cr.validator().snapshots().empty()));
             expect_equal(cr.validator().snapshots().rbegin()->end_offset, cr.num_bytes()); // orderly shutdown
-        };
-        "continuous imports reuse one connection and publish validated boundaries"_test = [&] {
-            for (const auto validation: { validator::validation_mode::full, validator::validation_mode::turbo })
-                check_follow(validation);
         };
         enum class rollback_case {
             initial_deep, initial_boundary, origin, repeated, unknown,
@@ -250,8 +245,8 @@ suite sync_p2p_suite = [] {
             return fixture;
         };
         scheduler rollback_sched { 4 };
-        const auto check_follow_rollback_mode = [&](const rollback_fixture &fixture, const rollback_case scenario,
-            const validator::validation_mode validation, const std::source_location &loc) {
+        const auto run_follow_rollback = [&](const rollback_fixture &fixture, const rollback_case scenario,
+            const std::source_location &loc) {
             const auto context = fmt::format("rollback case from {}", loc);
             const auto dir = test_directory("p2p-rollback");
             const auto &anchor = fixture.points[6];
@@ -427,7 +422,7 @@ suite sync_p2p_suite = [] {
             } manager { state };
             file_remover remover;
             const chunk_registry_settings_t settings {
-                .validate_vrf=false, .continuous=true, .ccfg=fixture.cfg, .fr=remover, .sched=rollback_sched, .validation=validation };
+                .validate_vrf=false, .continuous=true, .ccfg=fixture.cfg, .fr=remover, .sched=rollback_sched };
             optional_point expected;
             {
                 chunk_registry cr { dir.path(), settings };
@@ -448,8 +443,7 @@ suite sync_p2p_suite = [] {
                     }
                 };
                 const auto follow = [&] {
-                    syncer.follow(state.stop.get_token(), publish, network::address{"mock", "0"}, {},
-                        std::chrono::seconds { 600 }, validation);
+                    syncer.follow(state.stop.get_token(), publish, network::address{"mock", "0"});
                 };
                 const bool orderly_stop = scenario == rollback_case::initial_boundary
                     || scenario == rollback_case::short_chain_origin || scenario == rollback_case::stopped;
@@ -487,8 +481,7 @@ suite sync_p2p_suite = [] {
             auto &fixture = is_short ? short_chain : regular;
             if (!fixture)
                 fixture.emplace(prepare_rollback(is_short));
-            for (const auto validation: { validator::validation_mode::full, validator::validation_mode::turbo })
-                check_follow_rollback_mode(*fixture, scenario, validation, loc);
+            run_follow_rollback(*fixture, scenario, loc);
         };
         "following bounds initial intersection queries by k blocks"_test = [&] {
             check_follow_rollback(rollback_case::initial_deep);
@@ -623,7 +616,7 @@ suite sync_p2p_suite = [] {
                             state.stop.request_stop();
                     }, addr);
                 } else {
-                    expect(syncer.sync(syncer.find_peer(addr), {}, validation_mode_t::full)) << state.context;
+                    expect(syncer.sync(syncer.find_peer(addr))) << state.context;
                 }
                 expect_equal(manager.connections, continuous && interruption != fetch_interruption::commit ? expected_requests : 1, state.context);
                 expect_equal(cr.num_blocks(), expected_blocks, state.context);
@@ -726,11 +719,11 @@ suite sync_p2p_suite = [] {
                 }
             } manager { good_chain, attempts, failure };
             unexpected_peer_selection peers;
-            chunk_registry cr { dir.path(), chunk_registry_settings_t { .ccfg=ccfg } };
+            chunk_registry cr { dir.path(), chunk_registry_settings_t { .ccfg=ccfg, .validation=validation_mode_t::none } };
             for (const bool transient: { false, true }) {
                 retry_syncer syncer { cr, peers, manager };
                 attempts = 0;
-                const auto sync = [&] { syncer.sync(syncer.find_peer(addr), {}, validation_mode_t::none); };
+                const auto sync = [&] { syncer.sync(syncer.find_peer(addr)); };
                 if (transient) {
                     failure = std::make_exception_ptr(network::transient_error{"injected block fetch failure"});
                     expect(throws<network::transient_error>(sync));
@@ -823,13 +816,13 @@ suite sync_p2p_suite = [] {
                 block.prev_hash = parsed.blk->hash();
                 ++block.height;
             }
-            chunk_registry cr { data_dir, chunk_registry_settings_t { .ccfg=ccfg } };
+            chunk_registry cr { data_dir, chunk_registry_settings_t { .ccfg=ccfg, .validation=validation_mode_t::none } };
             cardano_client_manager_mock ccm { data };
             sync::p2p::syncer s { cr, ps, ccm };
-            s.sync(s.find_peer(), 50'000, validation_mode_t::none);
+            s.sync(s.find_peer(), 50'000);
             expect(cr.max_slot() == 50'000ULL);
             expect_equal(cr.chunks().size(), 3);
-            s.sync(s.find_peer(), {}, validation_mode_t::none);
+            s.sync(s.find_peer());
             expect(cr.max_slot() == 80'000ULL);
             expect_equal(cr.chunks().size(), 4);
             expect_equal(cr.num_blocks(), 4);
