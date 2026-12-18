@@ -7,6 +7,8 @@
 >
 > If you encounter issues or have questions, please [open a GitHub issue](https://github.com/r2rationality/turbocardano/issues/new).
 
+![Unit tests](https://github.com/r2rationality/turbocardano/actions/workflows/ci.yml/badge.svg)
+
 # Contents
 - [About](#about)
 - [Features](#features)
@@ -32,8 +34,6 @@ These ideas are further explained in the following research reports:
 - [Parallelized Ouroboros Praos](./doc/2024-sierkov-parallelized-ouroboros-praos.pdf) – Parallelized data validation.
 - [Highly Parallel Reconstruction of Wallet History in the Cardano Blockchain](./doc/2023_Sierkov_WalletHistoryReconstruction.pdf) – Wallet history reconstruction.
 - [Scalability of Bulk Synchronization in the Cardano Blockchain](./doc/2023_Sierkov_CardanoBulkSynchronization.pdf) – Infrastructure scaling and compression-based network optimization.
-
-![Unit tests](https://github.com/r2rationality/turbocardano/actions/workflows/ci.yml/badge.svg)
 
 With the core functionally mostly complete now, the focus has shifted to testing and integration. Key ongoing efforts include:
 - **Integration:** [Cardano Improvement Proposal 0150 - Block Data Compression](https://github.com/cardano-foundation/CIPs/tree/master/CIP-0150) – Ensuring seamless integration of block data compression with existing infrastructure.
