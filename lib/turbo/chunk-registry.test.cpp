@@ -7,6 +7,7 @@
 #include <turbo/common/test.hpp>
 #include <turbo/json.hpp>
 #include <turbo/sync/mocks.hpp>
+#include <turbo/storage/chunk-budget.hpp>
 #include <turbo/storage/replay.hpp>
 #include <turbo/storage/test.hpp>
 
@@ -63,6 +64,10 @@ suite chunk_registry_suite = [] {
 
     "chunk work memory policy"_test = [] {
         using policy_t = storage::chunk_work_policy_t;
+        expect_equal(policy_t::parse_priority(0, 0, 0), 199);
+        expect_equal(policy_t::parse_priority(5, 5, 15), 199);
+        expect_equal(policy_t::parse_priority(5, 10, 15), 149);
+        expect_equal(policy_t::parse_priority(5, 15, 15), 100);
         expect_equal(policy_t::default_budget(0), policy_t::bytes_per_worker);
         expect_equal(policy_t::default_budget(4), 4 * policy_t::bytes_per_worker);
         expect_equal(policy_t::estimated_cost(100, 50), policy_t::fixed_task_overhead + 150);
@@ -75,6 +80,25 @@ suite chunk_registry_suite = [] {
         expect(throws([&] { policy_t::estimated_cost(maximum, 0); }));
         expect(throws([&] { policy_t::estimated_cost(maximum - policy_t::fixed_task_overhead, 1); }));
         expect(throws([] { policy_t::default_budget(std::numeric_limits<size_t>::max()); }));
+    };
+
+    "cancelling a parser releases its budget while witnesses remain queued"_test = [] {
+        scheduler sched{ 1 };
+        auto budget = std::make_shared<storage::chunk_budget>(100);
+        auto lease = budget->acquire(101);
+        std::weak_ptr pending{ lease };
+        bool validated = false;
+        sched.submit("parse", 100, [held=std::move(lease)] { static_cast<void>(held); });
+        sched.submit("witness", 0, [&] { validated = true; });
+        expect(!pending.expired());
+        expect_equal(sched.cancel([](const auto &name, const auto &) { return name == "parse"; }), 1U);
+        expect(pending.expired());
+        expect(!validated);
+        std::stop_source stop;
+        stop.request_stop();
+        expect(!budget->acquire(1, stop.get_token()));
+        sched.process(false);
+        expect(validated);
     };
 
     "replay batches fill the memory budget before draining"_test = [] {

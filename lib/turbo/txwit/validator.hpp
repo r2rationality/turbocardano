@@ -24,6 +24,9 @@ namespace turbo::txwit {
         uint64_t end_offset() const;
         using undo_sink_t = std::function<void(cardano::ledger::update_undo_t &&)>;
         void on_undo(undo_sink_t);
+        // The caller records undo and seals the segment after all checks have been submitted.
+        void apply_incremental(storage::chunk_cptr_list, const validator::validation_group &,
+            const std::function<void()> &before_apply);
         void reset();
         void cache(const cardano::block_hash &, buffer);
         // The block supplies transaction bytes and slots; no block accounting or ticks are applied.

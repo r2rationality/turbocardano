@@ -146,11 +146,13 @@ namespace turbo::txwit {
         zstd_io_diagnostics_t io {};
         size_t txs = 0;
         size_t plutus_txs = 0;
+        size_t deferred_plutus_txs = 0;
+        size_t deferred_plutus_bytes = 0;
         uint64_t prep_context_ns = 0;
         uint64_t invariants_ns = 0;
-        uint64_t plutus_prepare_ns = 0;
-        uint64_t plutus_evaluate_ns = 0;
-        uint64_t total_ns = 0;
+        std::atomic_uint64_t plutus_prepare_ns = 0;
+        std::atomic_uint64_t plutus_evaluate_ns = 0;
+        std::atomic_uint64_t total_ns = 0;
     };
 
     using byron_witness_t = std::variant<tx_wit_byron_vkey, tx_wit_byron_redeemer>;
@@ -283,8 +285,11 @@ namespace turbo::txwit {
 
         void apply(storage::chunk_cptr_list chunks, const optional_point &from,
             const optional_point &to, const witness_type type, const std::function<void()> &before_apply,
-            const validation_mode mode, const uint32_t transaction_index_offset)
+            const validation_mode mode, const uint32_t transaction_index_offset,
+            const validator::validation_group *checks=nullptr)
         {
+            if (checks && !_cfg.on_undo) [[unlikely]]
+                throw error("deferred validation requires ledger undo");
             if (mode != validation_mode::transaction && transaction_index_offset)
                 throw error { "transaction index offset requires transaction validation mode" };
             _cfg.intersection = from;
@@ -324,7 +329,7 @@ namespace turbo::txwit {
                 if (!_direct)
                     _direct = std::make_unique<batch_info>();
                 _direct->reset();
-                _prepare(batches.front(), 0, true, false, *_direct);
+                _prepare(batches.front(), 0, true, false, *_direct, checks);
                 prepare_ledger();
                 _apply(*_direct);
                 return;
@@ -342,7 +347,7 @@ namespace turbo::txwit {
                     if (entry.value.valid())
                         entry.value.wait();
             }};
-            const auto preparation_limit = witness_work_policy_t::preparation_limit(_cr.sched().num_workers());
+            const auto preparation_limit = storage::chunk_work_policy_t::default_budget(_cr.sched().num_workers());
             size_t next = 0, pending_bytes = 0;
             const auto replenish = [&] {
                 while (next < batches.size() && pending.size() < _cr.sched().num_workers()) {
@@ -358,7 +363,7 @@ namespace turbo::txwit {
                         auto part = std::make_unique<batch_info>();
                         const auto finalize = bi + 1 == batches.size()
                             || _cr.make_slot(batches[bi + 1].front()->first_slot).epoch() != _cr.make_slot(batches[bi].front()->first_slot).epoch();
-                        _prepare(batches[bi], bi, finalize, true, *part);
+                        _prepare(batches[bi], bi, finalize, true, *part, checks);
                         return part;
                     });
                     pending.push_back({ task->get_future(), bytes });
@@ -413,7 +418,7 @@ namespace turbo::txwit {
             _cfg.pre_aggregate_data(part, block);
             for (const auto *tx: block->txs())
                 if (!tx->invalid() || block->era() == 7)
-                    part.signature_checks.emplace_back(&block, tx);
+                    part.signatures.transactions.emplace_back(&block, tx);
             _sort_updates(part);
             _processor.refresh();
             _apply(part);
@@ -430,16 +435,6 @@ namespace turbo::txwit {
             size_t num_simple_txs = 0;
             size_t num_plutus_txs = 0;
             size_t num_invalid_txs = 0;
-            wit_cnt wit_cnts {};
-
-            batch_stats_t &operator+=(const batch_stats_t &o)
-            {
-                num_simple_txs += o.num_simple_txs;
-                num_plutus_txs += o.num_plutus_txs;
-                num_invalid_txs += o.num_invalid_txs;
-                wit_cnts += o.wit_cnts;
-                return *this;
-            }
         };
 
         struct timed_update_info_t {
@@ -451,6 +446,17 @@ namespace turbo::txwit {
             bool operator<(const timed_update_info_t &o) const
             {
                 return update < o.update;
+            }
+        };
+
+        struct input_ref {
+            tx_out_ref id;
+            std::optional<uint32_t> local {};
+            const tx_out_data *resolved = nullptr;
+
+            static constexpr auto serialize(auto &archive, auto &self)
+            {
+                return archive(self.id, self.local);
             }
         };
 
@@ -470,9 +476,8 @@ namespace turbo::txwit {
             std::optional<uint64_t> total_collateral {};
             uint64_t collateral_fee = 0; // resolved stage-2 scratch
             rules::tx_balance balances {};
-            stored_txo_list inputs {};
-            stored_txo_list ref_inputs {};
-            stored_txo_list collateral_inputs {};
+            std::vector<input_ref> inputs {}, ref_inputs {}, collateral_inputs {};
+            std::vector<tx_out_data> local_outputs {};
             flat_set<script_hash> script_witnesses {};
             flat_set<script_hash> reference_scripts {}; // populated during UTxO resolution
             flat_set<required_signer_t> signers {};
@@ -480,15 +485,36 @@ namespace turbo::txwit {
             flat_set<script_hash> native_scripts {};
             flat_map<script_hash, std::optional<script_info>> native_script_refs {}; // filled in stage2 so does not need to be serialized
             std::vector<byron_witness_t> byron_signers {};
-            std::optional<stored_tx_context> plutus_ctx {};
+            std::optional<uint32_t> plutus_idx {};
 
             static constexpr auto serialize(auto &archive, auto &self)
             {
                 return archive(self.tx_id, self.tx_loc, self.ref_info_idx, self.tx_size, self.fee, self.slot, self.era, self.reqires_genesis_delegs_quorum,
                     self.phase2_valid, self.interval, self.conway, self.collateral_return, self.total_collateral,
-                    self.balances, self.inputs, self.ref_inputs, self.collateral_inputs, self.script_witnesses,
+                    self.balances, self.inputs, self.ref_inputs, self.collateral_inputs, self.local_outputs, self.script_witnesses,
                     self.signers, self.required_signers,
-                    self.native_scripts, self.byron_signers, self.plutus_ctx);
+                    self.native_scripts, self.byron_signers, self.plutus_idx);
+            }
+
+            void remember(input_ref &input, const tx_out_data &out)
+            {
+                if (out) {
+                    input.local = numeric_cast<uint32_t>(local_outputs.size());
+                    local_outputs.emplace_back(out);
+                }
+            }
+
+            stored_txo_list take_inputs(const std::vector<input_ref> &refs)
+            {
+                stored_txo_list result;
+                result.reserve(refs.size());
+                for (const auto &ref: refs) {
+                    if (ref.local)
+                        result.emplace_back(ref.id, std::move(local_outputs.at(*ref.local)));
+                    else
+                        result.emplace_back(ref.id, *ref.resolved);
+                }
+                return result;
             }
 
             static tx_context_t from_tx(const tx_loc_t &tx_loc, const tx_base &tx)
@@ -575,6 +601,18 @@ namespace turbo::txwit {
             std::vector<ref_script_consumption_t> consumed {};
         };
 
+        struct batch_storage {
+            std::vector<uint8_vector> bytes {};
+            std::vector<std::unique_ptr<block_container>> blocks {};
+        };
+
+        struct signature_inputs {
+            std::vector<std::pair<const block_container *, const tx_base *>> transactions {};
+            std::vector<std::pair<uint64_t, buffer>> raw_blocks {};
+        };
+
+        struct deferred_batch;
+
         struct batch_info {
             struct invalid_deposit_view {
                 std::optional<tx_loc_t> tx {};
@@ -589,6 +627,10 @@ namespace turbo::txwit {
             size_t epoch = 0;
             bool finalize_after_batch = false;
             batch_stats_t stats {};
+            batch_storage storage {};
+            signature_inputs signatures {};
+            std::vector<context::tx_view> plutus_txs {};
+            std::shared_ptr<deferred_batch> deferred {};
             // data to update the ledger state
             block_update_list block_updates{};
             std::vector<timed_update_info_t> timed_updates {};
@@ -606,12 +648,6 @@ namespace turbo::txwit {
             std::map<tx_loc_t, deposit_info_t> tx_deposits {};
             std::vector<size_t> ref_script_sizes {};
             cardano::ledger::rules::amount_sum collateral_fees {};
-            std::vector<uint8_vector> input_bytes {};
-            std::vector<std::unique_ptr<block_container>> input_blocks {};
-            std::vector<std::pair<const block_container *, const tx_base *>> signature_checks {};
-            // Large batches retain raw bytes, not decoded block/transaction
-            // graphs. Signature workers decode these independent block views.
-            std::vector<std::pair<uint64_t, buffer>> signature_blocks {};
 
             bool cancelled() const { return tasks && tasks->cancelled(begin); }
             void check() const { if (tasks) tasks->check(begin); }
@@ -651,10 +687,12 @@ namespace turbo::txwit {
                 tx_deposits.clear();
                 ref_script_sizes.clear();
                 collateral_fees = {};
-                signature_checks.clear();
-                signature_blocks.clear();
-                input_blocks.clear();
-                input_bytes.clear();
+                signatures.transactions.clear();
+                signatures.raw_blocks.clear();
+                plutus_txs.clear();
+                storage.blocks.clear();
+                storage.bytes.clear();
+                deferred.reset();
             }
         };
 
@@ -688,6 +726,52 @@ namespace turbo::txwit {
 #include <turbo/cardano/ledger/rules/utxos/stage2.ipp>
         };
 
+        struct deferred_batch {
+            uint64_t begin;
+            validation_config_t cfg;
+            std::shared_ptr<const costs::runtime_models> models;
+            validator::validation_group work;
+            std::function<void()> done;
+            batch_storage storage;
+
+            deferred_batch(const batch_info &part, const validation_config_t &config, const validator::validation_group &checks):
+                begin{ part.begin },
+                cfg{ config.intersection, config.to, config.typ, config.error_handler },
+                work{ *part.tasks }, done{ checks.add_check() } {}
+
+            void submit(std::string name, auto action) const
+            {
+                work.submit(begin, std::move(name), validator::witness_priority(begin), std::move(action));
+            }
+        };
+
+        struct witness_context: context {
+            using context::context;
+
+            bool reserve(const std::shared_ptr<std::atomic_size_t> &budget, size_t bytes)
+            {
+                auto remaining = budget->load(std::memory_order_relaxed);
+                while (remaining >= bytes) {
+                    if (budget->compare_exchange_weak(remaining, remaining - bytes, std::memory_order_relaxed)) {
+                        _budget = budget;
+                        _bytes = bytes;
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            // A cancelled task releases its reservation without running its body.
+            ~witness_context()
+            {
+                if (_budget)
+                    _budget->fetch_add(_bytes, std::memory_order_relaxed);
+            }
+        private:
+            std::shared_ptr<std::atomic_size_t> _budget;
+            size_t _bytes = 0;
+        };
+
         struct stage2_processor {
             stage2_processor(const chunk_registry &cr, const validation_config_t &cfg, state &st)
                 : _cr { cr }, _cfg { cfg }, _st { st }
@@ -706,11 +790,15 @@ namespace turbo::txwit {
 
 #include <turbo/cardano/ledger/rules/ledger/batch.ipp>
 
-            uint64_t end_offset() const { return _st.end_offset(); }
-
-            const wit_cnt &counts() const
+            static void check_block_signatures(const validation_config_t &cfg, const cardano::config &chain,
+                uint64_t offset, buffer raw)
             {
-                return _cnts;
+                cbor::zero2::decoder dec{ raw };
+                const block_container block{ offset, dec.read(), chain };
+                for (const auto *tx: block->txs()) {
+                    if (!tx->invalid() || block->era() == 7)
+                        cfg.witnesses_ok_stage1(block, *tx);
+                }
             }
 
         private:
@@ -718,10 +806,12 @@ namespace turbo::txwit {
             const validation_config_t &_cfg;
             state &_st;
             plutus_cost_models _cost_models_raw = _st.params().plutus_cost_models;
-            costs::runtime_models _cost_models = costs::ingest(_cost_models_raw);
+            std::shared_ptr<const costs::runtime_models> _cost_models =
+                std::make_shared<const costs::runtime_models>(costs::ingest(_cost_models_raw));
+            const std::shared_ptr<std::atomic_size_t> _plutus_budget =
+                std::make_shared<std::atomic_size_t>(storage::chunk_work_policy_t::default_budget(_cr.sched().num_workers()));
             cardano::ledger::rules::language_view_cache _language_views = cardano::ledger::rules::make_language_views(_cost_models_raw);
             cardano::ledger::rules::fee_environment _fees { _st.params() };
-            wit_cnt _cnts {};
             std::optional<uint64_t> _environment_epoch {};
             protocol_version _environment_protocol {};
 
@@ -731,7 +821,7 @@ namespace turbo::txwit {
                 _fees = cardano::ledger::rules::fee_environment { _st.params() };
                 if (_st.params().plutus_cost_models != _cost_models_raw) {
                     _cost_models_raw = _st.params().plutus_cost_models;
-                    _cost_models = costs::ingest(_cost_models_raw);
+                    _cost_models = std::make_shared<const costs::runtime_models>(costs::ingest(_cost_models_raw));
                     _language_views = cardano::ledger::rules::make_language_views(_cost_models_raw);
                 }
             }
@@ -759,8 +849,8 @@ namespace turbo::txwit {
             {
                 // In Byron the difference between the inputs and the outputs is the fee, so not check that
                 size_t byron_input_idx = 0;
-                for (const auto &[id, data]: tx.inputs) {
-                    const auto b_addr = byron_addr::from_bytes(data.address_raw);
+                for (const auto &input: tx.inputs) {
+                    const auto b_addr = byron_addr::from_bytes(input.resolved->address_raw);
                     std::visit([&](const auto &w) {
                         using T = std::decay_t<decltype(w)>;
                         if constexpr (std::is_same_v<T, tx_wit_byron_vkey>) {
@@ -783,71 +873,112 @@ namespace turbo::txwit {
 
 #include <turbo/cardano/ledger/rules/utxo/txwit.ipp>
 
-            void _validate_signatures(batch_info &part) const
+            static void _check_signatures(const signature_inputs &inputs, const validation_config_t &cfg,
+                const cardano::config &chain, const validator::validation_run *run, uint64_t begin, size_t start, size_t end)
             {
-                const auto num_checks = part.signature_checks.size() + part.signature_blocks.size();
-                if (!num_checks)
-                    return;
-                timer t { fmt::format("txwit batch: {} epoch: {} par validate_signatures", part.part_id, part.epoch), logger::level::debug };
-                const std::string task_id { "validate-signatures" };
-                const auto tasks = 8 * _cr.sched().num_workers();
-                const auto step = (num_checks - 1) / tasks + 1;
-                std::vector<wit_cnt> counts((num_checks + step - 1) / step);
-                part.wait_all(_cr.sched(), task_id, [&](const auto &submit) {
-                    for (size_t start = 0; start < num_checks; start += step)
-                        submit([&, start] {
-                            wit_cnt count{};
-                            for (size_t i = start; i < std::min(start + step, num_checks); ++i) {
-                                if (part.cancelled()) [[unlikely]]
-                                    return;
-                                if (i < part.signature_checks.size()) {
-                                    const auto &[block, tx] = part.signature_checks[i];
-                                    count += _cfg.witnesses_ok_stage1(*block, *tx);
-                                } else {
-                                    const auto &[offset, raw] = part.signature_blocks[i - part.signature_checks.size()];
-                                    cbor::zero2::decoder dec { raw };
-                                    const block_container block { offset, dec.read(), _cr.config() };
-                                    for (const auto *tx: block->txs()) {
-                                        if (!tx->invalid() || block->era() == 7)
-                                            count += _cfg.witnesses_ok_stage1(block, *tx);
-                                    }
-                                }
-                            }
-                            counts[start / step] = count;
-                        });
-                });
-                for (const auto &count: counts)
-                    part.stats.wit_cnts += count;
-                part.signature_checks.clear();
-                part.signature_blocks.clear();
-                // Compressed batches no longer need their raw chunk bytes once
-                // the workers have finished. Direct batches still own blocks
-                // referring to those bytes until ledger application completes.
-                if (part.input_blocks.empty())
-                    part.input_bytes.clear();
+                for (size_t i = start; i < end; ++i) {
+                    if (run && run->cancelled(begin)) [[unlikely]]
+                        break;
+                    if (i < inputs.transactions.size()) {
+                        const auto &[block, tx] = inputs.transactions[i];
+                        cfg.witnesses_ok_stage1(*block, *tx);
+                    } else {
+                        const auto &[offset, raw] = inputs.raw_blocks[i - inputs.transactions.size()];
+                        check_block_signatures(cfg, chain, offset, raw);
+                    }
+                }
             }
 
-            wit_cnt _validate_witnesses(batch_info &part) const
+            void _validate_signatures(batch_info &part) const
             {
-                timer t { fmt::format("txwit batch: {} epoch: {} par validate_witnesses", part.part_id, part.epoch), logger::level::debug };
-                static const std::string task_id { "validate-batch" };
+                const auto &inputs = part.signatures;
+                const auto num_checks = inputs.transactions.size() + inputs.raw_blocks.size();
+                if (!num_checks)
+                    return;
+                const auto tasks = 8 * _cr.sched().num_workers();
+                const auto step = (num_checks - 1) / tasks + 1;
+                timer t { fmt::format("txwit batch: {} epoch: {} par validate_signatures", part.part_id, part.epoch), logger::level::debug };
+                part.wait_all(_cr.sched(), "validate-signatures", [&](const auto &submit) {
+                    for (size_t start = 0; start < num_checks; start += step)
+                        submit([&, start] {
+                            _check_signatures(inputs, _cfg, _cr.config(), part.tasks, part.begin,
+                                start, std::min(start + step, num_checks));
+                        });
+                });
+                part.signatures.transactions.clear();
+                part.signatures.raw_blocks.clear();
+                if (part.storage.blocks.empty() && part.plutus_txs.empty())
+                    part.storage.bytes.clear();
+            }
+
+            using partition_stats = std::array<validation_partition_diagnostics_t, batch_info::num_parts>;
+
+            static void _execute_plutus(const validation_config_t &cfg, context &ctx, const bool expected_valid,
+                validation_partition_diagnostics_t &diag)
+            {
+                auto start = diagnostic_clock::now();
+                ctx.prepare();
+                diag.plutus_prepare_ns.fetch_add(_diagnostic_elapsed_ns(start), std::memory_order_relaxed);
+                const auto &tx = ctx.tx();
+                start = diagnostic_clock::now();
+                cfg.witnesses_ok_stage2(tx.block(), tx, ctx, expected_valid);
+                diag.plutus_evaluate_ns.fetch_add(_diagnostic_elapsed_ns(start), std::memory_order_relaxed);
+            }
+
+            static size_t _estimated_context_bytes(const context &ctx)
+            {
+                size_t bytes = sizeof(witness_context);
+                for (const auto *inputs: { &ctx.inputs(), &ctx.ref_inputs() }) {
+                    bytes += inputs->size() * sizeof(stored_txo);
+                    for (const auto &input: *inputs) {
+                        bytes += input.data.address_raw.size();
+                        for (const auto &[policy, assets]: input.data.assets)
+                            bytes += sizeof(policy) + sizeof(assets) + assets.size() * sizeof(policy_asset_map::value_type);
+                        if (const auto &script = input.data.script_ref)
+                            bytes += script->script().size();
+                        if (const auto &datum = input.data.datum)
+                            if (const auto *raw = std::get_if<uint8_vector>(&datum->val))
+                                bytes += raw->size();
+                    }
+                }
+                for (const auto &[hash, script]: ctx.scripts())
+                    bytes += script.script().size();
+                return bytes;
+            }
+
+            static void _submit_plutus(const std::shared_ptr<deferred_batch> &deferred,
+                const std::shared_ptr<partition_stats> &stats, size_t pi, std::shared_ptr<context> ctx, bool expected_valid)
+            {
+                deferred->submit("validate-plutus",
+                    [deferred, stats, pi, ctx=std::move(ctx), expected_valid] {
+                        const auto start = diagnostic_clock::now();
+                        auto &diag = (*stats)[pi];
+                        ctx->cost_models(*deferred->models);
+                        _execute_plutus(deferred->cfg, *ctx, expected_valid, diag);
+                        diag.total_ns.fetch_add(_diagnostic_elapsed_ns(start), std::memory_order_relaxed);
+                    });
+            }
+
+            void _validate_witnesses(batch_info &part, const std::shared_ptr<deferred_batch> &deferred) const
+            {
+                timer t { fmt::format("txwit batch: {} epoch: {} par {}", part.part_id, part.epoch,
+                    deferred ? "resolve_witnesses" : "validate_witnesses"), logger::level::debug };
+                static const std::string task_id { "resolve-inputs" };
                 auto &sched = _cr.sched();
-                mutex::unique_lock::mutex_type part_mutex alignas(mutex::alignment) {};
-                wit_cnt cnts {};
+                std::array<cardano::ledger::rules::amount_sum, batch_info::num_parts> fees{};
                 const auto rss_before_mb = memory::my_usage_mb();
                 if (part.tx_frames.size() != batch_info::num_parts) [[unlikely]]
                     throw error{
                         "invalid number of transaction frames: {} (expected: {})",
                         part.tx_frames.size(), batch_info::num_parts};
-                std::array<validation_partition_diagnostics_t, batch_info::num_parts> diagnostics {};
+                auto stats = std::make_shared<partition_stats>();
                 part.wait_all(sched, task_id, [&](const auto &submit) {
                     for (size_t pi = 0; pi < batch_info::num_parts; ++pi) {
                         if (part.tx_frames[pi].empty() && part.txs[pi].empty())
                             continue;
                         submit([&, pi] {
                             const auto task_start = diagnostic_clock::now();
-                            auto &diag = diagnostics[pi];
-                            wit_cnt batch_cnts {};
+                            auto &diag = (*stats)[pi];
                             cardano::ledger::rules::amount_sum collateral_fees {};
                             auto decoded = part.tx_frames[pi].empty() ? std::vector<tx_context_t> {}
                                 : _diagnostic_decode_zstd<std::vector<tx_context_t>>(part.tx_frames[pi], diag.io);
@@ -857,7 +988,7 @@ namespace turbo::txwit {
                                 if (part.cancelled()) [[unlikely]]
                                     return;
                                 auto stage_start = diagnostic_clock::now();
-                                auto plutus_ctx = _prep_plutus_ctx(tx_ctx);
+                                auto plutus_ctx = _prep_plutus_ctx(part, tx_ctx);
                                 diag.prep_context_ns += _diagnostic_elapsed_ns(stage_start);
 
                                 stage_start = diagnostic_clock::now();
@@ -867,27 +998,43 @@ namespace turbo::txwit {
                                     ++diag.plutus_txs;
                                     if (tx_ctx.era == 7)
                                         plutus_ctx->set_script_purposes(std::move(tx_ctx.conway.credentials.purposes));
-                                    plutus_ctx->cost_models(_cost_models);
-                                    stage_start = diagnostic_clock::now();
-                                    plutus_ctx->prepare();
-                                    diag.plutus_prepare_ns += _diagnostic_elapsed_ns(stage_start);
-                                    const auto &tx = plutus_ctx->tx();
-                                    stage_start = diagnostic_clock::now();
-                                    batch_cnts += _cfg.witnesses_ok_stage2(tx.block(), tx, *plutus_ctx, tx_ctx.phase2_valid);
-                                    diag.plutus_evaluate_ns += _diagnostic_elapsed_ns(stage_start);
+                                    if (deferred) {
+                                        const auto bytes = _estimated_context_bytes(*plutus_ctx);
+                                        if (plutus_ctx->reserve(_plutus_budget, bytes)) {
+                                            ++diag.deferred_plutus_txs;
+                                            diag.deferred_plutus_bytes += bytes;
+                                            _submit_plutus(deferred, stats, pi, std::move(plutus_ctx), tx_ctx.phase2_valid);
+                                        }
+                                    }
+                                    if (plutus_ctx) {
+                                        plutus_ctx->cost_models(*_cost_models);
+                                        _execute_plutus(_cfg, *plutus_ctx, tx_ctx.phase2_valid, diag);
+                                    }
                                 }
                                 if (!tx_ctx.phase2_valid)
                                     collateral_fees += tx_ctx.collateral_fee;
                             }
                             txs.clear();
-                            mutex::scoped_lock lk { part_mutex };
-                            cnts += batch_cnts;
-                            part.collateral_fees += collateral_fees;
-                            diag.total_ns = _diagnostic_elapsed_ns(task_start);
+                            fees[pi] = collateral_fees;
+                            diag.total_ns.fetch_add(_diagnostic_elapsed_ns(task_start), std::memory_order_relaxed);
                         });
                     }
                 });
 
+                for (const auto &fee: fees)
+                    part.collateral_fees += fee;
+                if (deferred) {
+                    deferred->work.seal([stats, id=part.part_id, epoch=part.epoch, rss_before_mb, done=std::move(deferred->done)] {
+                        _report_validation(*stats, id, epoch, rss_before_mb);
+                        done();
+                    });
+                } else {
+                    _report_validation(*stats, part.part_id, part.epoch, rss_before_mb);
+                }
+            }
+
+            static void _report_validation(const partition_stats &diagnostics, size_t id, uint64_t epoch, size_t rss_before_mb)
+            {
                 validation_partition_diagnostics_t total_diag {};
                 size_t nonempty_parts = 0;
                 size_t max_part_idx = 0;
@@ -901,6 +1048,8 @@ namespace turbo::txwit {
                     total_diag.io.deserialize_ns += diag.io.deserialize_ns;
                     total_diag.txs += diag.txs;
                     total_diag.plutus_txs += diag.plutus_txs;
+                    total_diag.deferred_plutus_txs += diag.deferred_plutus_txs;
+                    total_diag.deferred_plutus_bytes += diag.deferred_plutus_bytes;
                     total_diag.prep_context_ns += diag.prep_context_ns;
                     total_diag.invariants_ns += diag.invariants_ns;
                     total_diag.plutus_prepare_ns += diag.plutus_prepare_ns;
@@ -916,8 +1065,9 @@ namespace turbo::txwit {
                     "sum_deserialize_ms: {:.3f} sum_prep_context_ms: {:.3f} sum_invariants_ms: {:.3f} "
                     "sum_plutus_prepare_ms: {:.3f} sum_plutus_evaluate_ms: {:.3f} "
                     "sum_partition_ms: {:.3f} max_partition: {} max_partition_txs: {} max_partition_plutus_txs: {} "
-                    "max_partition_serialized_mib: {:.2f} max_partition_ms: {:.3f} rss_before_mb: {} rss_after_mb: {} peak_rss_mb: {}",
-                    part.part_id, part.epoch, diagnostics.size(), nonempty_parts, total_diag.txs, total_diag.plutus_txs,
+                    "max_partition_serialized_mib: {:.2f} max_partition_ms: {:.3f} rss_before_mb: {} rss_after_mb: {} peak_rss_mb: {} "
+                    "deferred_plutus_txs: {} estimated_deferred_plutus_mib: {:.2f}",
+                    id, epoch, diagnostics.size(), nonempty_parts, total_diag.txs, total_diag.plutus_txs,
                     _diagnostic_mib(total_diag.io.compressed_bytes), _diagnostic_mib(total_diag.io.serialized_bytes),
                     _diagnostic_ms(total_diag.io.decompress_ns),
                     _diagnostic_ms(total_diag.io.deserialize_ns), _diagnostic_ms(total_diag.prep_context_ns),
@@ -925,8 +1075,8 @@ namespace turbo::txwit {
                     _diagnostic_ms(total_diag.plutus_evaluate_ns),
                     _diagnostic_ms(total_diag.total_ns), max_part_idx, max_diag.txs, max_diag.plutus_txs,
                     _diagnostic_mib(max_diag.io.serialized_bytes), _diagnostic_ms(max_diag.total_ns),
-                    rss_before_mb, memory::my_usage_mb(), memory::max_usage_mb());
-                return cnts;
+                    rss_before_mb, memory::my_usage_mb(), memory::max_usage_mb(), total_diag.deferred_plutus_txs,
+                    _diagnostic_mib(total_diag.deferred_plutus_bytes));
             }
 
 #include <turbo/cardano/ledger/rules/block-body/limits.ipp>
@@ -937,19 +1087,7 @@ namespace turbo::txwit {
         struct witness_work_policy_t {
             static constexpr size_t direct_limit = 1U << 20;
             static constexpr size_t cache_limit = 4U << 20;
-            // Raw input budget; decoded witness structures require additional memory.
-            static constexpr size_t preparation_bytes_per_worker = size_t { 64 } << 20;
             static constexpr size_t chunks_per_batch = 1;
-
-            static size_t preparation_limit(const size_t workers)
-            {
-                const auto count = std::max<size_t>(1, workers);
-                if (count > std::numeric_limits<size_t>::max() / preparation_bytes_per_worker) [[unlikely]] {
-                    throw error("witness preparation budget overflow: requested workers: {} bytes_per_buffer: {}",
-                        workers, preparation_bytes_per_worker);
-                }
-                return count * preparation_bytes_per_worker;
-            }
         };
         const chunk_registry &_cr;
         state &_st;
@@ -993,7 +1131,7 @@ namespace turbo::txwit {
         }
 
         void _prepare(const storage::chunk_cptr_list &batch, const size_t batch_no,
-            const bool finalize_after_batch, const bool compress, batch_info &part) try
+            const bool finalize_after_batch, const bool compress, batch_info &part, const validator::validation_group *checks) try
         {
             const auto &cr = _cr;
             const auto &cfg = _cfg;
@@ -1037,6 +1175,9 @@ namespace turbo::txwit {
             part.part_id = batch_no;
             part.epoch = cr.make_slot(batch.front()->first_slot).epoch();
             part.finalize_after_batch = finalize_after_batch;
+            if (checks)
+                part.deferred = std::make_shared<deferred_batch>(part, cfg, *checks);
+            auto &storage = part.deferred ? part.deferred->storage : part.storage;
             for (const auto *chunk_ptr: batch) {
                 const auto &chunk = *chunk_ptr;
                 const auto first_epoch = cr.make_slot(chunk.first_slot).epoch();
@@ -1044,7 +1185,7 @@ namespace turbo::txwit {
                 if (first_epoch != part.epoch || last_epoch != part.epoch) [[unlikely]]
                     throw error{"batch: {} contains data from multiple epochs: {}, {}, {}", batch_no, part.epoch, first_epoch, last_epoch};
 
-                const auto &data = part.input_bytes.emplace_back(_read(chunk, diag));
+                const auto &data = storage.bytes.emplace_back(_read(chunk, diag));
                 diag.input_serialized_bytes += data.size();
 
                 const auto parse_start = diagnostic_clock::now();
@@ -1059,19 +1200,31 @@ namespace turbo::txwit {
                         continue;
                     }
                     const auto prepare = [&](const block_container &blk) {
+                        const bool signatures = (cfg.typ == witness_type::all || cfg.typ == witness_type::vkey)
+                            && (!cfg.intersection || offset >= cfg.intersection->end_offset) && !blk->txs().empty();
+                        if (signatures && compress) {
+                            if (checks) {
+                                part.deferred->submit("validate-signatures-async",
+                                    [owner=part.deferred, &chain=cr.config(), offset, raw=blk.raw()] {
+                                        stage2_processor::check_block_signatures(owner->cfg, chain, offset, raw);
+                                    });
+                            } else {
+                                part.signatures.raw_blocks.emplace_back(offset, blk.raw());
+                            }
+                        }
                         if (blk->era() > 0)
                             cfg.pre_aggregate_data(part, blk);
                         else
                             part.block_updates.emplace_back(blk->slot(), blk->issuer_hash(), 0, 0, blk.end_offset(), uint8_t{ 0 });
-                        if ((cfg.typ == witness_type::all || cfg.typ == witness_type::vkey)
-                                && (!cfg.intersection || offset >= cfg.intersection->end_offset)
-                                && !blk->txs().empty()) {
-                            if (compress) {
-                                part.signature_blocks.emplace_back(offset, blk.raw());
-                            } else {
-                                for (const auto *tx: blk->txs()) {
-                                    if (!tx->invalid() || blk->era() == 7)
-                                        part.signature_checks.emplace_back(&blk, tx);
+                        if (signatures && !compress) {
+                            for (const auto *tx: blk->txs()) {
+                                if (tx->invalid() && blk->era() != 7)
+                                    continue;
+                                if (checks) {
+                                    part.deferred->submit("validate-signatures-async",
+                                        [owner=part.deferred, block=&blk, tx] { owner->cfg.witnesses_ok_stage1(*block, *tx); });
+                                } else {
+                                    part.signatures.transactions.emplace_back(&blk, tx);
                                 }
                             }
                         }
@@ -1080,7 +1233,7 @@ namespace turbo::txwit {
                         const block_container blk { offset, block_tuple, cr.config() };
                         prepare(blk);
                     } else {
-                        auto &blk = part.input_blocks.emplace_back(std::make_unique<block_container>(offset, block_tuple, cr.config()));
+                        auto &blk = storage.blocks.emplace_back(std::make_unique<block_container>(offset, block_tuple, cr.config()));
                         prepare(*blk);
                     }
                 }
@@ -1112,8 +1265,8 @@ namespace turbo::txwit {
                     diag.tx_compress_ns += tx_io_diag.compress_ns;
                     std::vector<tx_context_t> {}.swap(part.txs[pi]);
                 }
-                if (part.signature_blocks.empty())
-                    part.input_bytes.clear();
+                if (!checks && part.signatures.raw_blocks.empty() && part.plutus_txs.empty())
+                    part.storage.bytes.clear();
             }
             diag.rss_after_tx_frames_mb = memory::my_usage_mb();
             diag.complete = true;
@@ -1168,6 +1321,12 @@ namespace turbo::txwit {
     uint64_t processor::end_offset() const { return _impl->end_offset(); }
 
     void processor::on_undo(undo_sink_t sink) { _impl->on_undo(std::move(sink)); }
+
+    void processor::apply_incremental(storage::chunk_cptr_list chunks, const validator::validation_group &checks,
+        const std::function<void()> &before_apply)
+    {
+        _impl->apply(std::move(chunks), {}, {}, witness_type::all, before_apply, validation_mode::block, 0, &checks);
+    }
 
     void processor::reset() { _impl->reset(); }
 

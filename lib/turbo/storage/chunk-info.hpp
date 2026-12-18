@@ -23,6 +23,15 @@ namespace turbo::storage {
         // This is an admission budget, not a bound on total process memory.
         static constexpr uint64_t fixed_task_overhead = uint64_t { 32 } << 20;
 
+        static int64_t parse_priority(uint64_t first, uint64_t current, uint64_t last)
+        {
+            // Earlier chunks are more likely to unblock ledger advancement.
+            if (last <= first)
+                return 199;
+            const auto remaining = last - std::clamp(current, first, last);
+            return 100 + static_cast<int64_t>(99.0L * remaining / (last - first));
+        }
+
         static size_t default_budget(const size_t workers)
         {
             const auto count = std::max<size_t>(1, workers);

@@ -32,6 +32,54 @@ namespace {
 
 suite validator_suite = [] {
     "validator"_test = [] {
+        "witnesses follow ledger preparation in chain order and precede VRF"_test = [] {
+            scheduler sched{ 1 };
+            std::string order;
+            sched.submit("vrf", validator::vrf_priority(0), [&] { order += 'v'; });
+            sched.submit("signature", validator::witness_priority(100), [&] { order += 's'; });
+            sched.submit("plutus", validator::witness_priority(10), [&] { order += 'p'; });
+            sched.submit("prepare", 200, [&] { order += 'b'; });
+            sched.process(false);
+            expect_equal(order, std::string{ "bpsv" });
+            expect(validator::witness_priority(UINT64_MAX) > validator::vrf_priority(0));
+            expect(validator::vrf_priority(1) > validator::vrf_priority(2));
+        };
+        "validation publishes only after sealing and the last successful check"_test = [] {
+            scheduler sched{ 1 };
+            validator::validation_run run{ sched };
+            validator::validation_group segment{ run }, batch{ run };
+            size_t published = 0;
+            auto vrf = segment.add_check();
+            batch.submit(0, "witness", 1, [] {});
+            batch.seal(segment.add_check());
+            segment.seal([&] { ++published; });
+            vrf();
+            expect_equal(published, 0U);
+            sched.process(false);
+            expect_equal(published, 1U);
+
+            validator::validation_group early{ run };
+            early.submit(1, "witness", 1, [] {});
+            sched.process(false);
+            expect_equal(published, 1U);
+            early.seal([&] { ++published; });
+            expect_equal(published, 2U);
+        };
+        "delayed failures prevent publication and preserve the earliest error"_test = [] {
+            scheduler sched{ 1 };
+            validator::validation_run run{ sched };
+            validator::validation_group earlier{ run }, later{ run };
+            bool published = false;
+            earlier.submit(10, "witness", 2, [] { throw std::logic_error{ "earlier" }; });
+            later.submit(20, "witness", 3, [] { throw std::runtime_error{ "later" }; });
+            later.submit(30, "witness", 1, [&] { published = true; });
+            earlier.seal([&] { published = true; });
+            later.seal([&] { published = true; });
+            expect(!sched.process_ok(false));
+            expect(!published);
+            expect_equal(run.limit(), 10U);
+            expect(throws<std::logic_error>([&] { run.check(10); }));
+        };
         "validation cancels only this run beyond its earliest failure"_test = [] {
             scheduler sched{ 1 };
             validator::validation_run run{ sched }, other{ sched };
@@ -367,9 +415,10 @@ suite validator_suite = [] {
             expect_equal(restored.valid_end_offset(), 0U);
             expect_equal(restored.validator().undo_window().segments, 0U);
         };
-        "undo limits outstanding epochs independently of the security window"_test = [] {
+        "witness and undo admission counts five outstanding epochs independently of the security window"_test = [] {
             validator::undo_history_t history;
             const auto limit = history.max_inflight_epochs;
+            expect_equal(limit, 5U);
             for (size_t i = 0; i < limit; ++i) {
                 const auto epoch = 3 * i;
                 expect(!history.full(0, epoch));

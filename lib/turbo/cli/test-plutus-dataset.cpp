@@ -10,9 +10,12 @@
 #include <string>
 #include <tuple>
 #include <variant>
+#include <vector>
 #include <fmt/chrono.h>
 #include <turbo/common/cli.hpp>
 #include <turbo/common/file.hpp>
+#include <turbo/common/scheduler.hpp>
+#include <turbo/common/scope-exit.hpp>
 #include <turbo/common/text.hpp>
 #include <turbo/json.hpp>
 #include <turbo/plutus/costs-config.hpp>
@@ -338,23 +341,33 @@ namespace turbo::cli::test_plutus_dataset {
                 throw error { "UPLC expectations contain no scenarios" };
             auto vectors = index_vectors(root);
             std::map<std::pair<uint64_t, unsigned>, costs::runtime_model> models {};
-            json::array observations {};
-            observations.reserve(expected.size());
-            size_t successful_cases = 0;
-            for (const auto &item: expected) {
-                const auto &entry = item.as_object();
+            std::vector<observation> results(expected.size());
+            auto &sched = scheduler::get();
+            auto drain_on_error = make_scope_exit([&] { static_cast<void>(sched.process_ok(false)); });
+            for (size_t i = 0; i < expected.size(); ++i) {
+                const auto &entry = expected[i].as_object();
                 scenario_key key { std::string { entry.at("id").as_string() },
                     std::string { entry.at("protocol_version").as_string() },
                     std::string { entry.at("plutus_version").as_string() } };
                 const auto vector = vectors.extract(key);
                 if (vector.empty())
                     throw error { "missing or repeated vector for {} protocol {} language {}", std::get<0>(key), std::get<1>(key), std::get<2>(key) };
-                const auto &info = vector.mapped();
+                auto &info = vector.mapped();
                 const auto model_key = std::pair { info.protocol, info.language };
                 auto model = models.find(model_key);
                 if (model == models.end())
                     model = models.emplace(model_key, load_cost_model(root, info)).first;
-                auto [result, success] = observe(entry, info, model->second);
+                sched.submit("plutus-case", 0, [&entry, info=std::move(info), &cost_model=model->second, &out=results[i]] {
+                    out = observe(entry, info, cost_model);
+                });
+            }
+            drain_on_error.release();
+            sched.process(false);
+
+            json::array observations {};
+            observations.reserve(results.size());
+            size_t successful_cases = 0;
+            for (auto &[result, success]: results) {
                 successful_cases += success;
                 observations.emplace_back(std::move(result));
             }

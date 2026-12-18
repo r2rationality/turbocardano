@@ -69,6 +69,13 @@ namespace turbo::plutus {
         using cert_list = std::vector<cert_t>;
         using redeemer_map = tx_redeemer_map;
 
+        // The batch owns both byte ranges until the last context has been destroyed.
+        struct tx_view {
+            buffer body, witnesses;
+            storage::block_info block;
+        };
+
+        context(const tx_view &, const cardano::config &);
         context(const std::string &, const cardano::config &c_cfg=cardano::config::get());
         context(stored_tx_context &&, const cardano::config &c_cfg=cardano::config::get());
         context(uint8_vector &&tx_body_data, uint8_vector &&tx_wits_data, const storage::block_info &block, const cardano::config &cfg=cardano::config::get());

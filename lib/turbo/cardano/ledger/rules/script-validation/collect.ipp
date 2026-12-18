@@ -14,6 +14,11 @@
             throw error("transaction inputs must be set before transaction-context preparation");
 
         const auto &pv = _require_protocol_ver();
+        // Allocate Plutus data only when the execution worker consumes the context.
+        _datums.reserve(_tx->witnesses().size());
+        _tx->foreach_datum([&](const auto &d) {
+            _datums.try_emplace(d.hash, data::from_cbor(_alloc, d.data));
+        });
         _shared.reserve(3);
         for (const auto &[id, _]: redeemers()) {
             const auto &script = _scripts.at(redeemer_script(id));

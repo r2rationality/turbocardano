@@ -4,75 +4,22 @@
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
 #include <algorithm>
-#include <condition_variable>
 #include <limits>
 #include <turbo/cardano.hpp>
 #include <turbo/cardano/network/common.hpp>
 #include <turbo/cbor/zero2.hpp>
 #include <turbo/chunk-registry.hpp>
+#include <turbo/storage/chunk-budget.hpp>
 #include <turbo/sync/p2p.hpp>
 
 namespace turbo::sync::p2p {
     using namespace turbo::cardano::network;
     using namespace turbo::cardano;
 
-    struct inflight_budget: std::enable_shared_from_this<inflight_budget> {
-        struct lease {
-            lease(std::shared_ptr<inflight_budget> budget, const uint64_t amount)
-                : _budget { std::move(budget) }, _amount { amount }
-            {
-            }
-
-            ~lease()
-            {
-                _budget->_release(_amount);
-            }
-
-            lease(const lease &) =delete;
-            lease &operator=(const lease &) =delete;
-        private:
-            std::shared_ptr<inflight_budget> _budget;
-            uint64_t _amount;
-        };
-
-        explicit inflight_budget(const uint64_t limit): _limit { limit }
-        {
-            if (!_limit) [[unlikely]]
-                throw error{ "the sync in-flight memory budget must be greater than zero" };
-        }
-
-        std::shared_ptr<lease> acquire(const uint64_t amount, const std::stop_token stop={})
-        {
-            std::unique_lock lk { _mutex };
-            _cv.wait(lk, stop, [&] {
-                // Always admit one oversized item when the budget is otherwise empty.
-                return storage::chunk_work_policy_t::can_admit(_used, amount, _limit);
-            });
-            if (stop.stop_requested())
-                throw network::request_stopped{};
-            _used += amount;
-            return std::make_shared<lease>(shared_from_this(), amount);
-        }
-    private:
-        std::mutex _mutex {};
-        std::condition_variable_any _cv {};
-        const uint64_t _limit;
-        uint64_t _used = 0;
-
-        void _release(const uint64_t amount)
-        {
-            {
-                std::scoped_lock lk { _mutex };
-                _used -= amount;
-            }
-            _cv.notify_all();
-        }
-    };
-
     struct syncer::impl {
         impl(syncer &parent, client_manager &cm, const size_t max_inflight_bytes)
             : _parent { parent }, _client_manager { cm },
-                _inflight_budget { std::make_shared<inflight_budget>(max_inflight_bytes) }
+                _inflight_budget { std::make_shared<storage::chunk_budget>(max_inflight_bytes) }
         {
             logger::info("sync in-flight memory budget: {} MiB", max_inflight_bytes >> 20);
         }
@@ -357,7 +304,7 @@ namespace turbo::sync::p2p {
 
         syncer &_parent;
         client_manager &_client_manager;
-        std::shared_ptr<inflight_budget> _inflight_budget;
+        std::shared_ptr<storage::chunk_budget> _inflight_budget;
 
         uint8_vector _last_chunk{};
         std::optional<uint64_t> _last_chunk_id {};
@@ -458,15 +405,7 @@ namespace turbo::sync::p2p {
 
         [[nodiscard]] int64_t _parse_priority(const uint64_t chunk_id) const
         {
-            static constexpr int64_t priority_min = 100;
-            static constexpr int64_t priority_spread = 99;
-            if (_parse_target_chunk_id <= _parse_start_chunk_id)
-                return priority_min + priority_spread;
-            const auto current_chunk_id = std::clamp(chunk_id, _parse_start_chunk_id, _parse_target_chunk_id);
-            const auto span = _parse_target_chunk_id - _parse_start_chunk_id;
-            const auto remaining = _parse_target_chunk_id - current_chunk_id;
-            // Earlier chunks are more likely to unblock ledger advancement.
-            return priority_min + static_cast<int64_t>(static_cast<long double>(priority_spread) * remaining / span);
+            return storage::chunk_work_policy_t::parse_priority(_parse_start_chunk_id, chunk_id, _parse_target_chunk_id);
         }
 
         void _add_compressed_chunk(uint8_vector compressed, const int32_t compression_level, const int64_t priority,
@@ -479,6 +418,8 @@ namespace turbo::sync::p2p {
             // A bounded import may also allocate a recompressed prefix of the decoded message.
             const auto raw_budget = max_slot ? 2 * uncompressed_size : uncompressed_size;
             auto budget_lease = _inflight_budget->acquire(storage::chunk_work_policy_t::estimated_cost(raw_budget, compressed.capacity()), stop);
+            if (!budget_lease)
+                throw network::request_stopped{};
             const auto chunk_offset = _next_chunk_offset;
             logger::debug("sync received a compressed chunk at offset {}: size: {}, compression ratio: {:.2f}",
                 chunk_offset, uncompressed_size, compressed.empty() ? 0.0 : static_cast<double>(uncompressed_size) / compressed.size());

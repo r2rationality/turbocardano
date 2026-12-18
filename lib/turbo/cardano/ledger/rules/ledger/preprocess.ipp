@@ -138,9 +138,10 @@
                         tx_checks.tx_size = dijkstra_tx->ledger_size();
                     }
                     const auto witness_count = tx.witnesses().size();
-                    tx_checks.signers.reserve(witness_count);
-                    tx_checks.native_scripts.reserve(witness_count);
-                    tx_checks.byron_signers.reserve(witness_count);
+                    if (tx_checks.era == 1)
+                        tx_checks.byron_signers.reserve(witness_count);
+                    else
+                        tx_checks.signers.reserve(witness_count);
                     const auto donation = tx.donation();
                     pots.add(tx_checks.phase2_valid, tx_checks.fee, donation);
                     tx_checks.balances.charge(tx_checks.fee, donation);
@@ -155,14 +156,8 @@
                         throw error{"tx {} outside its validity interval at slot {}", tx.hash(), blk->slot()};
                     }
                     if (num_redeemers) {
-                        tx_checks.plutus_ctx.emplace(stored_tx_context {
-                            .tx_id=tx.hash(),
-                            .num_redeemers=num_redeemers,
-                            .body=uint8_vector { tx.raw() },
-                            .wits=uint8_vector { tx.witness_raw() },
-                            // Stage 1 has no ledger state. Stage 2 fills the enacted protocol version.
-                            .block=block_info
-                        });
+                        tx_checks.plutus_idx = numeric_cast<uint32_t>(part.plutus_txs.size());
+                        part.plutus_txs.push_back({ tx.raw(), tx.witness_raw(), block_info });
                         ++stats.num_plutus_txs;
                     } else {
                         ++stats.num_simple_txs;
@@ -170,7 +165,7 @@
                     tx.foreach_referenced_input([&](const tx_input &txi) {
                         auto &txo = tx_checks.ref_inputs.emplace_back(txi);
                         if (const auto txo_it = part.utxos.find(txo.id); txo_it != part.utxos.end())
-                            txo.data = txo_it->second;
+                            tx_checks.remember(txo, txo_it->second);
                     });
                     index::timed_update::collect_ledger_updates(tx, dynamic_cast<const cardano::conway::tx_base *>(&tx),
                         { blk->slot(), tx.index(), 0 },
@@ -217,7 +212,7 @@
                         if (const auto it = part.utxos.find(txo.id); it != part.utxos.end()) {
                             if (!it->second) [[unlikely]]
                                 throw error("collateral refers to an already consumed output");
-                            txo.data = it->second;
+                            tx_checks.remember(txo, it->second);
                         }
                     });
                     const auto observe_output = [&](const tx_output &out) {
@@ -233,7 +228,7 @@
                         tx.foreach_input([&](const tx_input &input) {
                             auto &txo = tx_checks.inputs.emplace_back(input);
                             if (const auto it = part.utxos.find(txo.id); it != part.utxos.end())
-                                txo.data = it->second;
+                                tx_checks.remember(txo, it->second);
                         });
                         tx.foreach_output(observe_output);
                     }
@@ -244,7 +239,7 @@
                             auto &txo = tx_checks.inputs.emplace_back(input);
                             const auto [it, created] = part.utxos.try_emplace(txo.id);
                             if (!created)
-                                txo.data = it->second;
+                                tx_checks.remember(txo, it->second);
                             _del_utxo(part, it, created);
                         },
                         [&](const tx_output &out, size_t i) {

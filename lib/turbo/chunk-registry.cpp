@@ -14,6 +14,7 @@
 #include <turbo/cardano/ledger/state.hpp>
 #include <turbo/chunk-registry.hpp>
 #include <turbo/index/updates.hpp>
+#include <turbo/storage/chunk-budget.hpp>
 #include <turbo/storage/replay.hpp>
 
 namespace turbo {
@@ -681,14 +682,26 @@ namespace turbo {
                 if (_opening && mode != replay_mode::orphans)
                     _transaction->restore_ledger = false;
                 storage::replay_batch_t batch{ _sched };
+                // Release each parser's bytes independently of pending witness and VRF work.
+                const auto budget = registered && _sched.num_workers() > 1
+                    ? std::make_shared<storage::chunk_budget>(storage::chunk_work_policy_t::default_budget(_sched.num_workers()))
+                    : nullptr;
                 while (next < chunks.size() && !_validation_tasks.failed()) {
                     const auto &chunk = chunks[next];
                     const auto offset = next ? chunks[next - 1].end_offset() : start_offset;
                     const auto capacity = chunk.offset < offset
                         ? std::max<uint64_t>(chunk.compressed_size, ZSTD_compressBound(chunk.data_size))
                         : chunk.compressed_size;
-                    batch.admit(chunk.data_size, capacity);
-                    submit_parse(offset, 100, [this, &chunk, path=paths[next], offset] {
+                    std::shared_ptr<storage::chunk_budget::lease> lease;
+                    if (budget) {
+                        lease = budget->acquire(storage::chunk_work_policy_t::estimated_cost(chunk.data_size, capacity));
+                        _sched.process_once();
+                    } else {
+                        batch.admit(chunk.data_size, capacity);
+                    }
+                    const auto priority = budget ? storage::chunk_work_policy_t::parse_priority(0, next, chunks.size() - 1) : 100;
+                    submit_parse(offset, priority, [this, &chunk, path=paths[next], offset, lease=std::move(lease)] {
+                        static_cast<void>(lease);
                         if (chunk.offset < offset) {
                             const auto bytes = zstd::read(path);
                             const auto skip = offset - chunk.offset;

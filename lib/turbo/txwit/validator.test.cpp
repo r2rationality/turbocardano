@@ -4,6 +4,7 @@
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
 #include <atomic>
+#include <future>
 #include <turbo/common/test.hpp>
 #include <turbo/cardano/ledger/state.hpp>
 #include <turbo/cardano/common/block-producer.hpp>
@@ -11,6 +12,7 @@
 #include <turbo/index/timed-update.hpp>
 #include <turbo/storage/test.hpp>
 #include <turbo/sync/mocks.hpp>
+#include <turbo/validator-undo.hpp>
 #include "validator.hpp"
 #include "turbo/chunk-registry.hpp"
 
@@ -318,6 +320,137 @@ suite txwit_validator_suite = [] {
             expect_equal(st.utxos().size(), 1);
             expect(!st.utxos().contains(returned));
             expect(st.utxos().contains(cardano::tx_out_ref { parsed.blk->txs().back()->hash(), 0 }));
+        };
+
+        "a later batch can spend a provisional output until a deferred witness fails"_test = [] {
+            using namespace cardano;
+            cardano::config cfg{ cardano::config::get() };
+            cfg.set_shelley_start_epoch(0);
+            const auto seed = crypto::blake2b::digest<crypto::ed25519::seed>(std::string_view{ "provisional" });
+            const auto sk = crypto::ed25519::create_sk_from_seed(seed);
+            const auto vk = crypto::ed25519::extract_vk(sk);
+            const auto wrong = crypto::ed25519::create_sk_from_seed(
+                crypto::blake2b::digest<crypto::ed25519::seed>(std::string_view{ "wrong" }));
+            uint8_vector address{ 0x61 };
+            address << crypto::blake2b::digest<key_hash>(vk);
+            enum class failure { none, signature, plutus, compressed_plutus };
+            for (const auto fail: { failure::none, failure::signature, failure::plutus, failure::compressed_plutus }) {
+                const bool script = fail == failure::plutus || fail == failure::compressed_plutus;
+                block_producer block{ sk, seed, vrf03_create_sk_from_seed(seed) };
+                block.prev_hash = cfg.byron_genesis_hash;
+                tx_out_data funding{ .address_raw=address, .coin=100 };
+                uint8_vector first;
+                if (script) {
+                    funding.script_ref.emplace(script_type::plutus_v2, uint8_vector::from_hex("450100002499"));
+                    funding.address_raw = uint8_vector{ 0x71 };
+                    funding.address_raw << funding.script_ref->hash();
+                    funding.datum = datum_option_t{ uint8_vector{ 0 } };
+                    cbor::encoder body{}, header{};
+                    body.array(1).map(3).uint(0).array(1).array(2).bytes(tx_hash{}).uint(0)
+                        .uint(1).array(1).array(2).bytes(address).uint(100).uint(2).uint(0)
+                        .array(1).map(1).uint(5).array(1).array(4).uint(0).uint(0).uint(0)
+                        .array(2).uint(0).uint(0).map(0).array(0);
+                    header.array(2).uint(6).array(5).array(2).array(10)
+                        .uint(0).uint(0).bytes(block.prev_hash).bytes(vkey{}).bytes(vrf_vkey{})
+                        .array(2).bytes(vrf_result{}).bytes(vrf_proof{}).uint(body.cbor().size()).bytes(block_hash{})
+                        .array(4).bytes(kes_vkey{}).uint(0).uint(0).bytes(signature{})
+                        .array(2).uint(8).uint(0).bytes(cardano_kes_signature_data{}).raw_cbor(body.cbor());
+                    first = std::move(header.cbor());
+                } else {
+                    block.txs.push_back({ { { {}, 0, fail == failure::signature ? wrong : sk, vk } }, { { address, 100 } } });
+                    first = block.cbor();
+                }
+                const file::tmp_directory dir{ "late-witness" };
+                storage::chunk_fixture_t fixture{ dir.path(), cfg };
+                fixture.add(0, first);
+                const parsed_block parsed{ first, cfg };
+                block.prev_hash = parsed.blk->hash();
+                tx_out_ref output{ parsed.blk->txs().front()->hash(), 0 };
+                size_t end = first.size();
+                const auto count = fail == failure::signature ? validator::undo_history_t::max_inflight_epochs : 2U;
+                for (size_t i = 1; i < count; ++i) {
+                    block.slot = fail == failure::signature ? i * cfg.shelley_epoch_length : 2;
+                    block.height = i;
+                    block.txs.clear();
+                    block.txs.push_back({ { { output.hash, 0, sk, vk } }, { { address, 100 } } });
+                    const auto bytes = block.cbor();
+                    fixture.add(end, bytes);
+                    end += bytes.size();
+                    const parsed_block next{ bytes, cfg };
+                    block.prev_hash = next.blk->hash();
+                    output.hash = next.blk->txs().front()->hash();
+                }
+                fixture.save();
+                scheduler sched{ 4 };
+                const chunk_registry source{ dir.path(), chunk_registry_settings_t {
+                    .mode=chunk_registry::mode::store, .ccfg=cfg, .sched=sched
+                } };
+                ledger::state st{ source.config(), sched, ledger::state::init_mode::empty };
+                ledger::updates_t proposals{};
+                for (const auto &[key, delegate]: cfg.shelley_delegates) {
+                    auto &item = proposals.timed.emplace_back();
+                    item.loc = { 1, 0, 0 };
+                    item.update = param_update_proposal{ .key_id=key, .update={ .min_fee_a=0, .min_fee_b=0,
+                        .protocol_ver=protocol_version{ 8, 0 } }, .epoch=0 };
+                }
+                (void)st.process_updates(ledger::update_scope_t::epoch, std::move(proposals));
+                st.start_epoch(0);
+                ledger::utxo_update_list initial(1);
+                const tx_out_ref original{ {}, 0 };
+                initial.front().try_emplace(original, std::move(funding));
+                (void)st.process_updates(ledger::update_scope_t::epoch, { .utxos=std::move(initial) });
+
+                std::promise<void> release, started;
+                auto running = started.get_future();
+                const auto expected = script ? "redeemer " : "shelley vkey witness failed";
+                txwit::processor proc{ source, st, [expected, &started, ready=release.get_future().share()](const std::string &message) {
+                    if (message.find(expected) != std::string::npos) {
+                        started.set_value();
+                        (void)ready.wait_for(std::chrono::seconds{ 10 });
+                    }
+                    throw error(message);
+                } };
+                validator::undo_segment_t segment{ 0, end, count };
+                proc.on_undo([&](auto &&record) { segment.records.emplace_back(std::move(record)); });
+                validator::validation_group checks{ source.validation_tasks() };
+                std::atomic_bool published = false;
+                storage::chunk_cptr_list chunks;
+                for (const auto &[offset, chunk]: source.chunks())
+                    chunks.push_back(&chunk);
+                if (fail == failure::plutus) {
+                    for (const auto *chunk: chunks)
+                        proc.apply_incremental({ chunk }, checks, {});
+                } else {
+                    proc.apply_incremental(std::move(chunks), checks, [&] {
+                        if (fail == failure::signature)
+                            expect(running.wait_for(std::chrono::seconds{ 5 }) == std::future_status::ready);
+                    });
+                }
+                checks.seal([&] { published = true; });
+                expect_equal(st.end_offset(), segment.end);
+                expect(st.utxos().contains(output));
+                if (fail == failure::signature)
+                    expect_equal(st.epoch(), count - 1);
+                if (fail != failure::none) {
+                    expect(running.wait_for(std::chrono::seconds{ 5 }) == std::future_status::ready);
+                    expect(!published.load());
+                }
+                release.set_value();
+                expect(sched.process_ok(false) == (fail == failure::none));
+                expect(published.load() == (fail == failure::none));
+                if (fail != failure::none) {
+                    expect_equal(source.validation_tasks().limit(), 0U);
+                    try {
+                        source.validation_tasks().check(0);
+                    } catch (const std::exception &ex) {
+                        expect(std::string_view{ ex.what() }.contains(expected)) << ex.what();
+                    }
+                    segment.revert(st);
+                    expect_equal(st.epoch(), 0U);
+                    expect_equal(st.utxos().size(), 1U);
+                    expect(st.utxos().contains(original));
+                }
+            }
         };
 
         "direct and queued batches reject invalid signatures before ledger application"_test = [] {

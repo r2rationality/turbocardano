@@ -1249,6 +1249,15 @@ namespace turbo::plutus {
             throw error{"cannot {} after transaction-context preparation", operation};
     }
 
+    context::context(const tx_view &view, const cardano::config &cfg):
+        _cfg { cfg },
+        _block_info { view.block },
+        _protocol_ver { protocol_ver_for_era(view.block.era) },
+        _tx { _block_info, _block_info.offset + _block_info.header_offset,
+              cbor::zero2::parse(view.body).get(), cbor::zero2::parse(view.witnesses).get(), 0, _cfg }
+    {
+    }
+
     context::context(uint8_vector &&tx_body_data, uint8_vector &&tx_wits_data, const storage::block_info &block, const cardano::config &cfg):
         _cfg { cfg },
         _tx_body_bytes { std::move(tx_body_data) },
@@ -1296,13 +1305,9 @@ namespace turbo::plutus {
         _inputs = std::move(inputs_);
         _ref_inputs = std::move(ref_inputs_);
         _scripts.reserve(_scripts.size() + _tx->witnesses().size());
-        _datums.reserve(_datums.size() + _tx->witnesses().size());
         _tx->foreach_script([&](auto &&s) {
             _scripts.try_emplace(s.hash(), std::move(s));
         }, this);
-        _tx->foreach_datum([&](const auto &d) {
-            _datums.try_emplace(d.hash, data::from_cbor(_alloc, d.data));
-        });
         _inputs_set = true;
     }
 

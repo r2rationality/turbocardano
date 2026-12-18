@@ -2,12 +2,27 @@
 /* Copyright (c) 2026 R2 Rationality OÜ. License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
 #include <turbo/common/scheduler.hpp>
+#include <algorithm>
 #include <atomic>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <mutex>
 
 namespace turbo::validator {
+    // Higher priorities run first. Earlier byte offsets also order batches within an epoch.
+    constexpr uint64_t priority_span = uint64_t{ 1 } << 62;
+
+    constexpr int64_t witness_priority(uint64_t begin)
+    {
+        return -static_cast<int64_t>(std::min(begin, priority_span - 1));
+    }
+
+    constexpr int64_t vrf_priority(uint64_t epoch)
+    {
+        return -static_cast<int64_t>(priority_span + std::min(epoch, priority_span - 1));
+    }
+
     struct validation_run {
         explicit validation_run(scheduler &sched): _sched{ sched } {}
 
@@ -88,5 +103,49 @@ namespace turbo::validator {
         std::atomic_uint64_t _limit{ no_failure };
         mutable std::mutex _mutex;
         std::exception_ptr _failure;
+    };
+
+    struct validation_group {
+        explicit validation_group(validation_run &run): _run{ run } {}
+
+        [[nodiscard]] auto add_check() const
+        {
+            _state->pending.fetch_add(1, std::memory_order_relaxed);
+            return [group=*this] { group._complete(); };
+        }
+
+        void submit(uint64_t begin, std::string name, int64_t priority, auto action) const
+        {
+            _run.submit(begin, std::move(name), priority, [&run=_run, done=add_check(), begin, action=std::move(action)]() mutable {
+                try {
+                    action();
+                    if (!run.cancelled(begin))
+                        done();
+                } catch (...) {
+                    run.fail(begin);
+                    throw;
+                }
+            });
+        }
+
+        void seal(std::function<void()> publish) const
+        {
+            _state->publish = std::move(publish);
+            _complete();
+        }
+    private:
+        struct state {
+            // The producer holds one count until seal. Failed or cancelled checks never publish.
+            std::atomic_size_t pending{ 1 };
+            std::function<void()> publish;
+        };
+        validation_run &_run;
+        std::shared_ptr<state> _state = std::make_shared<state>();
+
+        void _complete() const
+        {
+            if (_state->pending.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                _state->publish();
+        }
     };
 }

@@ -11,7 +11,11 @@
                 const bool track = _cfg.mode == validation_mode::block;
                 if (track)
                     _apply_epoch_update(part);
-                _validate_signatures(part);
+                const auto deferred = std::move(part.deferred);
+                if (deferred)
+                    deferred->models = _cost_models;
+                else
+                    _validate_signatures(part);
                 updates_t updates{};
                 updates.blocks = std::move(part.block_updates);
                 updates.timed.reserve(part.timed_updates.size());
@@ -34,7 +38,7 @@
                         return item.apply;
                     },
                     .validate=[&](utxo_update_list &utxos) {
-                        _cnts += _validate_witnesses_and_invariants(part);
+                        _validate_witnesses_and_invariants(part, deferred);
                         for (auto &frame: part.tx_frames)
                             frame.clear();
                         if (part.collateral_fees.high) [[unlikely]]
@@ -45,6 +49,7 @@
                 });
                 if (_cfg.on_undo)
                     _cfg.on_undo(std::move(undo));
-                part.input_blocks.clear();
-                part.input_bytes.clear();
+                part.plutus_txs.clear();
+                part.storage.blocks.clear();
+                part.storage.bytes.clear();
             }

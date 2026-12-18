@@ -6,9 +6,9 @@
 // Audit: Ledger.Conway.Specification.Ledger.
 // Included at class scope by lib/turbo/txwit/validator.cpp.
 
-            wit_cnt _validate_witnesses_and_invariants(batch_info &part)
+            void _validate_witnesses_and_invariants(batch_info &part, const std::shared_ptr<deferred_batch> &deferred)
             {
                 _validate_max_stats(part);
                 _validate_reference_scripts(part);
-                return _validate_witnesses(part);
+                _validate_witnesses(part, deferred);
             }
