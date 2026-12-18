@@ -6,7 +6,7 @@
 // Audit: Ledger.Conway.Specification.Ledger.
 // Included at class scope by lib/turbo/txwit/validator.cpp.
 
-            void pre_aggregate_data(batch_info &part, const block_container &blk) const
+            void pre_aggregate_data(preparation_data &part, std::span<tx_partition> partitions, const block_container &blk) const
             {
                 auto &max = part.max_stats;
                 rules::transaction_pots pots;
@@ -31,6 +31,8 @@
                 // ever-growing UTXO overlay serially.
                 const auto first_ref_info_idx = part.ref_script_txs.size();
                 if (blk->era() >= 7) {
+                    if (part.ref_script_parts.empty())
+                        part.ref_script_parts.resize(batch_info::num_parts);
                     auto &ref_block = part.ref_script_blocks.emplace_back();
                     ref_block.slot = blk->slot();
                     ref_block.height = numeric_cast<uint32_t>(blk->height());
@@ -92,7 +94,7 @@
                     }
                     ref_block.num_txs = numeric_cast<uint32_t>(part.ref_script_txs.size() - ref_block.first_tx_idx);
                 }
-                const auto block_info = storage::block_info::from_block(blk);
+                std::optional<storage::block_info> block_info;
                 size_t block_tx_idx = 0;
                 for (const auto *tx_ptr: blk->txs()) {
                     const auto &tx = *tx_ptr;
@@ -111,14 +113,14 @@
                                     cert_loc_t { blk->slot(), tx.index(), 0 },
                                     index::timed_update::collected_collateral_refund { c_ret->coin }
                                 ));
-                                _add_utxo(part.utxos, tx, *c_ret, tx.outputs().size());
+                                part.add_output({ tx.hash(), tx.outputs().size() }, *c_ret);
                             }
                         }
                         continue;
                     }
-                    const uint8_t tx_part_idx = tx.hash()[0];
-                    const size_t tx_idx = part.txs[tx_part_idx].size();
-                    tx_loc_t tx_loc { tx_part_idx, tx_idx };
+                    const auto pi = tx.hash()[0] * partitions.size() / batch_info::num_parts;
+                    auto &txs = partitions[pi].txs;
+                    const tx_loc_t tx_loc{ numeric_cast<uint8_t>(part.first_part + pi), txs.size() };
                     auto tx_checks = tx_context_t::from_tx(tx_loc, tx);
                     if (blk->era() >= 7) {
                         tx_checks.ref_info_idx = numeric_cast<uint32_t>(ref_info_idx);
@@ -154,13 +156,13 @@
                         throw error{"tx {} outside its validity interval at slot {}", tx.hash(), blk->slot()};
                     }
                     if (num_redeemers) {
+                        if (!block_info)
+                            block_info = storage::block_info::from_block(blk);
                         tx_checks.plutus_idx = numeric_cast<uint32_t>(part.plutus_txs.size());
-                        part.plutus_txs.push_back({ tx.raw(), tx.witness_raw(), block_info });
+                        part.plutus_txs.push_back({ tx.raw(), tx.witness_raw(), *block_info });
                     }
                     tx.foreach_referenced_input([&](const tx_input &txi) {
-                        auto &txo = tx_checks.ref_inputs.emplace_back(txi);
-                        if (const auto txo_it = part.utxos.find(txo.id); txo_it != part.utxos.end())
-                            tx_checks.remember(txo, txo_it->second);
+                        part.add_input(tx_checks, txi, utxo_action::reference);
                     });
                     index::timed_update::collect_ledger_updates(tx, dynamic_cast<const cardano::conway::tx_base *>(&tx),
                         { blk->slot(), tx.index(), 0 },
@@ -202,14 +204,10 @@
                                 tx_checks.native_scripts.emplace(s.hash());
                         });
                     }
-                    tx.foreach_collateral([&](const tx_input &input) {
-                        auto &txo = tx_checks.collateral_inputs.emplace_back(input);
-                        if (const auto it = part.utxos.find(txo.id); it != part.utxos.end()) {
-                            if (!it->second) [[unlikely]]
-                                throw error("collateral refers to an already consumed output");
-                            tx_checks.remember(txo, it->second);
-                        }
-                    });
+                    if (!tx.invalid())
+                        tx.foreach_collateral([&](const tx_input &input) {
+                            part.add_input(tx_checks, input, utxo_action::collateral);
+                        });
                     const auto observe_output = [&](const tx_output &out) {
                         tx_checks.balances.produce(out.coin, out.assets);
                         const auto addr = out.addr();
@@ -220,26 +218,18 @@
                     };
                     if (tx.invalid()) {
                         tx.foreach_input([&](const tx_input &input) {
-                            auto &txo = tx_checks.inputs.emplace_back(input);
-                            if (const auto it = part.utxos.find(txo.id); it != part.utxos.end())
-                                tx_checks.remember(txo, it->second);
+                            part.add_input(tx_checks, input, utxo_action::read);
                         });
                         tx.foreach_output(observe_output);
                     }
                     rules::apply_utxos(tx, tx_checks.collateral_return ? &*tx_checks.collateral_return : nullptr,
                         [&](const tx_input &input) {
-                            if (tx.invalid())
-                                return _del_utxo(part, input);
-                            auto &txo = tx_checks.inputs.emplace_back(input);
-                            const auto [it, created] = part.utxos.try_emplace(txo.id);
-                            if (!created)
-                                tx_checks.remember(txo, it->second);
-                            _del_utxo(part, it, created);
+                            part.add_input(tx_checks, input, tx.invalid() ? utxo_action::spend_collateral : utxo_action::spend);
                         },
                         [&](const tx_output &out, size_t i) {
                             if (!tx.invalid())
                                 observe_output(out);
-                            _add_utxo(part.utxos, tx, out, i);
+                            part.add_output({ tx.hash(), i }, out);
                         });
                     rules::validate_inputs(tx_checks.inputs.size());
                     if (tx_checks.era != 7) {
@@ -276,7 +266,7 @@
                         if (minted && tx_checks.era != 7)
                             tx_checks.required_signers.emplace(script_signer_t { policy_id, redeemer_tag::mint });
                     });
-                    part.txs[tx_part_idx].emplace_back(std::move(tx_checks));
+                    txs.emplace_back(std::move(tx_checks));
                 }
                 part.block_updates.emplace_back(blk->slot(), blk->issuer_hash(), pots.fees, pots.donations,
                     blk.end_offset(), numeric_cast<uint8_t>(blk->era()));

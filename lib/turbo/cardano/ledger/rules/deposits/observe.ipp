@@ -70,7 +70,7 @@
                 }
             };
 
-            void _observe_deposit_effects(batch_info &part, const timed_update_info_t &upd, const timed_update_t &event) const
+            void _observe_deposit_effects(batch_info &part, const event_source &upd, const timed_update_t &event) const
             {
                 if (!upd.has_tx_loc)
                     return;
@@ -91,7 +91,7 @@
                     part.tx_deposits[upd.tx_loc] += change;
             }
 
-            void _observe_legacy_deposits(batch_info &part, const timed_update_info_t &upd, const timed_update_t &event) const
+            void _observe_legacy_deposits(batch_info &part, const event_source &upd, const timed_update_t &event) const
             {
                 std::visit([&](const auto &c) {
                     using T = std::decay_t<decltype(c)>;

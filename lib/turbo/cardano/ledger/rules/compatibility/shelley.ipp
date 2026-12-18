@@ -125,7 +125,7 @@
     {
         std::atomic_uint64_t total_balance = 0;
         static const std::string task_group { "validator::state::retire_avvm_balance" };
-        _sched.wait_all(task_group, [&](const auto &, const auto &submit_f) {
+        _run_partitions(task_group, [&](const auto &submit_f) {
             for (size_t pi = 0; pi < _utxo.num_parts; ++pi) {
                 submit_f({ 1000, task_group, [&, pi] {
                     uint64_t part_balance = 0;
@@ -169,8 +169,8 @@
                 }
                 // remove empty UTXO entries
                 static const std::string task_name { "shelley-remove-empty-utxos" };
-                _sched.wait_all(task_name,
-                    [&](const auto &, const auto &submit_f) {
+                _run_partitions(task_name,
+                    [&](const auto &submit_f) {
                         for (size_t part_idx = 0; part_idx < txo_map::num_parts; ++part_idx) {
                             submit_f({ 1000, task_name, [this, part_idx] {
                                 auto &utxo_part = _utxo.partition(part_idx);

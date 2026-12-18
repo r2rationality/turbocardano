@@ -3,9 +3,12 @@
  * Copyright (c) 2024-2026 R2 Rationality OÜ (info at r2rationality dot com)
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
+#include <array>
 #include <atomic>
 #include <deque>
 #include <future>
+#include <iterator>
+#include <mutex>
 #include <turbo/cardano/ledger/rules/fees/environment.hpp>
 #include <turbo/cardano/ledger/rules/deposits/change.hpp>
 #include <turbo/cardano/ledger/rules/ledger/transaction.hpp>
@@ -31,6 +34,7 @@
 #include <turbo/plutus/context.hpp>
 #include <turbo/plutus/costs-config.hpp>
 #include <turbo/plutus/program-cache.hpp>
+#include <turbo/txwit/preparation.hpp>
 #include <turbo/txwit/reference-inputs.hpp>
 #include <turbo/txwit/validator.hpp>
 
@@ -190,31 +194,19 @@ namespace turbo::txwit {
                 _processor.refresh();
             };
             std::ranges::sort(chunks, {}, &storage::chunk_info::offset);
-            std::vector<storage::chunk_cptr_list> batches;
-            for (const auto *chunk: chunks) {
-                if (chunk->end_offset() <= _cfg.replay_offset || (to && chunk->offset >= to->end_offset))
-                    continue;
-                if (batches.empty() || batches.back().size() == witness_work_policy_t::chunks_per_batch
-                        || _cr.make_slot(batches.back().front()->first_slot).epoch() != _cr.make_slot(chunk->first_slot).epoch()) {
-                    batches.emplace_back();
-                }
-                batches.back().emplace_back(chunk);
-            }
-            if (batches.empty()) {
+            std::erase_if(chunks, [&](const auto *chunk) {
+                return chunk->end_offset() <= _cfg.replay_offset || (to && chunk->offset >= to->end_offset);
+            });
+            if (chunks.empty()) {
                 prepare_ledger();
                 return;
             }
-            const auto batch_bytes = [&](const size_t i) {
-                size_t size = 0;
-                for (const auto *chunk: batches[i])
-                    size += chunk->data_size;
-                return size;
-            };
-            if (batches.size() == 1 && batch_bytes(0) <= witness_work_policy_t::direct_limit) {
+            if (chunks.size() == 1 && chunks.front()->data_size <= witness_work_policy_t::direct_limit
+                    && chunks.front()->blocks.size() < preparation_partitions) {
                 if (!_direct)
                     _direct = std::make_unique<batch_info>();
                 _direct->reset();
-                _prepare(batches.front(), 0, true, false, *_direct, checks);
+                _prepare_direct(*chunks.front(), *_direct, checks);
                 prepare_ledger();
                 _apply(*_direct);
                 return;
@@ -222,66 +214,62 @@ namespace turbo::txwit {
             _direct.reset();
             progress_guard pg { "txwit" };
             auto *tasks = _cfg.on_undo ? &_cr.validation_tasks() : nullptr;
-            struct pending_batch {
-                std::future<std::unique_ptr<batch_info>> value;
-                size_t bytes;
-            };
-            std::deque<pending_batch> pending;
+            std::vector<size_t> counts(chunks.size());
+            const auto epoch = [&](size_t i) { return _cr.make_slot(chunks[i]->first_slot).epoch(); };
+            for (size_t first = 0; first < chunks.size();) {
+                const auto current = epoch(first);
+                auto end = first + 1;
+                while (end < chunks.size() && epoch(end) == current)
+                    ++end;
+                plan_preparation(std::span{ chunks }.subspan(first, end - first), std::span{ counts }.subspan(first, end - first));
+                first = end;
+            }
+            std::deque<std::future<std::unique_ptr<batch_info>>> pending;
             scope_exit drain { [&] {
                 for (auto &entry: pending)
-                    if (entry.value.valid())
-                        entry.value.wait();
+                    if (entry.valid())
+                        entry.wait();
             }};
-            const auto preparation_limit = storage::chunk_work_policy_t::default_budget(_cr.sched().num_workers());
+            const auto workers = _cr.sched().num_workers();
+            const auto preparation_limit = storage::chunk_work_policy_t::default_budget(workers);
             size_t next = 0, pending_bytes = 0;
             const auto replenish = [&] {
-                while (next < batches.size() && pending.size() < _cr.sched().num_workers()) {
-                    const auto begin = std::max(batches[next].front()->offset, _cfg.replay_offset);
+                while (next < chunks.size() && pending.size() < workers) {
+                    const auto *chunk = chunks[next];
+                    const auto begin = std::max(chunk->offset, _cfg.replay_offset);
                     if (tasks && tasks->cancelled(begin)) [[unlikely]]
                         break;
-                    const auto bytes = batch_bytes(next);
-                    if (!pending.empty() && pending_bytes + bytes > preparation_limit) {
+                    if (!storage::chunk_work_policy_t::can_admit(pending_bytes, chunk->data_size, preparation_limit))
                         break;
-                    }
                     const auto bi = next++;
-                    auto task = std::make_shared<std::packaged_task<std::unique_ptr<batch_info>()>>([&, bi] {
-                        auto part = std::make_unique<batch_info>();
-                        const auto finalize = bi + 1 == batches.size()
-                            || _cr.make_slot(batches[bi + 1].front()->first_slot).epoch() != _cr.make_slot(batches[bi].front()->first_slot).epoch();
-                        _prepare(batches[bi], bi, finalize, true, *part, checks);
-                        return part;
+                    const auto finalize = next == chunks.size() || epoch(next) != epoch(bi);
+                    auto job = std::make_shared<preparation_job>(tasks, begin, bi);
+                    pending.emplace_back(job->result.get_future());
+                    pending_bytes += chunk->data_size;
+                    _schedule_preparation(job, [this, chunk, count=counts[bi], finalize, checks](const auto &work) {
+                        _prepare_chunk(work, *chunk, count, finalize, checks);
                     });
-                    pending.push_back({ task->get_future(), bytes });
-                    pending_bytes += bytes;
-                    // Feed the ledger updater (400) ahead of parsing (100-199).
-                    // Prefer earlier batches; cap before converting so even a
-                    // fragmented epoch or long standalone run stays in 200-399.
-                    const auto priority = 399 - static_cast<int64_t>(std::min<size_t>(bi, 199));
-                    if (_cr.sched().num_workers() == 1)
-                        (*task)();
-                    else if (tasks)
-                        tasks->submit(begin, "txwit-prepare", priority, [task] { (*task)(); });
-                    else
-                        _cr.sched().submit("txwit-prepare", priority, [task] { (*task)(); });
                 }
             };
-            // Fill the preparation window before epoch setup, within the worker and memory limits.
             replenish();
             prepare_ledger();
-            while (!pending.empty()) {
-                if (tasks)
-                    tasks->check(_st.end_offset());
-                auto part = pending.front().value.get();
+            for (size_t i = 0; !pending.empty(); ++i) {
+                if (tasks) {
+                    pending.front().wait();
+                    tasks->check(std::max(chunks[i]->offset, _cfg.replay_offset));
+                }
+                auto part = pending.front().get();
                 _apply(*part);
-                pending_bytes -= pending.front().bytes;
+                pending_bytes -= chunks[i]->data_size;
                 pending.pop_front();
                 part.reset();
-                progress::get().update_inform("txwit", next - pending.size(), batches.size());
+                progress::get().update_inform("txwit", i + 1, chunks.size());
                 replenish();
             }
-            if (tasks && next < batches.size())
-                tasks->check(_st.end_offset());
+            if (tasks && next < chunks.size())
+                tasks->check(std::max(chunks[next]->offset, _cfg.replay_offset));
         }
+
         void apply_transactions(const block_container &block, const uint32_t transaction_index_offset)
         {
             const auto epoch = _cr.make_slot(block->slot()).epoch();
@@ -299,11 +287,11 @@ namespace turbo::txwit {
             auto &part = *_direct;
             part.epoch = epoch;
             part.finalize_after_batch = false;
-            _cfg.pre_aggregate_data(part, block);
+            _cfg.pre_aggregate_data(part, part.partitions, block);
             for (const auto *tx: block->txs())
                 if (!tx->invalid() || block->era() == 7)
                     part.signatures.transactions.emplace_back(&block, tx);
-            _sort_updates(part);
+            _finish_single(part);
             _processor.refresh();
             _apply(part);
         }
@@ -315,16 +303,14 @@ namespace turbo::txwit {
             std::optional<uint32_t> max_tx_size {};
         };
 
-        struct timed_update_info_t {
-            index::timed_update::item update {};
+        struct event_source {
             tx_loc_t tx_loc {};
             bool has_tx_loc = false;
             bool apply = true;
+        };
 
-            bool operator<(const timed_update_info_t &o) const
-            {
-                return update < o.update;
-            }
+        struct timed_update_info_t: event_source {
+            timed_update_t update {};
         };
 
         struct input_ref {
@@ -374,12 +360,24 @@ namespace turbo::txwit {
                     self.native_scripts, self.byron_signers, self.plutus_idx);
             }
 
-            void remember(input_ref &input, const tx_out_data &out)
+            void prepare_frame(std::span<tx_out_data_list> groups, size_t plutus_base, size_t ref_base)
             {
-                if (out) {
-                    input.local = numeric_cast<uint32_t>(local_outputs.size());
-                    local_outputs.emplace_back(out);
-                }
+                if (plutus_idx)
+                    *plutus_idx = numeric_cast<uint32_t>(plutus_base + *plutus_idx);
+                if (era >= 7)
+                    ref_info_idx = numeric_cast<uint32_t>(ref_base + ref_info_idx);
+                const auto collect = [&](auto &refs) {
+                    for (auto &ref: refs) {
+                        if (!ref.local)
+                            continue;
+                        auto &outputs = groups[txo_map::partition_idx(ref.id) % groups.size()];
+                        local_outputs.emplace_back(std::move(outputs[*ref.local]));
+                        ref.local = numeric_cast<uint32_t>(local_outputs.size() - 1);
+                    }
+                };
+                collect(inputs);
+                collect(ref_inputs);
+                collect(collateral_inputs);
             }
 
             stored_txo_list take_inputs(const std::vector<input_ref> &refs)
@@ -480,7 +478,7 @@ namespace turbo::txwit {
         };
 
         struct batch_storage {
-            std::vector<uint8_vector> bytes {};
+            uint8_vector bytes {};
             std::vector<std::unique_ptr<block_container>> blocks {};
         };
 
@@ -491,34 +489,86 @@ namespace turbo::txwit {
 
         struct deferred_batch;
 
-        struct batch_info {
+        enum class utxo_action: uint8_t { produce, reference, collateral, read, spend, spend_collateral };
+
+        struct utxo_operation {
+            tx_loc_t tx;
+            uint32_t index;
+            utxo_action action;
+
+            bool collateral() const { return action == utxo_action::collateral || action == utxo_action::spend_collateral; }
+            bool spends() const { return action == utxo_action::spend || action == utxo_action::spend_collateral; }
+
+            std::vector<input_ref> &inputs(tx_context_t &ctx) const
+            {
+                if (collateral())
+                    return ctx.collateral_inputs;
+                return action == utxo_action::reference ? ctx.ref_inputs : ctx.inputs;
+            }
+        };
+
+        struct tx_partition {
+            std::vector<tx_context_t> txs;
+            uint8_vector compressed;
+            size_t plutus_base = 0, ref_base = 0;
+        };
+
+        struct preparation_data {
+            static constexpr size_t num_parts = txo_map::num_parts;
+            static_assert(num_parts == preparation_partitions);
+            size_t first_part, end_part;
+            std::vector<std::vector<utxo_operation>> operations;
+            size_t ref_base = 0;
+            stored_txo_list outputs;
+            signature_inputs signatures {};
+            std::vector<context::tx_view> plutus_txs {};
+            block_update_list block_updates {};
+            std::vector<timed_update_info_t> timed_updates {};
+            std::vector<ref_script_block_info_t> ref_script_blocks {};
+            std::vector<ref_script_tx_info_t> ref_script_txs {};
+            std::vector<ref_script_partition_t> ref_script_parts;
+            max_stats_t max_stats {};
+
+            explicit preparation_data(size_t first=0, size_t end=num_parts, size_t groups=1):
+                first_part{first}, end_part{end}, operations(groups) {}
+
+            void add_input(tx_context_t &tx, const tx_out_ref &id, utxo_action action)
+            {
+                utxo_operation op{ tx.tx_loc, 0, action };
+                auto &inputs = op.inputs(tx);
+                op.index = numeric_cast<uint32_t>(inputs.size());
+                operations[txo_map::partition_idx(id) % operations.size()].push_back(op);
+                inputs.emplace_back(id);
+            }
+
+            void add_output(const tx_out_ref &id, const tx_out_data &data)
+            {
+                operations[txo_map::partition_idx(id) % operations.size()].push_back({
+                    {}, numeric_cast<uint32_t>(outputs.size()), utxo_action::produce
+                });
+                outputs.emplace_back(id, data);
+            }
+        };
+
+        struct batch_info: preparation_data {
             struct invalid_deposit_view {
                 std::optional<tx_loc_t> tx {};
                 std::map<stake_ident, cardano::ledger::rules::amount_sum> stake {}, drep {};
                 std::map<pool_hash, bool> pools {};
             };
-            static constexpr size_t num_parts = 256;
+            batch_info() { ref_script_parts.resize(num_parts); }
 
             turbo::validator::validation_run *tasks = nullptr;
             uint64_t begin = 0;
             size_t epoch = 0;
             bool finalize_after_batch = false;
             batch_storage storage {};
-            signature_inputs signatures {};
-            std::vector<context::tx_view> plutus_txs {};
             std::shared_ptr<deferred_batch> deferred {};
-            // data to update the ledger state
-            block_update_list block_updates{};
-            std::vector<timed_update_info_t> timed_updates {};
             txo_map utxos {};
-            std::vector<ref_script_block_info_t> ref_script_blocks {};
-            std::vector<ref_script_tx_info_t> ref_script_txs {};
-            std::vector<ref_script_partition_t> ref_script_parts = std::vector<ref_script_partition_t>(num_parts);
-            // pre-aggregated data for processing
-            max_stats_t max_stats {};
-            std::vector<std::vector<tx_context_t>> txs = std::vector<std::vector<tx_context_t>>(num_parts);
-            // Independently compressed transaction partitions consumed in parallel by stage 2.
-            std::vector<uint8_vector> tx_frames = std::vector<uint8_vector>(num_parts);
+            timed_update_list events;
+            std::vector<event_source> event_sources;
+
+            std::array<tx_partition, num_parts> partitions;
             // Stage-2 scratch data computed while applying the batch.
             invalid_deposit_view invalid_deposits {};
             std::map<tx_loc_t, deposit_info_t> tx_deposits {};
@@ -531,29 +581,36 @@ namespace turbo::txwit {
 
             void wait_all(scheduler &sched, const std::string &group, const auto &schedule) const
             {
-                sched.wait_all(group, [&](const auto &, const auto &submit) {
+                const auto run = [&](const scheduler::submit_func_t &submit) {
                     schedule([&](auto action) {
                         if (tasks)
                             tasks->submit_part(submit, begin, group, 2000, std::move(action));
                         else
                             submit({ 2000, group, std::move(action) });
                     });
-                });
+                };
+                if (sched.num_workers() < 4) [[unlikely]]
+                    run([](scheduled_task task) { task.task(); });
+                else
+                    sched.wait_all(group, [&](const auto &, const auto &submit) { run(submit); });
                 check();
             }
 
             void reset()
             {
                 tasks = nullptr;
+                operations.front().clear();
+                outputs.clear();
                 block_updates.clear();
                 timed_updates.clear();
+                events.clear();
+                event_sources.clear();
                 for (size_t pi = 0; pi < num_parts; ++pi) {
                     utxos.partition(pi).clear();
                     ref_script_parts[pi].uses.clear();
                     ref_script_parts[pi].produced.clear();
                     ref_script_parts[pi].consumed.clear();
-                    txs[pi].clear();
-                    tx_frames[pi].clear();
+                    partitions[pi].txs.clear();
                 }
                 ref_script_blocks.clear();
                 ref_script_txs.clear();
@@ -568,6 +625,30 @@ namespace turbo::txwit {
                 storage.blocks.clear();
                 storage.bytes.clear();
                 deferred.reset();
+            }
+        };
+
+        struct preparation_job {
+            validator::validation_run *tasks;
+            uint64_t begin;
+            int64_t priority;
+            std::promise<std::unique_ptr<batch_info>> result;
+            std::unique_ptr<batch_info> part;
+            std::vector<size_t> offsets;
+            std::vector<preparation_data> ranges;
+            std::vector<tx_out_data_list> local_outputs;
+            std::atomic_size_t remaining = 0;
+            std::once_flag failed;
+            std::exception_ptr failure;
+
+            preparation_job(validator::validation_run *run, uint64_t offset, size_t index):
+                tasks{run}, begin{offset}, priority{399 - static_cast<int64_t>(std::min<size_t>(index, 199))} {}
+
+            ~preparation_job()
+            {
+                // A failed job must drain all captures before the caller can release its configuration.
+                if (failure)
+                    result.set_exception(failure);
             }
         };
 
@@ -752,7 +833,7 @@ namespace turbo::txwit {
                 part.signatures.transactions.clear();
                 part.signatures.raw_blocks.clear();
                 if (part.storage.blocks.empty() && part.plutus_txs.empty())
-                    part.storage.bytes.clear();
+                    uint8_vector{}.swap(part.storage.bytes);
             }
 
             static void _execute_plutus(const validation_config_t &cfg, context &ctx, bool expected_valid,
@@ -777,21 +858,19 @@ namespace turbo::txwit {
                 static const std::string task_id { "resolve-inputs" };
                 auto &sched = _cr.sched();
                 std::array<cardano::ledger::rules::amount_sum, batch_info::num_parts> fees{};
-                if (part.tx_frames.size() != batch_info::num_parts) [[unlikely]]
-                    throw error{
-                        "invalid number of transaction frames: {} (expected: {})",
-                        part.tx_frames.size(), batch_info::num_parts};
                 const auto programs = part.plutus_txs.size() > 1 ? std::make_shared<program_cache>() : nullptr;
                 reference_inputs refs;
                 part.wait_all(sched, task_id, [&](const auto &submit) {
                     for (size_t pi = 0; pi < batch_info::num_parts; ++pi) {
-                        if (part.tx_frames[pi].empty() && part.txs[pi].empty())
+                        auto &partition = part.partitions[pi];
+                        if (partition.compressed.empty() && partition.txs.empty())
                             continue;
                         submit([&, pi] {
                             cardano::ledger::rules::amount_sum collateral_fees {};
-                            auto decoded = part.tx_frames[pi].empty() ? std::vector<tx_context_t> {}
-                                : zpp::deserialize<std::vector<tx_context_t>>(zstd::decompress(part.tx_frames[pi]));
-                            auto &txs = part.tx_frames[pi].empty() ? part.txs[pi] : decoded;
+                            auto frame = std::move(partition.compressed);
+                            auto decoded = frame.empty() ? std::vector<tx_context_t> {}
+                                : zpp::deserialize<std::vector<tx_context_t>>(zstd::decompress(frame));
+                            auto &txs = frame.empty() ? partition.txs : decoded;
                             for (auto &tx_ctx: txs) {
                                 if (part.cancelled()) [[unlikely]]
                                     return;
@@ -830,7 +909,6 @@ namespace turbo::txwit {
         struct witness_work_policy_t {
             static constexpr size_t direct_limit = 1U << 20;
             static constexpr size_t cache_limit = 4U << 20;
-            static constexpr size_t chunks_per_batch = 1;
         };
         const chunk_registry &_cr;
         state &_st;
@@ -866,126 +944,351 @@ namespace turbo::txwit {
             return zstd::read(_cr.full_path(chunk.rel_path()));
         }
 
-        void _prepare(const storage::chunk_cptr_list &batch, const size_t batch_no,
-            const bool finalize_after_batch, const bool compress, batch_info &part, const validator::validation_group *checks) try
+        buffer _load_chunk(const storage::chunk_info &chunk, bool finalize, batch_info &part,
+            const validator::validation_group *checks)
         {
-            const auto &cr = _cr;
-            const auto &cfg = _cfg;
-            if (batch.empty()) [[unlikely]]
-                throw error{"batch {} is empty!", batch_no};
-            part.tasks = cfg.on_undo ? &cr.validation_tasks() : nullptr;
-            part.begin = std::max(batch.front()->offset, cfg.replay_offset);
             part.check();
-            part.epoch = cr.make_slot(batch.front()->first_slot).epoch();
-            part.finalize_after_batch = finalize_after_batch;
+            part.epoch = _cr.make_slot(chunk.first_slot).epoch();
+            if (_cr.make_slot(chunk.last_block.slot).epoch() != part.epoch) [[unlikely]]
+                throw error{"chunk at {} contains data from multiple epochs", chunk.offset};
+            part.finalize_after_batch = finalize;
             if (checks)
-                part.deferred = std::make_shared<deferred_batch>(part, cfg, *checks);
+                part.deferred = std::make_shared<deferred_batch>(part, _cfg, *checks);
             auto &storage = part.deferred ? part.deferred->storage : part.storage;
-            for (const auto *chunk_ptr: batch) {
-                const auto &chunk = *chunk_ptr;
-                const auto first_epoch = cr.make_slot(chunk.first_slot).epoch();
-                const auto last_epoch = cr.make_slot(chunk.last_block.slot).epoch();
-                if (first_epoch != part.epoch || last_epoch != part.epoch) [[unlikely]]
-                    throw error{"batch: {} contains data from multiple epochs: {}, {}, {}", batch_no, part.epoch, first_epoch, last_epoch};
+            storage.bytes = _read(chunk);
+            if (storage.bytes.size() != chunk.data_size) [[unlikely]]
+                throw error{"unexpected size of chunk at {}: {} instead of {}", chunk.offset, storage.bytes.size(), chunk.data_size};
+            return storage.bytes;
+        }
 
-                const auto &data = storage.bytes.emplace_back(_read(chunk));
-                cbor::zero2::decoder dec { data };
-                while (!dec.done()) {
-                    auto &block_tuple = dec.read();
-                    const auto offset = numeric_cast<uint64_t>(chunk.offset + block_tuple.data_begin() - data.data());
-                    part.check();
-                    if (offset < cfg.replay_offset || (cfg.to && offset >= cfg.to->end_offset)) {
-                        static_cast<void>(block_tuple.data_raw());
-                        continue;
-                    }
-                    const auto prepare = [&](const block_container &blk) {
-                        const bool signatures = (cfg.typ == witness_type::all || cfg.typ == witness_type::vkey)
-                            && (!cfg.intersection || offset >= cfg.intersection->end_offset) && !blk->txs().empty();
-                        if (signatures && compress) {
-                            if (checks) {
-                                part.deferred->submit("validate-signatures-async",
-                                    [owner=part.deferred, &chain=cr.config(), offset, raw=blk.raw()] {
-                                        stage2_processor::check_block_signatures(owner->cfg, chain, offset, raw);
-                                    });
-                            } else {
-                                part.signatures.raw_blocks.emplace_back(offset, blk.raw());
-                            }
-                        }
-                        if (blk->era() > 0)
-                            cfg.pre_aggregate_data(part, blk);
-                        else
-                            part.block_updates.emplace_back(blk->slot(), blk->issuer_hash(), 0, 0, blk.end_offset(), uint8_t{ 0 });
-                        if (signatures && !compress) {
-                            for (const auto *tx: blk->txs()) {
-                                if (tx->invalid() && blk->era() != 7)
-                                    continue;
-                                if (checks) {
-                                    part.deferred->submit("validate-signatures-async",
-                                        [owner=part.deferred, block=&blk, tx] { owner->cfg.witnesses_ok_stage1(*block, *tx); });
-                                } else {
-                                    part.signatures.transactions.emplace_back(&blk, tx);
-                                }
-                            }
-                        }
-                    };
-                    if (compress) {
-                        const block_container blk { offset, block_tuple, cr.config() };
-                        prepare(blk);
-                    } else {
-                        auto &blk = storage.blocks.emplace_back(std::make_unique<block_container>(offset, block_tuple, cr.config()));
-                        prepare(*blk);
-                    }
-                }
-            }
-            _sort_updates(part);
-            if (compress) {
-                for (size_t pi = 0; pi < batch_info::num_parts; ++pi) {
-                    if (part.txs[pi].empty())
-                        continue;
-                    part.check();
-                    part.tx_frames[pi] = zstd::compress(zpp::serialize(part.txs[pi]), tx_frame_zstd_level);
-                    std::vector<tx_context_t> {}.swap(part.txs[pi]);
-                }
-                if (!checks && part.signatures.raw_blocks.empty() && part.plutus_txs.empty())
-                    part.storage.bytes.clear();
-            }
+        void _prepare_direct(const storage::chunk_info &chunk, batch_info &part, const validator::validation_group *checks) try
+        {
+            part.tasks = _cfg.on_undo ? &_cr.validation_tasks() : nullptr;
+            part.begin = std::max(chunk.offset, _cfg.replay_offset);
+            const auto data = _load_chunk(chunk, true, part, checks);
+            _prepare_blocks(part, part, chunk.offset, data, false);
+            _finish_single(part);
         } catch (...) {
             part.fail();
             throw;
         }
 
-        static void _sort_updates(batch_info &part)
+        void _schedule_preparation(const std::shared_ptr<preparation_job> &job, auto action)
         {
-            std::sort(part.block_updates.begin(), part.block_updates.end());
-            std::sort(part.timed_updates.begin(), part.timed_updates.end());
-            for (auto &ref_part: part.ref_script_parts) {
-                std::sort(ref_part.produced.begin(), ref_part.produced.end());
-                std::sort(ref_part.consumed.begin(), ref_part.consumed.end());
-            }
+            auto task = [job, action=std::move(action)] {
+                try {
+                    if (job->tasks)
+                        job->tasks->check(job->begin);
+                    action(job);
+                } catch (...) {
+                    std::call_once(job->failed, [&] {
+                        job->failure = std::current_exception();
+                        if (job->tasks)
+                            job->tasks->fail(job->begin, job->failure);
+                    });
+                }
+            };
+            if (_cr.sched().num_workers() == 1)
+                task();
+            else if (auto *tasks = job->tasks)
+                tasks->submit(job->begin, "txwit-prepare", job->priority, std::move(task));
+            else
+                _cr.sched().submit("txwit-prepare", job->priority, std::move(task));
         }
 
-        static void _del_utxo(batch_info &part, const txo_map::iterator it, bool created)
+        // Keep one task on the current worker. Only the last finisher starts the next phase.
+        void _parallel_prepare(const std::shared_ptr<preparation_job> &job, size_t count, auto action, auto finish)
         {
-            // If a txo is created and consumed within the same chunk, no need to report it further.
-            if (!created) {
-                if (it->second) [[likely]] {
-                    part.utxos.erase(it);
+            job->remaining = count;
+            const auto run = [action, finish](const auto &work, size_t i) {
+                action(work, i);
+                if (work->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                    finish(work);
+            };
+            for (size_t i = 1; i < count; ++i)
+                _schedule_preparation(job, [run, i](const auto &work) { run(work, i); });
+            run(job, 0);
+        }
+
+        void _prepare_chunk(const std::shared_ptr<preparation_job> &job, const storage::chunk_info &chunk,
+                size_t count, bool finalize, const validator::validation_group *checks)
+        {
+            job->part = std::make_unique<batch_info>();
+            auto &part = *job->part;
+            part.tasks = job->tasks;
+            part.begin = job->begin;
+            const auto data = _load_chunk(chunk, finalize, part, checks);
+            if (count > 1)
+                job->offsets = preparation_offsets(chunk, count);
+            const auto groups = std::min(count, _cr.sched().num_workers());
+            if (groups == 1) {
+                _prepare_blocks(part, part, chunk.offset, data, true);
+                _finish_single(part);
+                _encode_frames(job, 1);
+                return;
+            }
+
+            // Coalesce adjacent partitions on small pools. Each task owns disjoint transaction frames.
+            const auto tasks = std::min(count, groups * 4);
+            job->ranges.reserve(tasks);
+            for (size_t i = 0; i < tasks; ++i)
+                job->ranges.emplace_back(i * batch_info::num_parts / tasks, (i + 1) * batch_info::num_parts / tasks, groups);
+            _parallel_prepare(job, tasks, [this, data, base=chunk.offset, count, tasks](const auto &work, size_t i) {
+                const auto offset = work->offsets[i * count / tasks];
+                const auto end = work->offsets[(i + 1) * count / tasks];
+                _prepare_blocks(*work->part, work->ranges[i], base + offset, data.subbuf(offset, end - offset), true);
+            }, [this, groups](const auto &work) { _finish_preparation(work, groups); });
+        }
+
+        void _prepare_blocks(batch_info &batch, preparation_data &part, uint64_t begin, buffer data, bool compress) const
+        {
+            const auto &cr = _cr;
+            const auto &cfg = _cfg;
+            const auto partitions = std::span{ batch.partitions }.subspan(part.first_part, part.end_part - part.first_part);
+            auto &storage = batch.deferred ? batch.deferred->storage : batch.storage;
+            cbor::zero2::decoder dec { data };
+            while (!dec.done()) {
+                auto &block_tuple = dec.read();
+                const auto offset = begin + numeric_cast<uint64_t>(block_tuple.data_begin() - data.data());
+                batch.check();
+                if (offset < cfg.replay_offset || (cfg.to && offset >= cfg.to->end_offset)) {
+                    static_cast<void>(block_tuple.data_raw());
+                    continue;
+                }
+                const auto prepare = [&](const block_container &blk) {
+                    const bool signatures = (cfg.typ == witness_type::all || cfg.typ == witness_type::vkey)
+                        && (!cfg.intersection || offset >= cfg.intersection->end_offset) && !blk->txs().empty();
+                    if (signatures && compress) {
+                        if (batch.deferred) {
+                            batch.deferred->submit("validate-signatures-async",
+                                [owner=batch.deferred, &chain=cr.config(), offset, raw=blk.raw()] {
+                                    stage2_processor::check_block_signatures(owner->cfg, chain, offset, raw);
+                                });
+                        } else {
+                            part.signatures.raw_blocks.emplace_back(offset, blk.raw());
+                        }
+                    }
+                    if (blk->era() > 0)
+                        cfg.pre_aggregate_data(part, partitions, blk);
+                    else
+                        part.block_updates.emplace_back(blk->slot(), blk->issuer_hash(), 0, 0, blk.end_offset(), uint8_t{ 0 });
+                    if (signatures && !compress) {
+                        for (const auto *tx: blk->txs()) {
+                            if (tx->invalid() && blk->era() != 7)
+                                continue;
+                            if (batch.deferred) {
+                                batch.deferred->submit("validate-signatures-async",
+                                    [owner=batch.deferred, block=&blk, tx] { owner->cfg.witnesses_ok_stage1(*block, *tx); });
+                            } else {
+                                part.signatures.transactions.emplace_back(&blk, tx);
+                            }
+                        }
+                    }
+                };
+                if (compress) {
+                    const block_container blk { offset, block_tuple, cr.config() };
+                    prepare(blk);
                 } else {
-                    throw error{"found a non-unique TXO in the same chunk {}", it->first};
+                    auto &blk = storage.blocks.emplace_back(std::make_unique<block_container>(offset, block_tuple, cr.config()));
+                    prepare(*blk);
                 }
             }
         }
 
-        static void _del_utxo(batch_info &part, const tx_out_ref &txo_id)
+        // Each hash partition has one writer. Replaying ranges in order preserves both
+        // earlier outputs and the point at which a spend makes them unavailable.
+        static void _resolve_local_inputs(batch_info &batch, preparation_data &range, size_t group,
+                tx_out_data_list *group_outputs=nullptr)
         {
-            auto [it, created] = part.utxos.try_emplace(txo_id);
-            _del_utxo(part, it, created);
+            for (const auto &op: range.operations[group]) {
+                if (op.action == utxo_action::produce) {
+                    auto &out = range.outputs[op.index];
+                    auto &utxos = batch.utxos.partition(txo_map::partition_idx(out.id));
+                    if (!utxos.try_emplace(out.id, std::move(out.data)).second) [[unlikely]]
+                        throw error{"found a non-unique TXO in the same chunk {}", out.id};
+                    continue;
+                }
+                auto &tx = batch.partitions[op.tx.part_idx()].txs[op.tx.tx_idx()];
+                auto &input = op.inputs(tx)[op.index];
+                auto &utxos = batch.utxos.partition(txo_map::partition_idx(input.id));
+                auto it = utxos.end();
+                if (op.spends()) {
+                    const auto [pos, created] = utxos.try_emplace(input.id);
+                    if (created)
+                        continue;
+                    it = pos;
+                } else {
+                    it = utxos.find(input.id);
+                    if (it == utxos.end())
+                        continue;
+                }
+                if (!it->second) [[unlikely]] {
+                    if (op.collateral())
+                        throw error("collateral refers to an already consumed output");
+                    if (op.spends())
+                        throw error{"found a non-unique TXO in the same chunk {}", input.id};
+                    continue;
+                }
+                auto &local = group_outputs ? *group_outputs : tx.local_outputs;
+                input.local = numeric_cast<uint32_t>(local.size());
+                if (op.spends()) {
+                    local.emplace_back(std::move(it->second));
+                    utxos.erase(it);
+                } else {
+                    local.emplace_back(it->second);
+                }
+            }
         }
 
-        static void _add_utxo(txo_map &idx, const tx_base &tx, const tx_output &txo, const size_t txo_idx)
+        static void _append(auto &dst, auto &src)
         {
-            if (const auto [it, created] = idx.try_emplace(tx_out_ref { tx.hash(), txo_idx }, txo); !created) [[unlikely]]
-                throw error{"found a non-unique TXO {}#{}", tx.hash(), txo_idx};
+            if (src.empty())
+                return;
+            if (!dst.capacity()) {
+                dst = std::move(src);
+            } else {
+                auto items = std::move(src);
+                dst.insert(dst.end(), std::make_move_iterator(items.begin()), std::make_move_iterator(items.end()));
+            }
+        }
+
+        static void _merge_range(batch_info &batch, preparation_data &range)
+        {
+            range.ref_base = batch.ref_script_txs.size();
+            for (size_t pi = range.first_part; pi < range.end_part; ++pi) {
+                batch.partitions[pi].plutus_base = batch.plutus_txs.size();
+                batch.partitions[pi].ref_base = range.ref_base;
+            }
+            for (auto &block: range.ref_script_blocks)
+                block.first_tx_idx = numeric_cast<uint32_t>(range.ref_base + block.first_tx_idx);
+            _append(batch.ref_script_blocks, range.ref_script_blocks);
+            _append(batch.ref_script_txs, range.ref_script_txs);
+            _append(batch.signatures.raw_blocks, range.signatures.raw_blocks);
+            _append(batch.plutus_txs, range.plutus_txs);
+            _append(batch.block_updates, range.block_updates);
+            auto &max = batch.max_stats;
+            max.max_block_body_size = std::max(max.max_block_body_size, range.max_stats.max_block_body_size);
+            max.max_block_header_size = std::max(max.max_block_header_size, range.max_stats.max_block_header_size);
+            max.max_tx_size = std::max(max.max_tx_size, range.max_stats.max_tx_size);
+        }
+
+        static void _join_references(batch_info &batch, preparation_data &range, size_t group, size_t groups)
+        {
+            for (size_t pi = group; pi < range.ref_script_parts.size(); pi += groups) {
+                auto &src = range.ref_script_parts[pi];
+                auto &dst = batch.ref_script_parts[pi];
+                for (auto &use: src.uses)
+                    use.tx_info_idx = numeric_cast<uint32_t>(range.ref_base + use.tx_info_idx);
+                _append(dst.uses, src.uses);
+                _append(dst.produced, src.produced);
+                _append(dst.consumed, src.consumed);
+            }
+        }
+
+        void _finish_preparation(const std::shared_ptr<preparation_job> &job, size_t groups)
+        {
+            auto &part = *job->part;
+            const auto reserve = [&](auto field) {
+                size_t size = 0;
+                for (const auto &range: job->ranges)
+                    size += (range.*field).size();
+                (part.*field).reserve(size);
+            };
+            reserve(&preparation_data::block_updates);
+            reserve(&preparation_data::plutus_txs);
+            reserve(&preparation_data::ref_script_blocks);
+            reserve(&preparation_data::ref_script_txs);
+            for (auto &range: job->ranges) {
+                part.check();
+                _merge_range(part, range);
+            }
+            job->local_outputs.resize(groups);
+            _parallel_prepare(job, groups, [this, groups](const auto &work, size_t group) {
+                auto &batch = *work->part;
+                if (group == 0)
+                    _prepare_updates(batch, work->ranges);
+                tx_out_data_list local;
+                for (auto &range: work->ranges) {
+                    _resolve_local_inputs(batch, range, group, &local);
+                    std::vector<utxo_operation>{}.swap(range.operations[group]);
+                    _join_references(batch, range, group, groups);
+                }
+                work->local_outputs[group] = std::move(local);
+                _sort_references(batch, group, groups);
+            }, [this, groups](const auto &work) {
+                work->ranges.clear();
+                _encode_frames(work, groups);
+            });
+        }
+
+        void _encode_frames(const std::shared_ptr<preparation_job> &job, size_t groups)
+        {
+            auto &part = *job->part;
+            if (part.signatures.raw_blocks.empty() && part.plutus_txs.empty())
+                uint8_vector{}.swap(part.storage.bytes);
+            if (groups == 1) {
+                stored_txo_list{}.swap(part.outputs);
+                part.operations.clear();
+                std::vector<timed_update_info_t>{}.swap(part.timed_updates);
+            }
+            _parallel_prepare(job, groups, [groups](const auto &work, size_t group) {
+                auto &batch = *work->part;
+                const auto end = (group + 1) * batch_info::num_parts / groups;
+                for (size_t pi = group * batch_info::num_parts / groups; pi < end; ++pi) {
+                    auto &partition = batch.partitions[pi];
+                    if (partition.txs.empty())
+                        continue;
+                    batch.check();
+                    if (groups > 1)
+                        for (auto &tx: partition.txs)
+                            tx.prepare_frame(work->local_outputs, partition.plutus_base, partition.ref_base);
+                    partition.compressed = zstd::compress(zpp::serialize(partition.txs), tx_frame_zstd_level);
+                    std::vector<tx_context_t>{}.swap(partition.txs);
+                }
+            }, [](const auto &work) {
+                work->result.set_value(std::move(work->part));
+            });
+        }
+
+        void _finish_single(batch_info &part) const
+        {
+            preparation_data &range = part;
+            _resolve_local_inputs(part, range, 0);
+            _prepare_updates(part, { &range, 1 });
+            _sort_references(part, 0, 1);
+        }
+
+        void _prepare_updates(batch_info &part, std::span<preparation_data> ranges) const
+        {
+            if (!std::is_sorted(part.block_updates.begin(), part.block_updates.end()))
+                std::sort(part.block_updates.begin(), part.block_updates.end());
+            size_t count = 0;
+            for (const auto &range: ranges)
+                count += range.timed_updates.size();
+            std::vector<timed_update_info_t *> order;
+            order.reserve(count);
+            for (auto &range: ranges)
+                for (auto &item: range.timed_updates)
+                    order.push_back(&item);
+            const auto earlier = [](const auto *a, const auto *b) { return a->update < b->update; };
+            if (!std::is_sorted(order.begin(), order.end(), earlier))
+                std::sort(order.begin(), order.end(), earlier);
+            part.events.reserve(count);
+            part.event_sources.reserve(count);
+            for (auto *item: order) {
+                auto &event = part.events.emplace_back(std::move(item->update));
+                event.loc.tx_idx = numeric_cast<uint32_t>(uint64_t{ event.loc.tx_idx } + _cfg.transaction_index_offset);
+                part.event_sources.push_back(*item);
+            }
+        }
+
+        static void _sort_references(batch_info &part, size_t group, size_t groups)
+        {
+            for (size_t pi = group; pi < part.ref_script_parts.size(); pi += groups) {
+                auto &refs = part.ref_script_parts[pi];
+                std::sort(refs.produced.begin(), refs.produced.end());
+                std::sort(refs.consumed.begin(), refs.consumed.end());
+            }
         }
 
     };

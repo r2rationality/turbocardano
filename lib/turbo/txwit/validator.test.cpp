@@ -13,6 +13,7 @@
 #include <turbo/index/timed-update.hpp>
 #include <turbo/storage/test.hpp>
 #include <turbo/sync/mocks.hpp>
+#include <turbo/txwit/preparation.hpp>
 #include <turbo/txwit/reference-inputs.hpp>
 #include <turbo/validator-undo.hpp>
 #include "validator.hpp"
@@ -23,6 +24,41 @@ namespace {
 }
 
 suite txwit_validator_suite = [] {
+    "preparation partitions follow indexed block bytes across an epoch"_test = [] {
+        const auto make_chunk = [](uint64_t offset, uint8_t era, size_t count, uint32_t size) {
+            storage::chunk_info chunk{ .offset=offset };
+            for (size_t i = 0; i < count; ++i) {
+                chunk.blocks.push_back({ .offset=chunk.end_offset(), .size=size, .era=era });
+                chunk.data_size += size;
+            }
+            return chunk;
+        };
+        auto byron = make_chunk(1000, 1, 512, 16);
+        byron.blocks.front().era = 0;
+        std::array<size_t, 1> single{};
+        txwit::plan_preparation(storage::chunk_cptr_list{ &byron }, single);
+        expect_equal(single.front(), 256U);
+        const auto cuts = txwit::preparation_offsets(byron, single.front());
+        expect_equal(cuts.size(), 257U);
+        for (size_t i = 0; i < cuts.size(); ++i)
+            expect_equal(cuts[i], i * 32);
+
+        auto first = make_chunk(byron.end_offset(), 2, 512, 16);
+        auto second = make_chunk(first.end_offset(), 7, 512, 48);
+        std::array<size_t, 2> counts{};
+        txwit::plan_preparation(storage::chunk_cptr_list{ &first, &second }, counts);
+        expect_equal(counts[0], 64U);
+        expect_equal(counts[1], 192U);
+        auto skewed = make_chunk(123, 6, 4, 10);
+        skewed.blocks.back().size = 30;
+        skewed.data_size += 20;
+        expect(txwit::preparation_offsets(skewed, 2) == std::vector<size_t>{ 0, 30, 60 });
+        txwit::plan_preparation(storage::chunk_cptr_list{ &skewed }, single);
+        expect_equal(single.front(), 4U);
+        ++skewed.blocks[1].offset;
+        expect(throws([&] { (void)txwit::preparation_offsets(skewed, 4); }));
+    };
+
     "Plutus reference snapshots are shared within a batch and survive ledger changes"_test = [] {
         using namespace cardano;
         const tx_out_ref id{ {}, 1 };
@@ -368,7 +404,12 @@ suite txwit_validator_suite = [] {
             uint8_vector address{ 0x61 };
             address << crypto::blake2b::digest<key_hash>(vk);
             enum class failure { none, signature, plutus, compressed_plutus };
-            for (const auto fail: { failure::none, failure::signature, failure::plutus, failure::compressed_plutus }) {
+            struct test_case { failure fail; size_t first_chunk_blocks = 1; size_t workers = 4; };
+            constexpr test_case cases[] = {
+                { failure::none }, { failure::none, 3, 1 }, { failure::none, 3, 2 }, { failure::none, 3 },
+                { failure::signature }, { failure::plutus }, { failure::compressed_plutus }, { failure::compressed_plutus, 3 }
+            };
+            for (const auto &[fail, first_chunk_blocks, workers]: cases) {
                 const bool script = fail == failure::plutus || fail == failure::compressed_plutus;
                 block_producer block{ sk, seed, vrf03_create_sk_from_seed(seed) };
                 block.prev_hash = cfg.byron_genesis_hash;
@@ -396,26 +437,31 @@ suite txwit_validator_suite = [] {
                 }
                 const file::tmp_directory dir{ "late-witness" };
                 storage::chunk_fixture_t fixture{ dir.path(), cfg };
-                fixture.add(0, first);
                 const parsed_block parsed{ first, cfg };
                 block.prev_hash = parsed.blk->hash();
                 tx_out_ref output{ parsed.blk->txs().front()->hash(), 0 };
                 size_t end = first.size();
-                const auto count = fail == failure::signature ? validator::undo_history_t::max_inflight_epochs : 2U;
+                const auto count = fail == failure::signature ? validator::undo_history_t::max_inflight_epochs : first_chunk_blocks + 1;
+                uint8_vector chunk_bytes = first;
                 for (size_t i = 1; i < count; ++i) {
-                    block.slot = fail == failure::signature ? i * cfg.shelley_epoch_length : 2;
+                    if (i >= first_chunk_blocks) {
+                        fixture.add(end - chunk_bytes.size(), chunk_bytes);
+                        chunk_bytes.clear();
+                    }
+                    block.slot = fail == failure::signature ? i * cfg.shelley_epoch_length : 2 * i;
                     block.height = i;
                     block.txs.clear();
                     block.txs.push_back({ { { output.hash, 0, sk, vk } }, { { address, 100 } } });
                     const auto bytes = block.cbor();
-                    fixture.add(end, bytes);
+                    chunk_bytes << bytes;
                     end += bytes.size();
                     const parsed_block next{ bytes, cfg };
                     block.prev_hash = next.blk->hash();
                     output.hash = next.blk->txs().front()->hash();
                 }
+                fixture.add(end - chunk_bytes.size(), chunk_bytes);
                 fixture.save();
-                scheduler sched{ 4 };
+                scheduler sched{ workers };
                 const chunk_registry source{ dir.path(), chunk_registry_settings_t {
                     .mode=chunk_registry::mode::store, .ccfg=cfg, .sched=sched
                 } };
@@ -451,6 +497,14 @@ suite txwit_validator_suite = [] {
                 storage::chunk_cptr_list chunks;
                 for (const auto &[offset, chunk]: source.chunks())
                     chunks.push_back(&chunk);
+                if (first_chunk_blocks > 1 && fail == failure::none) {
+                    auto malformed = *chunks.front();
+                    ++malformed.blocks.at(1).offset;
+                    txwit::processor invalid{ source, st };
+                    expect(throws([&] { invalid.apply({ &malformed, chunks.back() }); }));
+                    expect_equal(st.end_offset(), 0U);
+                    expect(st.utxos().contains(original));
+                }
                 if (fail == failure::plutus) {
                     for (const auto *chunk: chunks)
                         proc.apply_incremental({ chunk }, checks, {});
@@ -463,6 +517,8 @@ suite txwit_validator_suite = [] {
                 checks.seal([&] { published = true; });
                 expect_equal(st.end_offset(), segment.end);
                 expect(st.utxos().contains(output));
+                if (first_chunk_blocks > 1)
+                    expect_equal(segment.records.size(), 2U);
                 if (fail == failure::signature)
                     expect_equal(st.epoch(), count - 1);
                 if (fail != failure::none) {
@@ -569,6 +625,17 @@ suite txwit_validator_suite = [] {
             expect_equal(setup_calls, 2);
             expect_equal(proc.end_offset(), target->end_offset);
             expect_equal(st.end_offset(), target->end_offset);
+
+            storage::chunk_list unsplit;
+            for (const auto *chunk: chunks)
+                unsplit.emplace_back(chunk->without_blocks());
+            chunks.clear();
+            for (const auto &chunk: unsplit)
+                chunks.emplace_back(&chunk);
+            cardano::ledger::state baseline{ cr.config(), cr.sched() };
+            txwit::processor serial{ cr, baseline };
+            serial.apply(chunks, {}, target, txwit::witness_type::all, [&] { baseline.start_epoch(0); });
+            expect(st == baseline);
         };
     };
 };

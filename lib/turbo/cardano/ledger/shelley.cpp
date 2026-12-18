@@ -492,9 +492,9 @@ namespace turbo::cardano::ledger::shelley {
     {
         std::atomic_uint64_t total_balance = 0;
         static const std::string task_group { "validator::state::utxo_balance" };
-        _sched.wait_all(task_group, [&](const auto &todo, const auto &submit_f) {
+        _run_partitions(task_group, [&](const auto &submit_f) {
             for (size_t pi = 0; pi < _utxo.num_parts; ++pi) {
-                submit_f({ 1000, task_group, [&, pi, todo] {
+                submit_f({ 1000, task_group, [&, pi] {
                     uint64_t part_balance = 0;
                     const auto &part = _utxo.partition(pi);
                     for (const auto &[txo_id, txo_data]: part) {

@@ -30,8 +30,8 @@
         std::array<pool_delta_map, num_account_parts> pool_deltas_by_account_part {};
         {
             turbo::timer t { fmt::format("validator epoch {} apply utxo partitions batches: {}", _epoch, utxo_updates.size()), logger::level::trace };
-            _sched.wait_all(utxo_task_group,
-                [&](const auto &, const auto &submit_f) {
+            _run_partitions(utxo_task_group,
+                [&](const auto &submit_f) {
                     for (const auto part_idx: active_parts) {
                         submit_f({ 1000, utxo_task_group, [this, part_idx, &utxo_updates, &stake_deltas_by_source,
                                 &pointer_deltas_by_source] {
@@ -74,6 +74,9 @@
                             } else {
                                 undo_capture_t::merge(utxo_updates, part_idx, apply);
                             }
+                            for (auto &batch: utxo_updates)
+                                if (!batch.partition(part_idx).empty())
+                                    batch.clear_partition(part_idx);
                             auto &partitioned_deltas = stake_deltas_by_source[part_idx];
                             for (const auto &[stake_id, delta]: deltas)
                                 ++partitioned_deltas.offsets[account_map::partition_idx(stake_id) + 1];
@@ -90,11 +93,10 @@
                     }
                 });
         }
-        {
-            turbo::timer t { fmt::format("validator epoch {} apply stake delta partitions and destroy utxo update maps", _epoch),
-                logger::level::trace };
-            _sched.wait_all(stake_task_group,
-                [&](const auto &, const auto &submit_f) {
+        if (std::ranges::any_of(active_parts, [&](size_t i) { return !stake_deltas_by_source[i].values.empty(); })) {
+            turbo::timer t { fmt::format("validator epoch {} apply stake delta partitions", _epoch), logger::level::trace };
+            _run_partitions(stake_task_group,
+                [&](const auto &submit_f) {
                     for (size_t part_idx = 0; part_idx < num_account_parts; ++part_idx) {
                         size_t num_partial_deltas = 0;
                         for (const auto source: active_parts)
@@ -141,15 +143,6 @@
                                     }
                                 }
                             }
-                        }});
-                    }
-                    // The preceding UTXO-partition barrier is the last reader of these maps.
-                    // Retire them alongside the stake-delta tasks so both operations share one wait cycle.
-                    for (size_t batch_idx = 0; batch_idx < utxo_updates.size(); ++batch_idx) {
-                        submit_f({ 1000, stake_task_group, [batch_idx, &utxo_updates] {
-                            for (size_t pi = 0; pi < txo_map::num_parts; ++pi)
-                                if (!utxo_updates[batch_idx].partition(pi).empty())
-                                    utxo_updates[batch_idx].clear_partition(pi);
                         }});
                     }
                 });
