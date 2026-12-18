@@ -110,10 +110,15 @@ suite plutus_machine_suite = [] {
                         expect_equal(fuse_head && mode == term_mode::optimized, fused, text);
                         machine exact { alloc, typ, reference.cost, 11, source.version() };
                         expect(exact.evaluate(expr) == reference) << text;
+                        const auto validate = [&](const cardano::ex_units &budget) {
+                            return machine::evaluate_no_res(alloc, costs::defaults(), typ, budget, 11, source.version(), expr);
+                        };
+                        expect(validate(reference.cost) == reference.cost) << text;
                         const auto [mem, steps] = reference.cost;
                         for (const auto budget: { cardano::ex_units { mem, steps - 1 }, cardano::ex_units { mem - 1, steps } }) {
                             machine insufficient { alloc, typ, budget, 11, source.version() };
                             expect(throws<budget_exceeded>([&] { insufficient.evaluate(expr); })) << text << budget.mem << budget.steps;
+                            expect(throws<budget_exceeded>([&] { validate(budget); })) << text << budget.mem << budget.steps;
                         }
                     }
                 }

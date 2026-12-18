@@ -104,7 +104,7 @@ namespace turbo::validator {
 
     struct undo_history_t {
         // Admission precedes both witness submission and the first undo record for an epoch.
-        static constexpr size_t max_inflight_epochs = 5;
+        static constexpr size_t max_inflight_epochs = 2;
         std::deque<undo_segment_t> segments{};
         size_t num_blocks = 0;
         uint64_t pruned_through = 0;

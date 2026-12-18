@@ -36,6 +36,8 @@ namespace turbo::plutus {
         ~machine();
         result evaluate(const term &expr);
         cardano::ex_units evaluate_no_res(const term &expr);
+        static cardano::ex_units evaluate_no_res(allocator &, const costs::runtime_models &, cardano::script_type,
+            const optional_budget &, uint64_t protocol_major, const version &, const term &);
     private:
         struct impl;
         std::unique_ptr<impl> _impl;

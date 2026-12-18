@@ -4,31 +4,82 @@
 #include <turbo/common/scheduler.hpp>
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <exception>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <stop_token>
+#include <vector>
 
 namespace turbo::validator {
-    // Higher priorities run first. Earlier byte offsets also order batches within an epoch.
-    constexpr uint64_t priority_span = uint64_t{ 1 } << 62;
-
-    constexpr int64_t witness_priority(uint64_t begin)
+    // Both kinds of deferred checks follow chain order, including within the same epoch.
+    constexpr int64_t validation_priority(uint64_t begin)
     {
-        return -static_cast<int64_t>(std::min(begin, priority_span - 1));
-    }
-
-    constexpr int64_t vrf_priority(uint64_t epoch)
-    {
-        return -static_cast<int64_t>(priority_span + std::min(epoch, priority_span - 1));
+        return -1 - static_cast<int64_t>(std::min<uint64_t>(begin, std::numeric_limits<int64_t>::max()));
     }
 
     struct validation_run {
-        explicit validation_run(scheduler &sched): _sched{ sched } {}
+        static constexpr size_t parse_window(size_t workers)
+        {
+            return std::max<size_t>(50, workers + workers / 2);
+        }
+
+        explicit validation_run(scheduler &sched):
+            _sched{ sched }, _parse_ends(parse_window(sched.num_workers())) {}
 
         uint64_t limit() const { return _limit.load(std::memory_order_acquire); }
         bool failed() const { return limit() != no_failure; }
         bool cancelled(uint64_t begin) const { return begin >= limit(); }
+
+        size_t max_parse_chunks() const { return _parse_ends.size(); }
+
+        // The ledger owns a chunk as soon as it takes the work, including any pending checks.
+        [[nodiscard]] bool admit_parse(uint64_t end, std::stop_token stop = {})
+        {
+            if (_sched.num_workers() == 1) [[unlikely]]
+                _sched.process(true);
+            std::unique_lock lock{ _mutex };
+            _progress.wait(lock, stop, [&] { return _taken >= _parse_ends[_next_parse] || _parse_done || failed(); });
+            if (stop.stop_requested() || _parse_done || failed())
+                return false;
+            _parse_ends[_next_parse] = end;
+            if (++_next_parse == max_parse_chunks())
+                _next_parse = 0;
+            return true;
+        }
+
+        void continue_open_epoch(uint64_t begin, uint64_t end)
+        {
+            {
+                std::lock_guard lock{ _mutex };
+                const auto last = (_next_parse ? _next_parse : max_parse_chunks()) - 1;
+                auto &oldest = _parse_ends[_next_parse];
+                if (oldest <= begin || _parse_ends[last] != end)
+                    return;
+                // One fragmented epoch fills the entire window. Read one more chunk to find its end.
+                oldest = 0;
+            }
+            _progress.notify_one();
+        }
+
+        void finish_parsing()
+        {
+            {
+                std::lock_guard lock{ _mutex };
+                _parse_done = true;
+            }
+            _progress.notify_one();
+        }
+
+        void taken_through(uint64_t end)
+        {
+            {
+                std::lock_guard lock{ _mutex };
+                _taken = end;
+            }
+            _progress.notify_one();
+        }
 
         std::exception_ptr failure() const
         {
@@ -80,6 +131,7 @@ namespace turbo::validator {
                 _failure = std::move(cause);
                 _limit.store(begin, std::memory_order_release);
             }
+            _progress.notify_one();
             _sched.cancel([&](const auto &, const auto &param) {
                 const auto *range = param ? std::any_cast<task_range>(&*param) : nullptr;
                 return range && range->run == this && range->begin >= begin;
@@ -91,6 +143,10 @@ namespace turbo::validator {
         {
             std::lock_guard lock{ _mutex };
             _failure = {};
+            _taken = 0;
+            std::ranges::fill(_parse_ends, 0);
+            _next_parse = 0;
+            _parse_done = false;
             _limit.store(no_failure, std::memory_order_release);
         }
     private:
@@ -102,6 +158,11 @@ namespace turbo::validator {
         scheduler &_sched;
         std::atomic_uint64_t _limit{ no_failure };
         mutable std::mutex _mutex;
+        std::condition_variable_any _progress;
+        uint64_t _taken = 0;
+        std::vector<uint64_t> _parse_ends;
+        size_t _next_parse = 0;
+        bool _parse_done = false;
         std::exception_ptr _failure;
     };
 

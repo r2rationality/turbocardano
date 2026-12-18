@@ -6,7 +6,8 @@
 // Audit: Ledger.Conway.Specification.Utxow.
 // Included at class scope by lib/turbo/txwit/validator.cpp.
 
-            std::shared_ptr<witness_context> _prep_plutus_ctx(const batch_info &part, tx_context_t &tx) const
+            std::shared_ptr<context> _prep_plutus_ctx(const batch_info &part, tx_context_t &tx,
+                reference_inputs *refs) const
             {
                 const auto &utxos = _st.utxos();
                 const auto resolve_input = [&](input_ref &input) -> const tx_out_data & {
@@ -21,11 +22,11 @@
                     return *input.resolved;
                 };
                 // UTXOW reference scripts come from spending and reference inputs only.
-                const auto observe_reference_script = [&](const auto &data) {
+                const auto observe_reference_script = [&](const auto &data, bool snapshot=false) {
                     if (data.script_ref) {
                         const auto &script = *data.script_ref;
                         // A shared ledger output's lazy hash cache cannot be populated by concurrent readers.
-                        const auto hash = crypto::blake2b::digest<script_hash>(script.span());
+                        const auto hash = snapshot ? script.hash() : crypto::blake2b::digest<script_hash>(script.span());
                         if (tx.era == 7)
                             tx.conway.scripts.emplace(hash, script.type());
                         if (tx.era >= 7)
@@ -41,9 +42,24 @@
                     tx.balances.consume(data.coin, data.assets);
                     observe_reference_script(data);
                 }
+                shared_txo_list shared_refs;
+                const bool share = refs && tx.plutus_idx;
+                if (share)
+                    shared_refs.reserve(tx.ref_inputs.size());
                 for (auto &input: tx.ref_inputs) {
-                    const auto &data = resolve_input(input);
-                    observe_reference_script(data);
+                    if (share) {
+                        if (input.local) {
+                            shared_refs.emplace_back(std::make_shared<const stored_txo>(input.id,
+                                std::move(tx.local_outputs.at(*input.local))));
+                        } else {
+                            shared_refs.emplace_back(refs->get(input.id, [&]() -> const auto & { return resolve_input(input); }));
+                        }
+                        input.resolved = &shared_refs.back()->data;
+                    } else {
+                        resolve_input(input);
+                    }
+                    const auto &data = *input.resolved;
+                    observe_reference_script(data, share);
                     if (tx.era == 7)
                         tx.conway.observe_output(data);
                 }
@@ -67,9 +83,12 @@
                     tx.collateral_fee = collateral.validate(tx.collateral_return, tx.total_collateral,
                         tx.fee, _st.params().max_collateral_pct);
                 if (tx.plutus_idx) {
-                    auto p_ctx = std::make_shared<witness_context>(part.plutus_txs.at(*tx.plutus_idx), _cr.config());
+                    auto p_ctx = std::make_shared<context>(part.plutus_txs.at(*tx.plutus_idx), _cr.config());
                     p_ctx->protocol_ver(_st.params().protocol_ver);
-                    p_ctx->set_inputs(tx.take_inputs(tx.inputs), tx.take_inputs(tx.ref_inputs));
+                    if (share)
+                        p_ctx->set_shared_inputs(tx.take_inputs(tx.inputs), std::move(shared_refs));
+                    else
+                        p_ctx->set_inputs(tx.take_inputs(tx.inputs), tx.take_inputs(tx.ref_inputs));
                     return p_ctx;
                 }
                 return nullptr;

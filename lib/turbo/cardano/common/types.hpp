@@ -8,6 +8,7 @@
 #include <chrono>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -771,17 +772,26 @@ namespace turbo::cardano {
     }
 
     struct script_info {
-        static constexpr auto serialize(auto &archive, auto &self)
+        template<typename Archive>
+        static constexpr auto serialize(Archive &archive, auto &self)
         {
-            return archive(self._data, self._hash);
+            if constexpr (Archive::kind() == ::zpp::bits::kind::in) {
+                auto bytes = std::make_shared<uint8_vector>();
+                const auto result = archive(*bytes, self._hash);
+                self._data = std::move(bytes);
+                return result;
+            } else {
+                return archive(*self._data, self._hash);
+            }
         }
 
-        script_info(const script_type type, const buffer script): _data { _canonical(type, script) }
+        script_info(const script_type type, const buffer script):
+            _data { std::make_shared<const uint8_vector>(_canonical(type, script)) }
         {
         }
 
         script_info(const script_type type, uint8_vector &&script):
-            _data { _canonical(type, std::move(script)) }
+            _data { std::make_shared<const uint8_vector>(_canonical(type, std::move(script))) }
         {
         }
 
@@ -794,30 +804,30 @@ namespace turbo::cardano {
 
         bool operator==(const script_info &o) const
         {
-            return _data == o._data;
+            return _data == o._data || (_data && o._data && *_data == *o._data);
         }
 
         [[nodiscard]] const script_hash &hash() const
         {
             if (!_hash) {
-                _hash.emplace(crypto::blake2b::digest<script_hash>(_data));
+                _hash.emplace(crypto::blake2b::digest<script_hash>(*_data));
             }
             return *_hash;
         }
 
         [[nodiscard]] script_type type() const
         {
-            return static_cast<script_type>(_data.at(0));
+            return static_cast<script_type>(_data->at(0));
         }
 
         [[nodiscard]] buffer script() const
         {
-            return static_cast<buffer>(_data).subbuf(1);
+            return span().subbuf(1);
         }
 
         buffer span() const
         {
-            return _data;
+            return *_data;
         }
     private:
         friend ::zpp::bits::access;
@@ -836,11 +846,9 @@ namespace turbo::cardano {
             return std::move(script);
         }
 
-        script_info(): _data { uint8_vector::from_hex("00") }
-        {
-        }
+        script_info() =default;
 
-        uint8_vector _data;
+        std::shared_ptr<const uint8_vector> _data;
         mutable std::optional<script_hash> _hash {};
     };
     using script_info_map = flat_map<script_hash, script_info>;

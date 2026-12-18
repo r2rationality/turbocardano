@@ -2,15 +2,31 @@
  * Copyright (c) 2024-2026 R2 Rationality OÜ (info at r2rationality dot com)
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
+#include <future>
 #include <limits>
 #include <turbo/common/test.hpp>
 #include <turbo/plutus/context.hpp>
+#include <turbo/plutus/program-cache.hpp>
 
 using namespace turbo;
 using namespace turbo::cardano;
 using namespace turbo::plutus;
 
 namespace {
+    data script_argument(const prepared_script &prepared)
+    {
+        return prepared.expr.visit([](const auto &node) -> data {
+            if constexpr (std::is_same_v<std::decay_t<decltype(node)>, apply>) {
+                return node.arg.visit([](const auto &arg) -> data {
+                    if constexpr (std::is_same_v<std::decay_t<decltype(arg)>, turbo::plutus::constant>)
+                        return std::get<data>(*arg);
+                    throw error{"expected a context constant"};
+                });
+            }
+            throw error{"expected a script application"};
+        });
+    }
+
     void check_proposal_data(const cbor::encoder &action, const cbor::encoder &expected)
     {
         const script_info script{script_type::plutus_v3, uint8_vector::from_hex("450100002499")};
@@ -31,16 +47,7 @@ namespace {
         ctx.set_inputs({}, {});
         ctx.prepare();
         const auto prepared = ctx.prepare_script(ctx.redeemers().begin()->second);
-        const auto script_context = prepared.expr.visit([](const auto &node) -> data {
-            if constexpr (std::is_same_v<std::decay_t<decltype(node)>, apply>) {
-                return node.arg.visit([](const auto &arg) -> data {
-                    if constexpr (std::is_same_v<std::decay_t<decltype(arg)>, turbo::plutus::constant>)
-                        return std::get<data>(*arg);
-                    throw error{"expected a context constant"};
-                });
-            }
-            throw error{"expected a script application"};
-        });
+        const auto script_context = script_argument(prepared);
         const auto &tx_info = std::get<data_constr>(*script_context)->second.at(0);
         const auto &proposals = std::get<data_constr>(*tx_info)->second.at(13);
         const auto &proposal = std::get<data::list_type>(*proposals).at(0);
@@ -52,6 +59,85 @@ namespace {
 
 suite plutus_context_suite = [] {
     "plutus::context"_test = [] {
+        "batch program reuse preserves evaluation, protocol checks and transaction budgets"_test = [] {
+            const auto evaluate = [](const std::shared_ptr<program_cache> &programs, uint64_t fee,
+                    uint64_t major=10, uint64_t steps=1'000'000'000, std::string_view hex="450100002499") {
+                const script_info script{script_type::plutus_v3, uint8_vector::from_hex(hex)};
+                cbor::encoder body{}, witnesses{};
+                body.map(4).uint(0).array(0).uint(1).array(0).uint(2).uint(fee);
+                body.uint(9).map(1).bytes(script.hash()).map(1).bytes(uint8_vector{}).uint(1);
+                witnesses.map(2).uint(5).map(1).array(2).uint(1).uint(0).array(2).uint(fee).array(2).uint(1'000'000).uint(steps);
+                witnesses.uint(7).array(1).bytes(script.script());
+                storage::block_info block{};
+                block.era = 7;
+                context ctx{std::move(body.cbor()), std::move(witnesses.cbor()), block};
+                ctx.protocol_ver({major, 0});
+                ctx.set_inputs({}, {});
+                ctx.prepare(programs);
+                auto prepared = ctx.prepare_script(ctx.redeemers().begin()->second);
+                const auto &args = std::get<data_constr>(*script_argument(prepared))->second;
+                if (!(std::get<data::int_type>(*args.at(1)) == fee))
+                    throw error{"unexpected redeemer in cached script application"};
+                return ctx.eval_script(prepared);
+            };
+            const auto expected = evaluate({}, 1);
+            const auto programs = std::make_shared<program_cache>();
+            auto first = std::async(std::launch::async, [&] { return evaluate(programs, 1); });
+            expect(evaluate(programs, 2) == expected);
+            expect(first.get() == expected);
+            expect_equal(programs->size(), 1U);
+            expect(throws<error>([&] { evaluate(programs, 3, 10, 0); }));
+            expect(evaluate(programs, 4, 9) == evaluate({}, 4, 9));
+            expect_equal(programs->size(), 2U);
+            expect(throws<error>([&] { evaluate(programs, 5, 10, 1'000'000'000, "4100"); }));
+            expect_equal(programs->size(), 2U);
+            const auto full = std::make_shared<program_cache>(0);
+            expect(evaluate(full, 6) == expected);
+            expect_equal(full->size(), 0U);
+        };
+        "repeated spending purposes share one reference script and retain individual budgets"_test = [] {
+            constexpr size_t count = 200;
+            const script_info script{ script_type::plutus_v3, uint8_vector::from_hex("450100002499") };
+            tx_out_data output{ .address_raw={ 0x71 }, .coin=1 };
+            output.address_raw << script.hash();
+            stored_txo_list inputs;
+            cbor::encoder body{}, witnesses{};
+            body.map(4).uint(0).array(count);
+            witnesses.map(1).uint(5).map(count);
+            for (size_t i = 0; i < count; ++i) {
+                inputs.emplace_back(tx_out_ref{ {}, i }, output);
+                body.array(2).bytes(tx_hash{}).uint(i);
+                witnesses.array(2).uint(0).uint(i).array(2).uint(i).array(2).uint(i + 1).uint(1000);
+            }
+            body.uint(1).array(0).uint(2).uint(0).uint(18).array(1).array(2).bytes(tx_hash{}).uint(count);
+            output.script_ref = script;
+            storage::block_info block{};
+            block.era = 7;
+            context ctx{ std::move(body.cbor()), std::move(witnesses.cbor()), block };
+            ctx.protocol_ver({ 10, 0 });
+            ctx.set_shared_inputs(std::move(inputs), { std::make_shared<const stored_txo>(tx_out_ref{ {}, count }, std::move(output)) });
+            const auto programs = std::make_shared<program_cache>();
+            ctx.prepare(programs);
+            expect_equal(ctx.scripts().size(), 1U);
+            expect_equal(ctx.redeemers().size(), count);
+            expect(ctx.scripts().at(script.hash()).span().data() == script.span().data());
+            allocator expected{};
+            for (const auto &[id, redeemer]: ctx.redeemers()) {
+                const auto prepared = ctx.prepare_script(redeemer);
+                expect(prepared.hash == script.hash());
+                expect(prepared.budget == redeemer.budget);
+                const auto &args = std::get<data_constr>(*script_argument(prepared))->second;
+                const auto &tx_info = std::get<data_constr>(*args.at(0))->second;
+                const auto &entry = std::get<data::map_type>(*tx_info.at(9)).at(redeemer.ref_idx);
+                expect(&*args.at(1) == &*entry->second);
+                expect(args.at(1) == data::from_cbor(expected, redeemer.data));
+            }
+            auto other = ctx.redeemers().begin()->second;
+            other.data = uint8_vector::from_hex("1903e8");
+            const auto prepared = ctx.prepare_script(other);
+            expect(std::get<data_constr>(*script_argument(prepared))->second.at(1) == data::from_cbor(expected, other.data));
+            expect_equal(programs->size(), 1U);
+        };
         "V3 parameter proposals preserve ledger data"_test = [] {
             struct parameter_case {
                 uint64_t key;

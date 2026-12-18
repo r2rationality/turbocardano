@@ -8,7 +8,6 @@
 
             void pre_aggregate_data(batch_info &part, const block_container &blk) const
             {
-                auto &stats = part.stats;
                 auto &max = part.max_stats;
                 rules::transaction_pots pots;
                 const auto body_size = blk->body_size();
@@ -100,7 +99,6 @@
                     const auto ref_info_idx = first_ref_info_idx + block_tx_idx++;
                     if (tx.invalid() && blk->era() != 7) {
                         // Publish collateral returns before later transactions resolve their inputs.
-                        ++stats.num_invalid_txs;
                         tx.foreach_collateral([&](const auto &txi) {
                             part.timed_updates.emplace_back(make_timed_update(
                                 cert_loc_t { blk->slot(), tx.index(), 0 },
@@ -158,9 +156,6 @@
                     if (num_redeemers) {
                         tx_checks.plutus_idx = numeric_cast<uint32_t>(part.plutus_txs.size());
                         part.plutus_txs.push_back({ tx.raw(), tx.witness_raw(), block_info });
-                        ++stats.num_plutus_txs;
-                    } else {
-                        ++stats.num_simple_txs;
                     }
                     tx.foreach_referenced_input([&](const tx_input &txi) {
                         auto &txo = tx_checks.ref_inputs.emplace_back(txi);
@@ -224,7 +219,6 @@
                             rules::validate_network(addr.network(), blk->config().shelley_network_id);
                     };
                     if (tx.invalid()) {
-                        ++stats.num_invalid_txs;
                         tx.foreach_input([&](const tx_input &input) {
                             auto &txo = tx_checks.inputs.emplace_back(input);
                             if (const auto it = part.utxos.find(txo.id); it != part.utxos.end())

@@ -689,6 +689,10 @@ namespace turbo {
                 while (next < chunks.size() && !_validation_tasks.failed()) {
                     const auto &chunk = chunks[next];
                     const auto offset = next ? chunks[next - 1].end_offset() : start_offset;
+                    if (chunk.offset > offset) [[unlikely]]
+                        throw error{"gap in replay at offset {} before chunk {}", offset, chunk.offset};
+                    if (!_validation_tasks.admit_parse(chunk.end_offset()))
+                        break;
                     const auto capacity = chunk.offset < offset
                         ? std::max<uint64_t>(chunk.compressed_size, ZSTD_compressBound(chunk.data_size))
                         : chunk.compressed_size;
@@ -705,12 +709,12 @@ namespace turbo {
                         if (chunk.offset < offset) {
                             const auto bytes = zstd::read(path);
                             const auto skip = offset - chunk.offset;
-                            if (skip >= bytes.size()) [[unlikely]]
+                            if (bytes.size() != chunk.data_size || skip >= bytes.size()) [[unlikely]]
                                 throw error("invalid replay suffix");
                             const auto suffix = static_cast<buffer>(bytes).subbuf(skip);
                             add_buffer_trusted(offset, suffix, zstd::compress(suffix, default_compression_level), default_compression_level);
                         } else {
-                            add_file(chunk.offset, path, chunk.compression_level);
+                            add_file(chunk.offset, path, chunk.compression_level, chunk.data_size);
                         }
                     });
                     ++next;
@@ -1509,8 +1513,12 @@ namespace turbo {
             throw error("cannot import nonempty registry '{}' without a validated tip", src_cr.data_dir());
         accept_anything_or_throw(tip(), *target, [&] {
             for (const auto &[last_byte_offset, src_chunk]: src_cr._chunks) {
+                if (src_chunk.offset != num_bytes()) [[unlikely]]
+                    throw error{"import expected a chunk at offset {}, got {}", num_bytes(), src_chunk.offset};
+                if (!_validation_tasks.admit_parse(src_chunk.end_offset()))
+                    break;
                 const auto src_path = src_cr.full_path(src_chunk.rel_path());
-                add_file(src_chunk.offset, src_path, src_chunk.compression_level);
+                add_file(src_chunk.offset, src_path, src_chunk.compression_level, src_chunk.data_size);
             }
         });
     }
@@ -1561,10 +1569,12 @@ namespace turbo {
         return { local_path, data_hash };
     }
 
-    void chunk_registry::add_file(const uint64_t offset, const std::string &local_path, const int32_t compression_level)
+    void chunk_registry::add_file(const uint64_t offset, const std::string &local_path, const int32_t compression_level, const size_t expected_size)
     {
         auto compressed = file::read(local_path);
         const auto uncompressed = zstd::decompress(compressed);
+        if (expected_size && uncompressed.size() != expected_size) [[unlikely]]
+            throw error{"chunk at offset {} has {} bytes, expected {}", offset, uncompressed.size(), expected_size};
         const auto compressed_size = compressed.size();
         uint8_vector {}.swap(compressed);
         _add(offset, local_path, uncompressed, compressed_size, compression_level);
@@ -2391,8 +2401,10 @@ namespace turbo {
         auto it = _chunks.lower_bound(_notify_end_offset);
         while (it != _chunks.end()) {
             const auto epoch = make_slot(it->second.first_slot).epoch();
-            if (!force && epoch == last_epoch)
+            if (!force && epoch == last_epoch) {
+                _validation_tasks.continue_open_epoch(_notify_end_offset, num_bytes());
                 break;
+            }
             epoch_info::chunk_list chunks;
             do {
                 chunks.emplace_back(&it->second);

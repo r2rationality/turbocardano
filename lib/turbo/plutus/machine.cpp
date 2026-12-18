@@ -703,6 +703,15 @@ namespace turbo::plutus {
     {
         return _impl->evaluate_no_res(expr);
     }
+
+    cardano::ex_units machine::evaluate_no_res(allocator &alloc, const costs::runtime_models &models,
+            const cardano::script_type typ, const optional_budget &budget, const uint64_t protocol_major,
+            const version &core_version, const term &expr)
+    {
+        const auto semantics = builtins::semantics_variant(typ, protocol_major);
+        impl m{ alloc, models.for_script(typ, semantics), budget, protocol_major, semantics, core_version };
+        return m.evaluate_no_res(expr);
+    }
 }
 
 #undef TURBO_PLUTUS_NOINLINE

@@ -10,6 +10,7 @@
 #include <turbo/plutus/context.hpp>
 #include <turbo/plutus/flat.hpp>
 #include <turbo/plutus/machine.hpp>
+#include <turbo/plutus/program-cache.hpp>
 #include <turbo/zpp-stream.hpp>
 
 namespace turbo::plutus {
@@ -839,6 +840,7 @@ namespace turbo::plutus {
             switch (_typ) {
                 case script_type::plutus_v1: {
                     data::list_type l { _alloc };
+                    l.reserve(datums.size());
                     for (const auto &[hash, d]: datums) {
                         l.emplace_back(constr(0, { encode(hash), d }));
                     }
@@ -847,6 +849,7 @@ namespace turbo::plutus {
                 case script_type::plutus_v2:
                 case script_type::plutus_v3: {
                     data::map_type m { _alloc };
+                    m.reserve(datums.size());
                     for (const auto &[hash, d]: datums) {
                         m.emplace_back(data_pair { _alloc, encode(hash), d });
                     }
@@ -859,15 +862,17 @@ namespace turbo::plutus {
         data redeemers(const context &ctx)
         {
             data::map_type m { _alloc };
-            for (const auto &[rid, rinfo]: ctx.redeemers()) {
-                m.emplace_back(data_pair { _alloc, encode(rid, ctx), data::from_cbor(_alloc, rinfo.data) });
-            }
+            const auto &decoded = ctx._execution->redeemer_data;
+            m.reserve(decoded.size());
+            for (const auto &[rid, _]: ctx.redeemers())
+                m.emplace_back(_alloc, encode(rid, ctx), decoded[m.size()]);
             return data::map(_alloc, std::move(m));
         }
 
-        data inputs(const stored_txo_list &inputs)
+        data inputs(const auto &inputs)
         {
             data::list_type l { _alloc };
+            l.reserve(inputs.size());
             for (const auto &in: inputs) {
                 auto d_ref = encode(in.id);
                 auto d_data = txo(in.data);
@@ -879,6 +884,7 @@ namespace turbo::plutus {
         data outputs(const tx_base &tx)
         {
             data::list_type l { _alloc };
+            l.reserve(tx.outputs().size());
             tx.foreach_output([&](const tx_output &txout) {
                 l.emplace_back(txo(txout));
             });
@@ -1108,11 +1114,6 @@ namespace turbo::plutus {
             return constr(1, {});
         }
 
-        data redeemer(const tx_redeemer &r)
-        {
-            return data::from_cbor(_alloc, r.data);
-        }
-
         data context_shared_v1(const context &ctx)
         {
             guard_conway_features_for_v1_v2(ctx.tx());
@@ -1185,7 +1186,7 @@ namespace turbo::plutus {
 
         data context_v3(const context &ctx, const data &ctx_shared, const tx_redeemer &r)
         {
-            return constr(0, { ctx_shared, redeemer(r), purpose(ctx, r.id()) });
+            return constr(0, { ctx_shared, ctx._redeemer_data(_alloc, r), purpose(ctx, r.id()) });
         }
 
         data context_shared(const context &ctx)
@@ -1299,16 +1300,72 @@ namespace turbo::plutus {
 
     void context::set_inputs(stored_txo_list &&inputs_, stored_txo_list &&ref_inputs_)
     {
+        shared_txo_list refs;
+        refs.reserve(ref_inputs_.size());
+        for (auto &ref: ref_inputs_)
+            refs.emplace_back(std::make_shared<const stored_txo>(std::move(ref)));
+        set_shared_inputs(std::move(inputs_), std::move(refs));
+    }
+
+    void context::set_shared_inputs(stored_txo_list &&inputs_, shared_txo_list &&refs)
+    {
         _require_configurable("change transaction inputs");
         if (_inputs_set) [[unlikely]]
             throw error("transaction inputs have already been set");
         _inputs = std::move(inputs_);
-        _ref_inputs = std::move(ref_inputs_);
-        _scripts.reserve(_scripts.size() + _tx->witnesses().size());
-        _tx->foreach_script([&](auto &&s) {
-            _scripts.try_emplace(s.hash(), std::move(s));
-        }, this);
+        _ref_inputs = std::move(refs);
         _inputs_set = true;
+    }
+
+    const script_info_map &context::scripts() const
+    {
+        if (!_prepared && _inputs_set && _scripts.empty()) {
+            script_info_map scripts;
+            scripts.reserve(_tx->witnesses().size() + _ref_inputs.size());
+            _tx->foreach_script([&](const auto &script) {
+                scripts.try_emplace(script.hash(), script);
+            }, this);
+            _scripts = std::move(scripts);
+        }
+        return _scripts;
+    }
+
+    static flat::script decode_program(allocator &alloc, const script_info &script, const protocol_version &pv)
+    {
+        return flat::script{alloc, script.script(), script.type(), pv.major};
+    }
+
+    std::optional<flat::script> program_cache::get(const script_info &script, const protocol_version &pv)
+    {
+        const auto &hash = script.hash();
+        const key id{hash, script.type(), pv.major, pv.minor};
+        auto &part = _shards[hash.front() % _shards.size()];
+        std::lock_guard lock{part.mutex};
+        if (const auto it = part.programs.find(id); it != part.programs.end())
+            return it->second;
+        if (!part.saturated && part.programs.size() < 32) {
+            try {
+                if (!part.arena)
+                    part.arena.emplace(16U << 10, &_storage);
+                const auto decoded = decode_program(*part.arena, script, pv);
+                part.programs.emplace(id, decoded);
+                return decoded;
+            } catch (const full &) {
+                // Published programs stay valid. Retry this miss in the caller's private arena.
+                part.saturated = true;
+            }
+        }
+        return {};
+    }
+
+    size_t program_cache::size() const
+    {
+        size_t count = 0;
+        for (const auto &part: _shards) {
+            std::lock_guard lock{part.mutex};
+            count += part.programs.size();
+        }
+        return count;
     }
 
 #include <turbo/cardano/ledger/rules/script-validation/collect.ipp>
@@ -1388,16 +1445,26 @@ namespace turbo::plutus {
         return dynamic_cast<const conway::tx_base &>(*_tx).votes();
     }
 
+    plutus::data context::_redeemer_data(allocator &alloc, const tx_redeemer &r) const
+    {
+        const auto &decoded = _execution->redeemer_data;
+        if (!decoded.empty()) {
+            const auto &all = redeemers();
+            const auto it = all.size() == 1 ? all.begin() : all.find(r.id());
+            if (it != all.end() && &it->second == &r) [[likely]]
+                return decoded[static_cast<size_t>(it - all.begin())];
+        }
+        return plutus::data::from_cbor(alloc, r.data);
+    }
+
     term context::data(allocator &script_alloc, const script_type typ, const tx_redeemer &r) const
     {
-        // Per-script data belongs to the machine allocator. Shared transaction data was
-        // materialized before the context became immutable and is now read-only, so multiple
-        // scripts can be prepared concurrently without touching shared allocator state.
+        // Each invocation owns its arguments and borrows the frozen transaction data.
         const auto &pv = _require_protocol_ver();
         data_encoder enc { script_alloc, typ, pv };
-        const auto shared_it = _shared.find(typ);
-        if (shared_it == _shared.end()) [[unlikely]]
+        const auto &shared = _execution->shared.at(static_cast<size_t>(typ));
+        if (!shared) [[unlikely]]
             throw error{"missing prepared transaction data for {}", typ};
-        return { script_alloc, constant { script_alloc, enc.context(*this, shared_it->second, r) } };
+        return { script_alloc, constant { script_alloc, enc.context(*this, *shared, r) } };
     }
 }

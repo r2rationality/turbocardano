@@ -15,6 +15,22 @@ namespace {
 
 suite cardano_type_test = [] {
     "cardano::type"_test = [] {
+        "script copies share immutable bytes and retain the snapshot encoding"_test = [] {
+            const script_info script{ script_type::plutus_v2, uint8_vector::from_hex("450100002499") };
+            const auto copy = script;
+            expect(copy.span().data() == script.span().data());
+            const auto check = [&](std::optional<script_hash> hash) {
+                auto expected = turbo::zpp::serialize(uint8_vector{ script.span() });
+                expected << turbo::zpp::serialize(hash);
+                expect(turbo::zpp::serialize(script) == expected);
+                auto restored = script;
+                turbo::zpp::deserialize(restored, expected);
+                expect(restored == script);
+                expect(restored.span().data() != script.span().data());
+            };
+            check({});
+            check(script.hash());
+        };
         "execution prices accept both genesis field-name pairs"_test = [] {
             const json::value legacy = json::object {
                 {"prMem", json::object { {"numerator", 577}, {"denominator", 10000} }},

@@ -6,7 +6,7 @@
 // Audit: Ledger.Conway.Specification.Script.Validation.
 // Included at namespace scope by lib/turbo/plutus/context.cpp.
 
-    void context::prepare()
+    void context::prepare(std::shared_ptr<program_cache> programs)
     {
         if (_prepared)
             return;
@@ -15,18 +15,31 @@
 
         const auto &pv = _require_protocol_ver();
         // Allocate Plutus data only when the execution worker consumes the context.
-        _datums.reserve(_tx->witnesses().size());
+        _execution = std::make_unique<execution_data>();
+        auto &exec = *_execution;
+        exec.programs = std::move(programs);
+        exec.datums.reserve(_tx->witnesses().size());
         _tx->foreach_datum([&](const auto &d) {
-            _datums.try_emplace(d.hash, data::from_cbor(_alloc, d.data));
+            exec.datums.try_emplace(d.hash, data::from_cbor(exec.alloc, d.data));
         });
-        _shared.reserve(3);
-        for (const auto &[id, _]: redeemers()) {
-            const auto &script = _scripts.at(redeemer_script(id));
+        const auto &available = scripts();
+        const auto &purposes = redeemers();
+        for (const auto &[id, _]: purposes) {
+            const auto hash = redeemer_script(id);
+            const auto &script = available.at(hash);
             const auto typ = script.type();
-            if (_shared.contains(typ))
+            if (purposes.size() > 1 && ++exec.scripts[hash].count == 2)
+                exec.repeated_scripts = true;
+            auto &shared = exec.shared.at(static_cast<size_t>(typ));
+            if (shared)
                 continue;
-            data_encoder enc { _alloc, typ, pv };
-            _shared.try_emplace(typ, enc.context_shared(*this));
+            if ((typ == script_type::plutus_v2 || typ == script_type::plutus_v3) && exec.redeemer_data.empty()) {
+                exec.redeemer_data.reserve(purposes.size());
+                for (const auto &entry: purposes)
+                    exec.redeemer_data.emplace_back(data::from_cbor(exec.alloc, entry.second.data));
+            }
+            data_encoder enc { exec.alloc, typ, pv };
+            shared.emplace(enc.context_shared(*this));
         }
         _prepared = true;
     }
@@ -34,8 +47,28 @@
     prepared_script context::apply_script(allocator &&script_alloc, const script_info &script, const std::initializer_list<term> args, const std::optional<ex_units> &budget) const
     {
         const auto &pv = _require_protocol_ver();
-        const flat::script s { script_alloc, script.script(), script.type(), pv.major };
-        term t = s.program();
+        const auto load = [&](allocator &alloc) {
+            if (_prepared && _execution->programs) {
+                if (auto cached = _execution->programs->get(script, pv))
+                    return *cached;
+            }
+            return decode_program(alloc, script, pv);
+        };
+        const auto program = [&] {
+            if (_prepared && _execution->repeated_scripts) {
+                const auto it = _execution->scripts.find(script.hash());
+                if (it != _execution->scripts.end() && it->second.count > 1) {
+                    // Decode at first use so unchecked scripts and preparation failures keep their semantics.
+                    std::lock_guard lock{ _execution->decode_mutex };
+                    auto &cached = it->second.program;
+                    if (!cached)
+                        cached.emplace(load(_execution->alloc));
+                    return *cached;
+                }
+            }
+            return load(script_alloc);
+        }();
+        term t = program.program();
         for (auto it = args.begin(); it != args.end(); ++it) {
             if (std::next(it) != args.end()) {
                 if (script.type() == script_type::plutus_v1 || script.type() == script_type::plutus_v2)
@@ -44,7 +77,7 @@
                 t = term { script_alloc, apply { t, *it } };
             }
         }
-        return prepared_script { std::move(script_alloc),  script.hash(), script.type(), t, s.version(), budget };
+        return prepared_script { std::move(script_alloc), script.hash(), script.type(), t, program.version(), budget };
     }
 
     term context::term_from_datum(allocator &alc, const datum_hash &hash) const
@@ -69,7 +102,9 @@
         if (!_prepared) [[unlikely]]
             throw error("transaction context must be prepared before preparing scripts");
         allocator script_alloc {};
-        auto t_redeemer = term { script_alloc, constant { script_alloc, data::from_cbor(script_alloc, r.data) } };
+        const auto redeemer_arg = [&] {
+            return term{ script_alloc, constant{ script_alloc, _redeemer_data(script_alloc, r) } };
+        };
         switch (r.tag) {
             case redeemer_tag::spend: {
                 const auto &in = input_at(r.ref_idx);
@@ -84,7 +119,7 @@
                     // Maybe Datum inside ScriptInfo rather than as a separate
                     // argument.
                     if (script.type() == script_type::plutus_v3)
-                        return apply_script(std::move(script_alloc), script, { t_redeemer, data(script_alloc, script.type(), r) }, r.budget);
+                        return apply_script(std::move(script_alloc), script, { data(script_alloc, script.type(), r) }, r.budget);
                     std::optional<term> t_datum {};
                     if (in.data.datum) {
                         std::visit([&](const auto &v) {
@@ -100,7 +135,7 @@
                         }, in.data.datum->val);
                     }
                     if (t_datum)
-                        return apply_script(std::move(script_alloc), script, { *t_datum, t_redeemer, data(script_alloc, script.type(), r) }, r.budget);
+                        return apply_script(std::move(script_alloc), script, { *t_datum, redeemer_arg(), data(script_alloc, script.type(), r) }, r.budget);
                     throw error("Plutus V1/V2 spending script is missing its datum");
                 }
                 throw error{"tx {} (spend) input #{}: the output address is not a payment script: {}!", _tx->hash(), r.ref_idx, in};
@@ -111,7 +146,9 @@
             case redeemer_tag::vote:
             case redeemer_tag::propose: {
                 const auto &script = scripts().at(redeemer_script(r.id()));
-                return apply_script(std::move(script_alloc), script, { t_redeemer, data(script_alloc, script.type(), r) }, r.budget);
+                if (script.type() == script_type::plutus_v3)
+                    return apply_script(std::move(script_alloc), script, { data(script_alloc, script.type(), r) }, r.budget);
+                return apply_script(std::move(script_alloc), script, { redeemer_arg(), data(script_alloc, script.type(), r) }, r.budget);
             }
             [[unlikely]] default:
                 throw error{"tx: {} unsupported redeemer_tag: {}", _tx->hash(), static_cast<int>(r.tag)};

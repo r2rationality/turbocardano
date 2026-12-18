@@ -4,9 +4,15 @@
  * Copyright (c) 2024-2026 R2 Rationality OÜ (info at r2rationality dot com)
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
+#include <array>
+#include <memory>
+#include <mutex>
+#include <ranges>
+#include <utility>
 #include <turbo/cardano/common/mocks.hpp>
 #include <turbo/cardano/conway/block.hpp>
 #include <turbo/plutus/costs.hpp>
+#include <turbo/plutus/flat.hpp>
 #include <turbo/plutus/types.hpp>
 
 namespace turbo::plutus {
@@ -17,6 +23,7 @@ namespace turbo::plutus {
         tx_out_data data {};
     };
     using stored_txo_list = std::vector<stored_txo>;
+    using shared_txo_list = std::vector<std::shared_ptr<const stored_txo>>;
 
     struct stored_tx_context {
         // Version 1 was the original unversioned layout. It is intentionally unsupported.
@@ -54,6 +61,8 @@ namespace turbo::plutus {
         }
     };
 
+    struct program_cache;
+
     struct prepared_script {
         allocator alloc;
         script_hash hash;
@@ -83,6 +92,7 @@ namespace turbo::plutus {
             stored_txo_list &&inputs, stored_txo_list &&ref_inputs, const cardano::config &cfg=cardano::config::get());
 
         void set_inputs(stored_txo_list &&inputs_, stored_txo_list &&ref_inputs_);
+        void set_shared_inputs(stored_txo_list &&inputs, shared_txo_list &&refs);
 
         // Reuse the bindings already checked by Conway UTXOW. Ownership moves
         // into the context; script workers never depend on a caller's lifetime.
@@ -94,9 +104,8 @@ namespace turbo::plutus {
             _script_purposes = std::move(purposes);
         }
 
-        // Freeze configuration and materialize shared transaction data. After this returns,
-        // prepare_script() is read-only and may be called concurrently for different scripts.
-        void prepare();
+        // Freeze configuration and materialize transaction data before concurrent prepare_script calls.
+        void prepare(std::shared_ptr<program_cache> programs={});
 
         void cost_models(const costs::runtime_models &models)
         {
@@ -108,7 +117,6 @@ namespace turbo::plutus {
         {
             _require_configurable("change the protocol version");
             _protocol_ver = pv;
-            _shared.clear();
         }
 
         const protocol_version &protocol_ver() const
@@ -138,24 +146,32 @@ namespace turbo::plutus {
             return _inputs;
         }
 
-        const stored_txo_list &ref_inputs() const
+        auto ref_inputs() const
         {
-            return _ref_inputs;
+            return _ref_inputs | std::views::transform([](const auto &ref) -> const stored_txo & { return *ref; });
         }
 
-        const script_info_map &scripts() const
-        {
-            return _scripts;
-        }
+        const script_info_map &scripts() const;
 
         const redeemer_map &redeemers() const
         {
             return _tx->redeemers();
         }
     private:
-        struct parsed_script {
-            term expr;
-            version ver;
+        struct script_use {
+            size_t count = 0;
+            std::optional<flat::script> program;
+        };
+
+        struct execution_data {
+            std::shared_ptr<program_cache> programs;
+            allocator alloc;
+            datum_map datums;
+            plutus::data::list_type redeemer_data{ alloc };
+            std::array<std::optional<plutus::data>, static_cast<size_t>(script_type::plutus_v4) + 1> shared{};
+            flat_map<script_hash, script_use> scripts;
+            std::mutex decode_mutex;
+            bool repeated_scripts = false;
         };
 
         struct data_encoder;
@@ -168,13 +184,11 @@ namespace turbo::plutus {
         std::optional<protocol_version> _protocol_ver {};
         tx_container _tx;
         stored_txo_list _inputs {};
-        stored_txo_list _ref_inputs {};
-        datum_map _datums {};
-        script_info_map _scripts {};
+        shared_txo_list _ref_inputs {};
+        mutable script_info_map _scripts {};
         std::optional<flat_map<redeemer_id, script_hash>> _script_purposes {};
         std::reference_wrapper<const costs::runtime_models> _cost_models = costs::defaults();
-        allocator _alloc {};
-        flat_map<script_type, plutus::data> _shared {};
+        std::unique_ptr<execution_data> _execution;
         bool _inputs_set = false;
         bool _prepared = false;
 
@@ -192,10 +206,11 @@ namespace turbo::plutus {
         void _require_configurable(std::string_view operation) const;
 
         term data(allocator &script_allocator, script_type typ, const tx_redeemer &) const;
+        plutus::data _redeemer_data(allocator &, const tx_redeemer &) const;
 
         const datum_map &datums() const
         {
-            return _datums;
+            return _execution->datums;
         }
 
         term term_from_datum(allocator &, const datum_hash &hash) const;

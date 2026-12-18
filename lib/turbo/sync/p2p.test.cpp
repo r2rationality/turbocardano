@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <numeric>
 #include <turbo/cardano.hpp>
 #include <turbo/common/test.hpp>
 #include <turbo/sync/mocks.hpp>
@@ -51,16 +52,17 @@ suite sync_p2p_suite = [] {
             expect(s.sync(s.find_peer()));
             expect_equal(cr.num_blocks(), 9);
         };
-        const auto check_compressed_sync = [&](const size_t announced_last, const size_t blocks_per_message,
-            const optional_slot max_slot, const size_t expected_blocks) {
+        const auto check_compressed_sync = [&](const mock_chain &input, const size_t announced_last, const size_t blocks_per_message,
+            const optional_slot max_slot, const size_t expected_blocks, const bool drain_each=true) {
             const file::tmp_directory dir { "sync-p2p-compressed-boundary" };
             scheduler sched { 4 };
             file_remover remover;
             chunk_registry cr { dir.path(), chunk_registry_settings_t {
-                .ccfg=ccfg, .fr=remover, .sched=sched } };
+                .ccfg=input.cardano_cfg, .fr=remover, .sched=sched } };
             struct compressed_client: cardano_client_mock {
                 const mock_chain &chain;
                 const size_t blocks_per_message;
+                bool drain_each = true;
                 size_t requests = 0;
                 size_t interrupted = 0;
                 optional_point2 requested_tip;
@@ -86,9 +88,8 @@ suite sync_p2p_suite = [] {
                             }
                             const auto more = handler(msg_compressed_blocks_t {
                                 msg_compressed_blocks_t::encoding_zstd_fast, zstd::compress(raw, 3) });
-                            // Make early-stop regressions deterministic: parsing completes
-                            // before the next physical fragment in the same logical chunk.
-                            sched.process();
+                            if (drain_each)
+                                sched.process();
                             if (!more) {
                                 ++interrupted;
                                 break;
@@ -105,33 +106,46 @@ suite sync_p2p_suite = [] {
                     }
                 }
             };
-            auto client = std::make_unique<compressed_client>(good_chain, blocks_per_message);
+            auto client = std::make_unique<compressed_client>(input, blocks_per_message);
+            client->drain_each = drain_each;
             const auto *observed = client.get();
-            const auto &last = good_chain.blocks.at(announced_last)->blk;
+            const auto &last = input.blocks.at(announced_last)->blk;
             const point3 announced_tip { point2 { last->slot(), last->hash() }, last->height() };
             auto peer = std::make_shared<p2p::peer_info>(std::move(client), announced_tip);
             p2p::syncer syncer { cr, ps, ccm };
+            size_t updates = 0;
+            const chunk_processor observer{ .on_epoch_update=[&](auto, const auto &) { ++updates; } };
+            cr.register_processor(observer);
             expect(syncer.sync(peer, max_slot));
+            cr.remove_processor(observer);
+            expect_equal(updates, 1U);
             expect_equal(cr.num_blocks(), expected_blocks);
             expect_equal(observed->requests, 1);
             expect_equal(observed->requested_tip->hash, announced_tip.hash);
             if (!max_slot)
                 expect_equal(observed->interrupted, 0);
-            expect_equal(cr.tip()->hash, good_chain.blocks.at(expected_blocks - 1)->blk->hash());
+            expect_equal(cr.tip()->hash, input.blocks.at(expected_blocks - 1)->blk->hash());
         };
         "fragmented tails use one fetch to the original tip even when the header tip advances"_test = [&] {
-            check_compressed_sync(4, 1, {}, 5);
+            check_compressed_sync(good_chain, 4, 1, {}, 5);
+        };
+        "compressed sync advances a full parse window within one epoch"_test = [&] {
+            std::vector<uint64_t> slots(53);
+            std::iota(slots.begin(), slots.end(), 0);
+            const auto chain = gen_chain({ .slots=std::move(slots) });
+            check_compressed_sync(chain, chain.blocks.size() - 1, 1, {}, chain.blocks.size(), false);
         };
         "compressed slot limits accept whole fragments and discard those beyond the limit"_test = [&] {
             const auto limit = good_chain.blocks.at(4)->blk->slot();
             const auto count = std::ranges::count_if(good_chain.blocks, [&](const auto &b) { return b->blk->slot() <= limit; });
-            check_compressed_sync(good_chain.blocks.size() - 1, 1, limit, count);
+            check_compressed_sync(good_chain, good_chain.blocks.size() - 1, 1, limit, count);
+            check_compressed_sync(good_chain, good_chain.blocks.size() - 1, 1, limit, count, false);
         };
         "a slot limit between blocks trims a compressed message without another fetch"_test = [&] {
             const auto next = std::ranges::find_if(good_chain.blocks, [&](const auto &b) { return b->blk->slot() > 1; });
             expect(next != good_chain.blocks.end()) << fatal;
             const auto limit = (*next)->blk->slot() - 1;
-            check_compressed_sync(good_chain.blocks.size() - 1, good_chain.blocks.size(), limit,
+            check_compressed_sync(good_chain, good_chain.blocks.size() - 1, good_chain.blocks.size(), limit,
                 static_cast<size_t>(next - good_chain.blocks.begin()));
         };
         "continuous imports reuse one connection and publish validated boundaries"_test = [&] {

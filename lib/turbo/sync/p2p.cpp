@@ -379,10 +379,9 @@ namespace turbo::sync::p2p {
                             // Physical fragments can share a logical chunk ID. Only
                             // BatchDone completes an unrestricted range fetch.
                             const auto compression_level = rv.compression_level();
-                            _add_compressed_chunk(std::move(rv.payload), compression_level,
+                            return _add_compressed_chunk(std::move(rv.payload), compression_level,
                                 _parse_priority(_parse_next_chunk_id++), stop,
                                 max_slot && *max_slot < tip.slot ? max_slot : optional_slot {});
-                            return true;
                         } else {
                             throw error{"unsupported message: {}", typeid(T).name()};
                         }
@@ -408,7 +407,7 @@ namespace turbo::sync::p2p {
             return storage::chunk_work_policy_t::parse_priority(_parse_start_chunk_id, chunk_id, _parse_target_chunk_id);
         }
 
-        void _add_compressed_chunk(uint8_vector compressed, const int32_t compression_level, const int64_t priority,
+        bool _add_compressed_chunk(uint8_vector compressed, const int32_t compression_level, const int64_t priority,
             const std::stop_token stop, const optional_slot max_slot)
         {
             const auto uncompressed_size = zstd::decompressed_size(compressed);
@@ -421,10 +420,13 @@ namespace turbo::sync::p2p {
             if (!budget_lease)
                 throw network::request_stopped{};
             const auto chunk_offset = _next_chunk_offset;
+            auto &chain = _parent.local_chain();
+            if (!chain.validation_tasks().admit_parse(chunk_offset + uncompressed_size, stop))
+                return false;
             logger::debug("sync received a compressed chunk at offset {}: size: {}, compression ratio: {:.2f}",
                 chunk_offset, uncompressed_size, compressed.empty() ? 0.0 : static_cast<double>(uncompressed_size) / compressed.size());
             _next_chunk_offset += uncompressed_size;
-            _parent.local_chain().submit_parse(chunk_offset, priority,
+            chain.submit_parse(chunk_offset, priority,
                 [this, chunk_offset, compression_level, max_slot, budget_lease=std::move(budget_lease),
                     compressed=std::move(compressed)]() mutable {
                     static_cast<void>(budget_lease);
@@ -450,6 +452,7 @@ namespace turbo::sync::p2p {
                                 _report_chunk_download_progress(progress);
                             }
                             _slot_limit_reached.store(true, std::memory_order_relaxed);
+                            _parent.local_chain().validation_tasks().finish_parsing();
                             return;
                         }
                         const auto progress = _parent.local_chain().add_buffer_trusted(
@@ -460,6 +463,7 @@ namespace turbo::sync::p2p {
                     const auto progress = _parent.local_chain().add_compressed(chunk_offset, std::move(compressed), compression_level);
                     _report_chunk_download_progress(progress);
                 });
+            return true;
         }
 
         void _add_chunk(uint8_vector uncompressed, const int64_t priority)
@@ -468,6 +472,8 @@ namespace turbo::sync::p2p {
                 throw error{"chunk has {} bytes, exceeding the maximum of {}",
                     uncompressed.size(), zstd::max_zstd_buffer};
             const auto chunk_offset = _next_chunk_offset;
+            if (!_parent.local_chain().validation_tasks().admit_parse(chunk_offset + uncompressed.size()))
+                return;
             logger::debug("adding an uncompressed chunk at offset {}: raw size: {}", chunk_offset, uncompressed.size());
             _next_chunk_offset += uncompressed.size();
             const auto compressed_capacity = ZSTD_compressBound(uncompressed.size());

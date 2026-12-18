@@ -3,6 +3,7 @@
  * Copyright (c) 2024-2026 R2 Rationality OÜ (info at r2rationality dot com)
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
+#include <array>
 #include <atomic>
 #include <future>
 #include <turbo/common/test.hpp>
@@ -12,6 +13,7 @@
 #include <turbo/index/timed-update.hpp>
 #include <turbo/storage/test.hpp>
 #include <turbo/sync/mocks.hpp>
+#include <turbo/txwit/reference-inputs.hpp>
 #include <turbo/validator-undo.hpp>
 #include "validator.hpp"
 #include "turbo/chunk-registry.hpp"
@@ -21,6 +23,38 @@ namespace {
 }
 
 suite txwit_validator_suite = [] {
+    "Plutus reference snapshots are shared within a batch and survive ledger changes"_test = [] {
+        using namespace cardano;
+        const tx_out_ref id{ {}, 1 };
+        tx_out_data output{ .coin=42 };
+        output.script_ref.emplace(script_type::plutus_v2, uint8_vector::from_hex("450100002499"));
+        txwit::reference_inputs::snapshot retained;
+        {
+            txwit::reference_inputs refs;
+            std::atomic_size_t reads = 0;
+            const auto resolve = [&]() -> const tx_out_data & {
+                ++reads;
+                return output;
+            };
+            std::array<std::future<txwit::reference_inputs::snapshot>, 4> workers;
+            for (auto &worker: workers)
+                worker = std::async(std::launch::async, [&] { return refs.get(id, resolve); });
+            for (auto &worker: workers) {
+                const auto snapshot = worker.get();
+                if (!retained)
+                    retained = snapshot;
+                expect(snapshot == retained);
+            }
+            expect_equal(reads.load(), 1U);
+            expect(refs.get({ {}, 2 }, resolve) != retained);
+            expect(retained->data.script_ref->span().data() == output.script_ref->span().data());
+        }
+        output = tx_out_data{ .coin=43 };
+        txwit::reference_inputs next;
+        expect_equal(next.get(id, [&] { return output; })->data.coin, 43U);
+        expect_equal(retained->data.coin, 42U);
+        expect(retained->data.script_ref.has_value());
+    };
     "txwit::validator"_test = [] {
         static const std::string src_dir { turbo::storage::sample_registry_path() };
         const chunk_registry cr { src_dir, chunk_registry_settings_t { .mode=chunk_registry::mode::store } };

@@ -27,10 +27,11 @@
 #include <turbo/index/block-fees.hpp>
 #include <turbo/index/timed-update.hpp>
 #include <turbo/math/big-int.hpp>
-#include <turbo/common/memory.hpp>
 #include <turbo/common/scope-exit.hpp>
 #include <turbo/plutus/context.hpp>
 #include <turbo/plutus/costs-config.hpp>
+#include <turbo/plutus/program-cache.hpp>
+#include <turbo/txwit/reference-inputs.hpp>
 #include <turbo/txwit/validator.hpp>
 
 namespace turbo::txwit {
@@ -38,125 +39,9 @@ namespace turbo::txwit {
     using namespace cardano::ledger;
     using namespace plutus;
 
-    using diagnostic_clock = std::chrono::steady_clock;
     static constexpr int tx_frame_zstd_level = 1;
 
-    struct zstd_io_diagnostics_t {
-        size_t compressed_bytes = 0;
-        size_t serialized_bytes = 0;
-        uint64_t decompress_ns = 0;
-        uint64_t deserialize_ns = 0;
-        uint64_t serialize_ns = 0;
-        uint64_t compress_ns = 0;
-    };
-
-    static uint64_t _diagnostic_elapsed_ns(const diagnostic_clock::time_point start)
-    {
-        return static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(diagnostic_clock::now() - start).count());
-    }
-
-    static double _diagnostic_ms(const uint64_t ns)
-    {
-        return static_cast<double>(ns) / 1'000'000;
-    }
-
-    static double _diagnostic_mib(const size_t bytes)
-    {
-        return static_cast<double>(bytes) / (1U << 20);
-    }
-
-    template<typename T>
-    static T _diagnostic_decode_zstd(const uint8_vector &compressed, zstd_io_diagnostics_t &diag)
-    {
-        uint8_vector serialized {};
-        diag.compressed_bytes = compressed.size();
-        auto start = diagnostic_clock::now();
-        zstd::decompress(serialized, compressed);
-        diag.decompress_ns = _diagnostic_elapsed_ns(start);
-        diag.serialized_bytes = serialized.size();
-
-        start = diagnostic_clock::now();
-        auto val = zpp::deserialize<T>(serialized);
-        diag.deserialize_ns = _diagnostic_elapsed_ns(start);
-        return val;
-    }
-
-    template<typename T>
-    static uint8_vector _diagnostic_encode_zstd(const T &val, zstd_io_diagnostics_t &diag)
-    {
-        auto start = diagnostic_clock::now();
-        auto serialized = zpp::serialize(val);
-        diag.serialize_ns = _diagnostic_elapsed_ns(start);
-        diag.serialized_bytes = serialized.size();
-
-        start = diagnostic_clock::now();
-        auto compressed = zstd::compress(serialized, tx_frame_zstd_level);
-        diag.compress_ns = _diagnostic_elapsed_ns(start);
-        diag.compressed_bytes = compressed.size();
-        return compressed;
-    }
-
-    static void _diagnostic_update_max(std::atomic_size_t &dst, const size_t val)
-    {
-        auto prev = dst.load(std::memory_order_relaxed);
-        while (prev < val && !dst.compare_exchange_weak(prev, val, std::memory_order_relaxed)) {
-        }
-    }
-
-    struct pipeline_diagnostics_t {
-        std::atomic_size_t active_stage1 = 0;
-        std::atomic_size_t max_active_stage1 = 0;
-    };
-
-    static pipeline_diagnostics_t &_pipeline_diagnostics()
-    {
-        static pipeline_diagnostics_t diag {};
-        return diag;
-    }
-
-    struct stage1_batch_diagnostics_t {
-        size_t epoch = 0;
-        size_t chunks = 0;
-        size_t blocks = 0;
-        size_t txs = 0;
-        size_t plutus_txs = 0;
-        size_t invalid_txs = 0;
-        size_t timed_updates = 0;
-        size_t utxo_updates = 0;
-        size_t ref_script_uses = 0;
-        size_t input_compressed_bytes = 0;
-        size_t input_serialized_bytes = 0;
-        size_t tx_frame_compressed_bytes = 0;
-        size_t tx_frame_serialized_bytes = 0;
-        uint64_t input_read_ns = 0;
-        uint64_t input_decompress_ns = 0;
-        uint64_t parse_ns = 0;
-        uint64_t sort_ns = 0;
-        uint64_t tx_serialize_ns = 0;
-        uint64_t tx_compress_ns = 0;
-        size_t rss_start_mb = 0;
-        size_t rss_during_parse_max_mb = 0;
-        size_t rss_after_parse_mb = 0;
-        size_t rss_after_tx_frames_mb = 0;
-        bool complete = false;
-    };
-
-    struct validation_partition_diagnostics_t {
-        zstd_io_diagnostics_t io {};
-        size_t txs = 0;
-        size_t plutus_txs = 0;
-        size_t deferred_plutus_txs = 0;
-        size_t deferred_plutus_bytes = 0;
-        uint64_t prep_context_ns = 0;
-        uint64_t invariants_ns = 0;
-        std::atomic_uint64_t plutus_prepare_ns = 0;
-        std::atomic_uint64_t plutus_evaluate_ns = 0;
-        std::atomic_uint64_t total_ns = 0;
-    };
-
     using byron_witness_t = std::variant<tx_wit_byron_vkey, tx_wit_byron_redeemer>;
-
 
     // A compact way to reference a transaction in the same batch
     // ZPP serialization does not support bit fields. Thus, the manual bit manipulations.
@@ -412,7 +297,6 @@ namespace turbo::txwit {
                 _direct = std::make_unique<batch_info>();
             _direct->reset();
             auto &part = *_direct;
-            part.part_id = 0;
             part.epoch = epoch;
             part.finalize_after_batch = false;
             _cfg.pre_aggregate_data(part, block);
@@ -429,12 +313,6 @@ namespace turbo::txwit {
             std::optional<uint32_t> max_block_body_size {};
             std::optional<uint16_t> max_block_header_size {};
             std::optional<uint32_t> max_tx_size {};
-        };
-
-        struct batch_stats_t {
-            size_t num_simple_txs = 0;
-            size_t num_plutus_txs = 0;
-            size_t num_invalid_txs = 0;
         };
 
         struct timed_update_info_t {
@@ -621,12 +499,10 @@ namespace turbo::txwit {
             };
             static constexpr size_t num_parts = 256;
 
-            size_t part_id = 0;
             turbo::validator::validation_run *tasks = nullptr;
             uint64_t begin = 0;
             size_t epoch = 0;
             bool finalize_after_batch = false;
-            batch_stats_t stats {};
             batch_storage storage {};
             signature_inputs signatures {};
             std::vector<context::tx_view> plutus_txs {};
@@ -669,7 +545,6 @@ namespace turbo::txwit {
             void reset()
             {
                 tasks = nullptr;
-                stats = {};
                 block_updates.clear();
                 timed_updates.clear();
                 for (size_t pi = 0; pi < num_parts; ++pi) {
@@ -741,35 +616,8 @@ namespace turbo::txwit {
 
             void submit(std::string name, auto action) const
             {
-                work.submit(begin, std::move(name), validator::witness_priority(begin), std::move(action));
+                work.submit(begin, std::move(name), validator::validation_priority(begin), std::move(action));
             }
-        };
-
-        struct witness_context: context {
-            using context::context;
-
-            bool reserve(const std::shared_ptr<std::atomic_size_t> &budget, size_t bytes)
-            {
-                auto remaining = budget->load(std::memory_order_relaxed);
-                while (remaining >= bytes) {
-                    if (budget->compare_exchange_weak(remaining, remaining - bytes, std::memory_order_relaxed)) {
-                        _budget = budget;
-                        _bytes = bytes;
-                        return true;
-                    }
-                }
-                return false;
-            }
-
-            // A cancelled task releases its reservation without running its body.
-            ~witness_context()
-            {
-                if (_budget)
-                    _budget->fetch_add(_bytes, std::memory_order_relaxed);
-            }
-        private:
-            std::shared_ptr<std::atomic_size_t> _budget;
-            size_t _bytes = 0;
         };
 
         struct stage2_processor {
@@ -808,8 +656,6 @@ namespace turbo::txwit {
             plutus_cost_models _cost_models_raw = _st.params().plutus_cost_models;
             std::shared_ptr<const costs::runtime_models> _cost_models =
                 std::make_shared<const costs::runtime_models>(costs::ingest(_cost_models_raw));
-            const std::shared_ptr<std::atomic_size_t> _plutus_budget =
-                std::make_shared<std::atomic_size_t>(storage::chunk_work_policy_t::default_budget(_cr.sched().num_workers()));
             cardano::ledger::rules::language_view_cache _language_views = cardano::ledger::rules::make_language_views(_cost_models_raw);
             cardano::ledger::rules::fee_environment _fees { _st.params() };
             std::optional<uint64_t> _environment_epoch {};
@@ -829,7 +675,6 @@ namespace turbo::txwit {
             void _apply_epoch_update(const batch_info &part)
             {
                 if (part.epoch > _st.epoch()) {
-                    timer t { fmt::format("txwit batch: {} epoch: {} apply_epoch_update", part.part_id, part.epoch), logger::level::debug };
                     if (part.epoch != _st.epoch() + 1) [[unlikely]]
                         throw error{"unexpected epoch: {} after: {}", part.epoch, _st.epoch()};
                     auto undo = _st.start_epoch(part.epoch);
@@ -897,7 +742,6 @@ namespace turbo::txwit {
                     return;
                 const auto tasks = 8 * _cr.sched().num_workers();
                 const auto step = (num_checks - 1) / tasks + 1;
-                timer t { fmt::format("txwit batch: {} epoch: {} par validate_signatures", part.part_id, part.epoch), logger::level::debug };
                 part.wait_all(_cr.sched(), "validate-signatures", [&](const auto &submit) {
                     for (size_t start = 0; start < num_checks; start += step)
                         submit([&, start] {
@@ -911,104 +755,56 @@ namespace turbo::txwit {
                     part.storage.bytes.clear();
             }
 
-            using partition_stats = std::array<validation_partition_diagnostics_t, batch_info::num_parts>;
-
-            static void _execute_plutus(const validation_config_t &cfg, context &ctx, const bool expected_valid,
-                validation_partition_diagnostics_t &diag)
+            static void _execute_plutus(const validation_config_t &cfg, context &ctx, bool expected_valid,
+                const std::shared_ptr<program_cache> &programs)
             {
-                auto start = diagnostic_clock::now();
-                ctx.prepare();
-                diag.plutus_prepare_ns.fetch_add(_diagnostic_elapsed_ns(start), std::memory_order_relaxed);
+                ctx.prepare(programs);
                 const auto &tx = ctx.tx();
-                start = diagnostic_clock::now();
                 cfg.witnesses_ok_stage2(tx.block(), tx, ctx, expected_valid);
-                diag.plutus_evaluate_ns.fetch_add(_diagnostic_elapsed_ns(start), std::memory_order_relaxed);
-            }
-
-            static size_t _estimated_context_bytes(const context &ctx)
-            {
-                size_t bytes = sizeof(witness_context);
-                for (const auto *inputs: { &ctx.inputs(), &ctx.ref_inputs() }) {
-                    bytes += inputs->size() * sizeof(stored_txo);
-                    for (const auto &input: *inputs) {
-                        bytes += input.data.address_raw.size();
-                        for (const auto &[policy, assets]: input.data.assets)
-                            bytes += sizeof(policy) + sizeof(assets) + assets.size() * sizeof(policy_asset_map::value_type);
-                        if (const auto &script = input.data.script_ref)
-                            bytes += script->script().size();
-                        if (const auto &datum = input.data.datum)
-                            if (const auto *raw = std::get_if<uint8_vector>(&datum->val))
-                                bytes += raw->size();
-                    }
-                }
-                for (const auto &[hash, script]: ctx.scripts())
-                    bytes += script.script().size();
-                return bytes;
             }
 
             static void _submit_plutus(const std::shared_ptr<deferred_batch> &deferred,
-                const std::shared_ptr<partition_stats> &stats, size_t pi, std::shared_ptr<context> ctx, bool expected_valid)
+                const std::shared_ptr<program_cache> &programs, std::shared_ptr<context> ctx, bool expected_valid)
             {
-                deferred->submit("validate-plutus",
-                    [deferred, stats, pi, ctx=std::move(ctx), expected_valid] {
-                        const auto start = diagnostic_clock::now();
-                        auto &diag = (*stats)[pi];
-                        ctx->cost_models(*deferred->models);
-                        _execute_plutus(deferred->cfg, *ctx, expected_valid, diag);
-                        diag.total_ns.fetch_add(_diagnostic_elapsed_ns(start), std::memory_order_relaxed);
-                    });
+                deferred->submit("validate-plutus", [deferred, programs, ctx=std::move(ctx), expected_valid] {
+                    ctx->cost_models(*deferred->models);
+                    _execute_plutus(deferred->cfg, *ctx, expected_valid, programs);
+                });
             }
 
             void _validate_witnesses(batch_info &part, const std::shared_ptr<deferred_batch> &deferred) const
             {
-                timer t { fmt::format("txwit batch: {} epoch: {} par {}", part.part_id, part.epoch,
-                    deferred ? "resolve_witnesses" : "validate_witnesses"), logger::level::debug };
                 static const std::string task_id { "resolve-inputs" };
                 auto &sched = _cr.sched();
                 std::array<cardano::ledger::rules::amount_sum, batch_info::num_parts> fees{};
-                const auto rss_before_mb = memory::my_usage_mb();
                 if (part.tx_frames.size() != batch_info::num_parts) [[unlikely]]
                     throw error{
                         "invalid number of transaction frames: {} (expected: {})",
                         part.tx_frames.size(), batch_info::num_parts};
-                auto stats = std::make_shared<partition_stats>();
+                const auto programs = part.plutus_txs.size() > 1 ? std::make_shared<program_cache>() : nullptr;
+                reference_inputs refs;
                 part.wait_all(sched, task_id, [&](const auto &submit) {
                     for (size_t pi = 0; pi < batch_info::num_parts; ++pi) {
                         if (part.tx_frames[pi].empty() && part.txs[pi].empty())
                             continue;
                         submit([&, pi] {
-                            const auto task_start = diagnostic_clock::now();
-                            auto &diag = (*stats)[pi];
                             cardano::ledger::rules::amount_sum collateral_fees {};
                             auto decoded = part.tx_frames[pi].empty() ? std::vector<tx_context_t> {}
-                                : _diagnostic_decode_zstd<std::vector<tx_context_t>>(part.tx_frames[pi], diag.io);
+                                : zpp::deserialize<std::vector<tx_context_t>>(zstd::decompress(part.tx_frames[pi]));
                             auto &txs = part.tx_frames[pi].empty() ? part.txs[pi] : decoded;
-                            diag.txs = txs.size();
                             for (auto &tx_ctx: txs) {
                                 if (part.cancelled()) [[unlikely]]
                                     return;
-                                auto stage_start = diagnostic_clock::now();
-                                auto plutus_ctx = _prep_plutus_ctx(part, tx_ctx);
-                                diag.prep_context_ns += _diagnostic_elapsed_ns(stage_start);
-
-                                stage_start = diagnostic_clock::now();
+                                auto plutus_ctx = _prep_plutus_ctx(part, tx_ctx, deferred ? &refs : nullptr);
                                 _validate_tx_invariants(part, tx_ctx, plutus_ctx.get());
-                                diag.invariants_ns += _diagnostic_elapsed_ns(stage_start);
                                 if (plutus_ctx) {
-                                    ++diag.plutus_txs;
                                     if (tx_ctx.era == 7)
                                         plutus_ctx->set_script_purposes(std::move(tx_ctx.conway.credentials.purposes));
                                     if (deferred) {
-                                        const auto bytes = _estimated_context_bytes(*plutus_ctx);
-                                        if (plutus_ctx->reserve(_plutus_budget, bytes)) {
-                                            ++diag.deferred_plutus_txs;
-                                            diag.deferred_plutus_bytes += bytes;
-                                            _submit_plutus(deferred, stats, pi, std::move(plutus_ctx), tx_ctx.phase2_valid);
-                                        }
-                                    }
-                                    if (plutus_ctx) {
+                                        _submit_plutus(deferred, programs, std::move(plutus_ctx), tx_ctx.phase2_valid);
+                                    } else {
                                         plutus_ctx->cost_models(*_cost_models);
-                                        _execute_plutus(_cfg, *plutus_ctx, tx_ctx.phase2_valid, diag);
+                                        _execute_plutus(_cfg, *plutus_ctx, tx_ctx.phase2_valid, programs);
                                     }
                                 }
                                 if (!tx_ctx.phase2_valid)
@@ -1016,67 +812,14 @@ namespace turbo::txwit {
                             }
                             txs.clear();
                             fees[pi] = collateral_fees;
-                            diag.total_ns.fetch_add(_diagnostic_elapsed_ns(task_start), std::memory_order_relaxed);
                         });
                     }
                 });
 
                 for (const auto &fee: fees)
                     part.collateral_fees += fee;
-                if (deferred) {
-                    deferred->work.seal([stats, id=part.part_id, epoch=part.epoch, rss_before_mb, done=std::move(deferred->done)] {
-                        _report_validation(*stats, id, epoch, rss_before_mb);
-                        done();
-                    });
-                } else {
-                    _report_validation(*stats, part.part_id, part.epoch, rss_before_mb);
-                }
-            }
-
-            static void _report_validation(const partition_stats &diagnostics, size_t id, uint64_t epoch, size_t rss_before_mb)
-            {
-                validation_partition_diagnostics_t total_diag {};
-                size_t nonempty_parts = 0;
-                size_t max_part_idx = 0;
-                for (size_t pi = 0; pi < diagnostics.size(); ++pi) {
-                    const auto &diag = diagnostics[pi];
-                    if (diag.txs)
-                        ++nonempty_parts;
-                    total_diag.io.compressed_bytes += diag.io.compressed_bytes;
-                    total_diag.io.serialized_bytes += diag.io.serialized_bytes;
-                    total_diag.io.decompress_ns += diag.io.decompress_ns;
-                    total_diag.io.deserialize_ns += diag.io.deserialize_ns;
-                    total_diag.txs += diag.txs;
-                    total_diag.plutus_txs += diag.plutus_txs;
-                    total_diag.deferred_plutus_txs += diag.deferred_plutus_txs;
-                    total_diag.deferred_plutus_bytes += diag.deferred_plutus_bytes;
-                    total_diag.prep_context_ns += diag.prep_context_ns;
-                    total_diag.invariants_ns += diag.invariants_ns;
-                    total_diag.plutus_prepare_ns += diag.plutus_prepare_ns;
-                    total_diag.plutus_evaluate_ns += diag.plutus_evaluate_ns;
-                    total_diag.total_ns += diag.total_ns;
-                    if (diag.total_ns > diagnostics[max_part_idx].total_ns)
-                        max_part_idx = pi;
-                }
-                const auto &max_diag = diagnostics[max_part_idx];
-                logger::debug(
-                    "txwit validation diagnostics batch: {} epoch: {} partitions: {} nonempty_parts: {} txs: {} plutus_txs: {} "
-                    "compressed_mib: {:.2f} serialized_mib: {:.2f} sum_decompress_ms: {:.3f} "
-                    "sum_deserialize_ms: {:.3f} sum_prep_context_ms: {:.3f} sum_invariants_ms: {:.3f} "
-                    "sum_plutus_prepare_ms: {:.3f} sum_plutus_evaluate_ms: {:.3f} "
-                    "sum_partition_ms: {:.3f} max_partition: {} max_partition_txs: {} max_partition_plutus_txs: {} "
-                    "max_partition_serialized_mib: {:.2f} max_partition_ms: {:.3f} rss_before_mb: {} rss_after_mb: {} peak_rss_mb: {} "
-                    "deferred_plutus_txs: {} estimated_deferred_plutus_mib: {:.2f}",
-                    id, epoch, diagnostics.size(), nonempty_parts, total_diag.txs, total_diag.plutus_txs,
-                    _diagnostic_mib(total_diag.io.compressed_bytes), _diagnostic_mib(total_diag.io.serialized_bytes),
-                    _diagnostic_ms(total_diag.io.decompress_ns),
-                    _diagnostic_ms(total_diag.io.deserialize_ns), _diagnostic_ms(total_diag.prep_context_ns),
-                    _diagnostic_ms(total_diag.invariants_ns), _diagnostic_ms(total_diag.plutus_prepare_ns),
-                    _diagnostic_ms(total_diag.plutus_evaluate_ns),
-                    _diagnostic_ms(total_diag.total_ns), max_part_idx, max_diag.txs, max_diag.plutus_txs,
-                    _diagnostic_mib(max_diag.io.serialized_bytes), _diagnostic_ms(max_diag.total_ns),
-                    rss_before_mb, memory::my_usage_mb(), memory::max_usage_mb(), total_diag.deferred_plutus_txs,
-                    _diagnostic_mib(total_diag.deferred_plutus_bytes));
+                if (deferred)
+                    deferred->work.seal(std::move(deferred->done));
             }
 
 #include <turbo/cardano/ledger/rules/block-body/limits.ipp>
@@ -1109,7 +852,7 @@ namespace turbo::txwit {
             throw;
         }
 
-        uint8_vector _read(const storage::chunk_info &chunk, stage1_batch_diagnostics_t &diag)
+        uint8_vector _read(const storage::chunk_info &chunk)
         {
             {
                 mutex::scoped_lock lk { _cache_mutex };
@@ -1120,14 +863,7 @@ namespace turbo::txwit {
                     return bytes;
                 }
             }
-            auto start = diagnostic_clock::now();
-            const auto compressed = file::read(_cr.full_path(chunk.rel_path()));
-            diag.input_read_ns += _diagnostic_elapsed_ns(start);
-            diag.input_compressed_bytes += compressed.size();
-            start = diagnostic_clock::now();
-            auto bytes = zstd::decompress(compressed);
-            diag.input_decompress_ns += _diagnostic_elapsed_ns(start);
-            return bytes;
+            return zstd::read(_cr.full_path(chunk.rel_path()));
         }
 
         void _prepare(const storage::chunk_cptr_list &batch, const size_t batch_no,
@@ -1140,39 +876,6 @@ namespace turbo::txwit {
             part.tasks = cfg.on_undo ? &cr.validation_tasks() : nullptr;
             part.begin = std::max(batch.front()->offset, cfg.replay_offset);
             part.check();
-            stage1_batch_diagnostics_t diag {
-                .epoch=cr.make_slot(batch.front()->first_slot).epoch(),
-                .chunks=batch.size(),
-                .rss_start_mb=memory::my_usage_mb(),
-                .rss_during_parse_max_mb=memory::my_usage_mb()
-            };
-            auto &pipeline_diag = _pipeline_diagnostics();
-            const auto active_stage1 = pipeline_diag.active_stage1.fetch_add(1, std::memory_order_relaxed) + 1;
-            _diagnostic_update_max(pipeline_diag.max_active_stage1, active_stage1);
-            scope_exit stage1_done { [&] {
-                const auto active_after = pipeline_diag.active_stage1.fetch_sub(1, std::memory_order_relaxed) - 1;
-                logger::debug(
-                    "txwit stage1 timing diagnostics batch: {} epoch: {} complete: {} chunks: {} blocks: {} txs: {} plutus_txs: {} invalid_txs: {} "
-                    "input_compressed_mib: {:.2f} input_serialized_mib: {:.2f} input_read_ms: {:.3f} input_decompress_ms: {:.3f} "
-                    "parse_ms: {:.3f} sort_ms: {:.3f} tx_serialized_mib: {:.2f} tx_compressed_mib: {:.2f} "
-                    "tx_serialize_ms: {:.3f} tx_compress_ms: {:.3f}",
-                    batch_no, diag.epoch, diag.complete, diag.chunks, diag.blocks, diag.txs, diag.plutus_txs, diag.invalid_txs,
-                    _diagnostic_mib(diag.input_compressed_bytes), _diagnostic_mib(diag.input_serialized_bytes),
-                    _diagnostic_ms(diag.input_read_ns), _diagnostic_ms(diag.input_decompress_ns),
-                    _diagnostic_ms(diag.parse_ns), _diagnostic_ms(diag.sort_ns),
-                    _diagnostic_mib(diag.tx_frame_serialized_bytes), _diagnostic_mib(diag.tx_frame_compressed_bytes),
-                    _diagnostic_ms(diag.tx_serialize_ns), _diagnostic_ms(diag.tx_compress_ns));
-                logger::debug(
-                    "txwit stage1 memory diagnostics batch: {} epoch: {} complete: {} timed_updates: {} utxo_updates: {} ref_script_uses: {} "
-                    "rss_start_mb: {} rss_parse_max_mb: {} rss_after_parse_mb: {} rss_after_tx_frames_mb: {} "
-                    "rss_after_handoff_mb: {} peak_rss_mb: {} active_stage1_before: {} "
-                    "active_stage1_after: {} peak_active_stage1: {}",
-                    batch_no, diag.epoch, diag.complete, diag.timed_updates, diag.utxo_updates, diag.ref_script_uses,
-                    diag.rss_start_mb, diag.rss_during_parse_max_mb, diag.rss_after_parse_mb, diag.rss_after_tx_frames_mb,
-                    memory::my_usage_mb(), memory::max_usage_mb(), active_stage1,
-                    active_after, pipeline_diag.max_active_stage1.load(std::memory_order_relaxed));
-            }};
-            part.part_id = batch_no;
             part.epoch = cr.make_slot(batch.front()->first_slot).epoch();
             part.finalize_after_batch = finalize_after_batch;
             if (checks)
@@ -1185,14 +888,10 @@ namespace turbo::txwit {
                 if (first_epoch != part.epoch || last_epoch != part.epoch) [[unlikely]]
                     throw error{"batch: {} contains data from multiple epochs: {}, {}, {}", batch_no, part.epoch, first_epoch, last_epoch};
 
-                const auto &data = storage.bytes.emplace_back(_read(chunk, diag));
-                diag.input_serialized_bytes += data.size();
-
-                const auto parse_start = diagnostic_clock::now();
+                const auto &data = storage.bytes.emplace_back(_read(chunk));
                 cbor::zero2::decoder dec { data };
                 while (!dec.done()) {
                     auto &block_tuple = dec.read();
-                    ++diag.blocks;
                     const auto offset = numeric_cast<uint64_t>(chunk.offset + block_tuple.data_begin() - data.data());
                     part.check();
                     if (offset < cfg.replay_offset || (cfg.to && offset >= cfg.to->end_offset)) {
@@ -1237,39 +936,19 @@ namespace turbo::txwit {
                         prepare(*blk);
                     }
                 }
-                diag.parse_ns += _diagnostic_elapsed_ns(parse_start);
-                diag.rss_during_parse_max_mb = std::max(diag.rss_during_parse_max_mb, memory::my_usage_mb());
             }
-            diag.rss_after_parse_mb = memory::my_usage_mb();
-            const auto sort_start = diagnostic_clock::now();
             _sort_updates(part);
-            diag.sort_ns = _diagnostic_elapsed_ns(sort_start);
-            diag.plutus_txs = part.stats.num_plutus_txs;
-            diag.invalid_txs = part.stats.num_invalid_txs;
-            diag.timed_updates = part.timed_updates.size();
-            diag.utxo_updates = part.utxos.size();
-            for (const auto &tx_part: part.txs)
-                diag.txs += tx_part.size();
-            for (const auto &ref_part: part.ref_script_parts)
-                diag.ref_script_uses += ref_part.uses.size();
             if (compress) {
                 for (size_t pi = 0; pi < batch_info::num_parts; ++pi) {
                     if (part.txs[pi].empty())
                         continue;
                     part.check();
-                    zstd_io_diagnostics_t tx_io_diag {};
-                    part.tx_frames[pi] = _diagnostic_encode_zstd(part.txs[pi], tx_io_diag);
-                    diag.tx_frame_compressed_bytes += tx_io_diag.compressed_bytes;
-                    diag.tx_frame_serialized_bytes += tx_io_diag.serialized_bytes;
-                    diag.tx_serialize_ns += tx_io_diag.serialize_ns;
-                    diag.tx_compress_ns += tx_io_diag.compress_ns;
+                    part.tx_frames[pi] = zstd::compress(zpp::serialize(part.txs[pi]), tx_frame_zstd_level);
                     std::vector<tx_context_t> {}.swap(part.txs[pi]);
                 }
                 if (!checks && part.signatures.raw_blocks.empty() && part.plutus_txs.empty())
                     part.storage.bytes.clear();
             }
-            diag.rss_after_tx_frames_mb = memory::my_usage_mb();
-            diag.complete = true;
         } catch (...) {
             part.fail();
             throw;

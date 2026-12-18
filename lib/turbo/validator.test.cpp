@@ -13,9 +13,11 @@
 #include <turbo/validator-undo.hpp>
 #include <array>
 #include <atomic>
+#include <future>
 #include <latch>
 #include <stdexcept>
 #include <system_error>
+#include <thread>
 
 namespace {
     using namespace turbo;
@@ -32,26 +34,28 @@ namespace {
 
 suite validator_suite = [] {
     "validator"_test = [] {
-        "witnesses follow ledger preparation in chain order and precede VRF"_test = [] {
+        "deferred VRF and witness checks follow preparation in chain order"_test = [] {
             scheduler sched{ 1 };
             std::string order;
-            sched.submit("vrf", validator::vrf_priority(0), [&] { order += 'v'; });
-            sched.submit("signature", validator::witness_priority(100), [&] { order += 's'; });
-            sched.submit("plutus", validator::witness_priority(10), [&] { order += 'p'; });
+            sched.submit("signature", validator::validation_priority(100), [&] { order += 's'; });
+            sched.submit("vrf", validator::validation_priority(50), [&] { order += 'v'; });
+            sched.submit("plutus", validator::validation_priority(10), [&] { order += 'p'; });
             sched.submit("prepare", 200, [&] { order += 'b'; });
             sched.process(false);
-            expect_equal(order, std::string{ "bpsv" });
-            expect(validator::witness_priority(UINT64_MAX) > validator::vrf_priority(0));
-            expect(validator::vrf_priority(1) > validator::vrf_priority(2));
+            expect_equal(order, std::string{ "bpvs" });
+            static_assert(validator::validation_priority(0) < 0);
+            static_assert(validator::validation_priority(UINT64_MAX) == INT64_MIN);
         };
         "validation publishes only after sealing and the last successful check"_test = [] {
             scheduler sched{ 1 };
             validator::validation_run run{ sched };
-            validator::validation_group segment{ run }, batch{ run };
+            validator::validation_group segment{ run }, witnesses{ run }, leaders{ run }, batch{ run };
             size_t published = 0;
-            auto vrf = segment.add_check();
+            auto vrf = leaders.add_check();
             batch.submit(0, "witness", 1, [] {});
-            batch.seal(segment.add_check());
+            batch.seal(witnesses.add_check());
+            witnesses.seal(segment.add_check());
+            leaders.seal(segment.add_check());
             segment.seal([&] { ++published; });
             vrf();
             expect_equal(published, 0U);
@@ -415,10 +419,10 @@ suite validator_suite = [] {
             expect_equal(restored.valid_end_offset(), 0U);
             expect_equal(restored.validator().undo_window().segments, 0U);
         };
-        "witness and undo admission counts five outstanding epochs independently of the security window"_test = [] {
+        "witness and undo admission counts two outstanding epochs independently of the security window"_test = [] {
             validator::undo_history_t history;
             const auto limit = history.max_inflight_epochs;
-            expect_equal(limit, 5U);
+            expect_equal(limit, 2U);
             for (size_t i = 0; i < limit; ++i) {
                 const auto epoch = 3 * i;
                 expect(!history.full(0, epoch));
@@ -437,6 +441,70 @@ suite validator_suite = [] {
             history.prune(6, 3);
             expect_equal(history.segments.front().begin, 2U);
             expect(!history.full(6, 3 * limit));
+        };
+        "parser admission follows ledger work with a minimum of 50 chunks"_test = [] {
+            static_assert(validator::validation_run::parse_window(1) == 50);
+            static_assert(validator::validation_run::parse_window(24) == 50);
+            static_assert(validator::validation_run::parse_window(34) == 51);
+            static_assert(validator::validation_run::parse_window(35) == 52);
+            scheduler sched{ 4 };
+            validator::validation_run run{ sched };
+            expect_equal(run.max_parse_chunks(), 50U);
+            for (uint64_t end = 10; end <= 500; end += 10)
+                expect(run.admit_parse(end));
+            const auto blocked = [&](uint64_t offset, auto release, bool admitted) {
+                std::latch started{ 1 };
+                std::promise<bool> result;
+                auto ready = result.get_future();
+                std::jthread producer{ [&](std::stop_token stop) {
+                    started.count_down();
+                    result.set_value(run.admit_parse(offset, stop));
+                } };
+                started.wait();
+                expect(ready.wait_for(std::chrono::milliseconds{ 10 }) == std::future_status::timeout);
+                release(producer);
+                expect(ready.wait_for(std::chrono::seconds{ 5 }) == std::future_status::ready);
+                producer.request_stop();
+                expect_equal(ready.get(), admitted);
+            };
+            run.continue_open_epoch(400, 500);
+            blocked(510, [&](auto &) { run.taken_through(200); }, true);
+            for (uint64_t end = 520; end <= 700; end += 10)
+                expect(run.admit_parse(end));
+            run.continue_open_epoch(400, 700);
+            blocked(710, [&](auto &) { run.taken_through(400); }, true);
+            for (uint64_t end = 720; end <= 900; end += 10)
+                expect(run.admit_parse(end));
+            run.continue_open_epoch(400, 890);
+            blocked(910, [&](auto &) { run.continue_open_epoch(400, 900); }, true);
+            blocked(920, [](auto &producer) { producer.request_stop(); }, false);
+            blocked(920, [&](auto &) { run.fail(410, std::make_exception_ptr(error("bad witness"))); }, false);
+            run.reset();
+            for (uint64_t end = 1; end <= 50; ++end)
+                expect(run.admit_parse(end));
+            blocked(51, [&](auto &) { run.finish_parsing(); }, false);
+        };
+        "bulk parser hands off each complete epoch once across a full window"_test = [] {
+            const auto &cfg = cardano::config::get();
+            std::vector<uint64_t> slots;
+            for (uint64_t i = 0; i < 60; ++i)
+                slots.emplace_back(i * cfg.byron_epoch_length);
+            const auto chain = gen_chain({ .slots=std::move(slots) });
+            const file::tmp_directory dir{ "validator-bulk-window" };
+            scheduler sched{ 4 };
+            file_remover remover;
+            chunk_registry cr{ dir.path(), { .ccfg=chain.cardano_cfg, .fr=remover, .sched=sched } };
+            progress_point target{ *chain.tip };
+            target.height = chain.tip->height + cfg.shelley_security_param + 1;
+            cr.accept_anything_or_throw({}, target, [&] {
+                for (const auto &block: chain.blocks) {
+                    const auto offset = cr.num_bytes();
+                    expect(cr.validation_tasks().admit_parse(offset + block->blk.raw().size())) << fatal;
+                    cr.add_buffer(offset, uint8_vector{ block->blk.raw() });
+                }
+            });
+            expect_equal(cr.valid_end_offset(), chain.data.size());
+            expect_equal(cr.validator().undo_window().segments, 3U);
         };
         "batch and single-block imports agree with a single chunk"_test = [] {
             const auto chain = gen_chain({ .height=3 });
@@ -1015,7 +1083,9 @@ suite validator_suite = [] {
         };
         "explicit startup revalidation visits each selected block once"_test = [] {
             const auto &cfg = cardano::config::get();
-            const auto chain = gen_chain({ .slots={ 0, cfg.byron_epoch_length + 2, cfg.shelley_epoch_length + 2 } });
+            const auto length = cfg.shelley_epoch_length;
+            const auto chain = gen_chain({ .slots={ 0, cfg.byron_epoch_length + 2, length + 2, length + 4, 2 * length, 3 * length, 4 * length } });
+            scheduler sched{ 4 };
             for (const bool indexed: { false, true }) {
                 const file::tmp_directory dir { "validator-single-replay" };
                 file_remover remover;
@@ -1027,18 +1097,18 @@ suite validator_suite = [] {
                 }
                 if (indexed) {
                     fixture.save_unvalidated();
-                    auto old = validator::snapshot { 1, offset, chain.tip->slot, true }.to_json();
+                    auto old = validator::snapshot { 4, offset, chain.tip->slot, true }.to_json();
                     old["formatVersion"] = validator::metadata_version - 1;
                     std::filesystem::create_directories(dir.path() + "/validate");
                     json::save_pretty(dir.path() + "/validate/state.json", json::array { old });
                 }
                 std::atomic_size_t visits = 0;
                 const chunk_processor observer { .on_block_validate=[&](const auto &) { ++visits; } };
-                chunk_registry_settings_t settings { .ccfg=chain.cardano_cfg, .fr=remover,
+                chunk_registry_settings_t settings { .ccfg=chain.cardano_cfg, .fr=remover, .sched=sched,
                     .revalidate=revalidation_t { {}, &observer } };
                 {
                     chunk_registry cr { dir.path(), settings };
-                    expect_equal(visits.load(), 3U);
+                    expect_equal(visits.load(), chain.blocks.size());
                     expect_equal(cr.tip(), chain.tip);
                     expect_equal(cr.valid_end_offset(), chain.data.size());
                 }

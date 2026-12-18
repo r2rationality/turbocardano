@@ -8,7 +8,6 @@
 
             void _validate_reference_scripts(batch_info &part) const
             {
-                timer t { fmt::format("txwit batch: {} epoch: {} validate reference scripts", part.part_id, part.epoch), logger::level::debug };
                 static constexpr size_t max_ref_script_size_per_tx = 200 * 1024;
                 static constexpr size_t max_ref_script_size_per_block = 1024 * 1024;
                 part.ref_script_sizes.clear();
@@ -19,15 +18,6 @@
                     throw error{
                         "invalid number of reference-script join partitions: {} (expected: {})",
                         part.ref_script_parts.size(), batch_info::num_parts};
-                size_t num_uses = 0;
-                size_t num_produced = 0;
-                size_t num_consumed = 0;
-                for (const auto &ref_part: part.ref_script_parts) {
-                    num_uses += ref_part.uses.size();
-                    num_produced += ref_part.produced.size();
-                    num_consumed += ref_part.consumed.size();
-                }
-                const auto rss_before_mb = memory::my_usage_mb();
 
                 // A TXO can be referenced from several hash partitions, so each partition
                 // contributes independently to the transaction totals. The batch-local
@@ -44,7 +34,6 @@
 
                 static const std::string task_id { "validate-reference-scripts" };
                 auto &sched = _cr.sched();
-                const auto join_start = diagnostic_clock::now();
                 part.wait_all(sched, task_id, [&](const auto &submit) {
                     for (size_t pi = 0; pi < batch_info::num_parts; ++pi) {
                         if (part.ref_script_parts[pi].uses.empty())
@@ -137,10 +126,7 @@
                         });
                     }
                 });
-                const auto join_ns = _diagnostic_elapsed_ns(join_start);
 
-                const auto reduce_start = diagnostic_clock::now();
-                timer reduce_timer { fmt::format("txwit batch: {} epoch: {} seq reduce reference scripts", part.part_id, part.epoch), logger::level::debug };
                 for (const auto &block: part.ref_script_blocks) {
                     const auto block_tx_end = static_cast<size_t>(block.first_tx_idx) + block.num_txs;
                     if (block_tx_end > num_txs) [[unlikely]]
@@ -165,11 +151,4 @@
                     if (_cfg.mode == validation_mode::block)
                         rules::validate_block_references(block.slot, block_script_size, max_ref_script_size_per_block);
                 }
-                logger::debug(
-                    "txwit reference-script diagnostics batch: {} epoch: {} blocks: {} txs: {} uses: {} produced: {} consumed: {} "
-                    "join_ms: {:.3f} reduce_ms: {:.3f} rss_before_mb: {} rss_after_mb: {} peak_rss_mb: {}",
-                    part.part_id, part.epoch, part.ref_script_blocks.size(), part.ref_script_txs.size(),
-                    num_uses, num_produced, num_consumed, _diagnostic_ms(join_ns),
-                    _diagnostic_ms(_diagnostic_elapsed_ns(reduce_start)), rss_before_mb,
-                    memory::my_usage_mb(), memory::max_usage_mb());
             }

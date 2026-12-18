@@ -217,22 +217,31 @@ namespace turbo::validator {
                 return;
             _next_tasks.clear();
             storage::replay_batch_t batch { _cr.sched() };
+            size_t pending_chunks = 0;
             const auto apply_window = [&] {
                 batch.drain();
                 _drain_validation(true);
+                pending_chunks = 0;
             };
             auto it = _cr.find_offset_it(state_start_offset);
             for (; it != _cr.chunks().end() && it->second.offset < target_offset; ++it) {
                 const auto &chunk = it->second;
                 const auto epoch = _cr.make_slot(chunk.first_slot).epoch();
-                if (_next_tasks.size() >= undo_history_t::max_inflight_epochs && !_next_tasks.contains(epoch))
+                if (pending_chunks >= _tasks.max_parse_chunks() && (_next_tasks.size() > 1 || !_next_tasks.contains(epoch))) {
+                    auto tail = _next_tasks.extract(epoch);
                     apply_window();
+                    if (tail) {
+                        pending_chunks = tail.mapped().chunks.size();
+                        _next_tasks.insert(std::move(tail));
+                    }
+                }
                 batch.admit(chunk.data_size, chunk.compressed_size);
                 const auto offset = std::max(chunk.offset, state_start_offset);
                 const auto first = std::ranges::lower_bound(chunk.blocks, offset, {}, &storage::block_info::offset);
                 if (first == chunk.blocks.end() || first->offset != offset) [[unlikely]]
                     throw error("snapshot does not end at a block boundary");
                 _next_tasks[epoch].chunks.emplace_back(&chunk);
+                ++pending_chunks;
                 const auto chunk_path = _cr.full_path(chunk.rel_path());
                 _tasks.submit(offset, "parse-replay", 100, [this, &chunk, offset, chunk_path] {
                     index::chunk_updates updates;
@@ -276,7 +285,7 @@ namespace turbo::validator {
             mutex::unique_lock lk { _next_task_mutex };
             auto &chunks = _next_tasks[epoch].chunks;
             chunks.insert(chunks.end(), info.chunks().begin(), info.chunks().end());
-            _schedule_validation(false);
+            _schedule_validation();
         }
 
         cardano::amount unspent_reward(const cardano::stake_ident &id) const
@@ -584,7 +593,7 @@ namespace turbo::validator {
                 const auto before = my_end_offset();
                 {
                     mutex::unique_lock lk{ _next_task_mutex };
-                    _schedule_validation(replaying);
+                    _schedule_validation();
                 }
                 _cr.sched().process(true);
                 if (my_end_offset() == before && _has_work()) [[unlikely]]
@@ -630,23 +639,21 @@ namespace turbo::validator {
             return !_tasks.cancelled(work.chunks[work.next]->offset);
         }
 
-        void _schedule_validation(const bool replaying)
+        void _schedule_validation()
         {
             if (!_has_work() || _validation_running.exchange(true))
                 return;
-            _cr.sched().submit(std::string{ validate_task }, 400, [this, replaying] {
+            _cr.sched().submit(std::string{ validate_task }, 400, [this] {
                 try {
                     mutex::unique_lock lk{ _next_task_mutex };
                     while (_has_work()) {
                         const auto valid = my_end_offset();
-                        if (_undo.full(valid, _next_tasks.begin()->first)) {
-                            if (!replaying)
-                                _cr.request_commit();
+                        if (_undo.full(valid, _next_tasks.begin()->first))
                             break;
-                        }
                         epoch_work_t work;
                         const auto epoch = _take_work(work);
                         lk.unlock();
+                        _tasks.taken_through(work.chunks.back()->end_offset());
                         _undo.prune(valid, _cr.config().shelley_security_param);
                         _tasks.check(_state.end_offset());
                         _apply_ledger_state_updates_for_epoch(epoch, work);
@@ -664,21 +671,15 @@ namespace turbo::validator {
 
         using block_list_t = std::vector<const storage::block_info *>;
 
-        void _seal_segment(const validation_group &checks, const block_list_t &blocks)
+        void _publish_segment(subchain chain)
         {
-            const auto &first = *blocks.front();
-            const auto &last = *blocks.back();
-            checks.seal([this, chain=subchain{ first.offset, last.end_offset() - first.offset,
-                    blocks.size(), blocks.size(), first.slot, first.hash, last.slot, last.hash }]() mutable {
-                const auto end = chain.end_offset();
-                const auto valid = _state.add_subchain(std::move(chain));
-                if (valid && valid->end_offset >= end && _cr.tx()) {
-                    _cr.report_progress("validate", { valid->slot, valid->end_offset });
-                    // Refill a full epoch window as soon as its oldest gap closes.
-                    mutex::unique_lock lk{ _next_task_mutex };
-                    _schedule_validation(false);
-                }
-            });
+            const auto end = chain.end_offset();
+            const auto valid = _state.add_subchain(std::move(chain));
+            if (valid && valid->end_offset >= end && _cr.tx()) {
+                _cr.report_progress("validate", { valid->slot, valid->end_offset });
+                mutex::unique_lock lk{ _next_task_mutex };
+                _schedule_validation();
+            }
         }
 
         void _apply_ledger_state_updates_for_epoch(const uint64_t epoch, const epoch_work_t &work)
@@ -695,8 +696,12 @@ namespace turbo::validator {
                 if (_state.end_offset() != segment.end || segment.end <= begin) [[unlikely]]
                     throw error{"ledger update ended at {}, expected {}", _state.end_offset(), segment.end};
                 _tasks.check(begin);
-                segment.num_blocks = _process_vrf_update_chunks(begin, work, checks);
+                auto chain = _process_vrf_update_chunks(begin, work, checks);
+                segment.num_blocks = chain.num_blocks;
                 _undo.num_blocks += segment.num_blocks;
+                checks.seal([this, chain=std::move(chain)]() mutable {
+                    _publish_segment(std::move(chain));
+                });
             } catch (...) {
                 if (_tasks.limit() >= segment.end)
                     _tasks.fail(begin);
@@ -769,7 +774,7 @@ namespace turbo::validator {
             }
         }
 
-        size_t _process_vrf_update_chunks(const uint64_t epoch_min_offset, const epoch_work_t &work,
+        subchain _process_vrf_update_chunks(const uint64_t epoch_min_offset, const epoch_work_t &work,
             const validation_group &checks)
         {
             const auto epoch = _state.epoch();
@@ -780,10 +785,12 @@ namespace turbo::validator {
                         blocks->emplace_back(&block);
             if (blocks->empty() || blocks->front()->offset != epoch_min_offset) [[unlikely]]
                 throw error("ledger segment does not start on a block boundary");
-            if (std::ranges::all_of(*blocks, [](const auto *block) { return block->era < 2; })) {
-                _seal_segment(checks, *blocks);
-                return blocks->size();
-            }
+            const auto &first = *blocks->front();
+            const auto &last = *blocks->back();
+            const subchain chain{ first.offset, last.end_offset() - first.offset,
+                blocks->size(), blocks->size(), first.slot, first.hash, last.slot, last.hash };
+            if (std::ranges::all_of(*blocks, [](const auto *block) { return block->era < 2; }))
+                return chain;
             const auto vrf_updates_ptr = std::make_shared<std::vector<index::vrf::item>>();
             if (work.chunks.size() > 1)
                 vrf_updates_ptr->reserve(blocks->size());
@@ -816,7 +823,8 @@ namespace turbo::validator {
             static const std::string task_name{validate_leaders_task};
             for (size_t start = 0; start < vrf_updates_ptr->size(); start += batch_size) {
                 auto end = std::min(start + batch_size, vrf_updates_ptr->size());
-                _tasks.submit(blocks->at(start)->offset, task_name, vrf_priority(epoch),
+                const auto offset = blocks->at(start)->offset;
+                _tasks.submit(offset, task_name, validation_priority(offset),
                     [this, epoch, blocks, vrf_updates_ptr, pool_dist_ptr, genesis_delegs_ptr, decentralization,
                         active_protocol_ver, nonce_epoch, uc_nonce, uc_leader, start, end, done=checks.add_check()] {
                     size_t next = start;
@@ -831,8 +839,7 @@ namespace turbo::validator {
                     }
                 });
             }
-            _seal_segment(checks, *blocks);
-            return blocks->size();
+            return chain;
         }
     };
 

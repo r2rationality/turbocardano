@@ -61,8 +61,12 @@ namespace turbo::plutus {
         allocator &operator=(const allocator &) =delete;
         allocator &operator=(allocator &&o) =delete;
 
-        allocator():
-            _mr { std::make_unique<std::pmr::monotonic_buffer_resource>(0x800000, my_resource::get()) },
+        allocator(): allocator{0x800000, my_resource::get()}
+        {
+        }
+
+        allocator(size_t initial_bytes, std::pmr::memory_resource *upstream):
+            _mr { std::make_unique<std::pmr::monotonic_buffer_resource>(initial_bytes, upstream) },
             _ptrs { _mr.get() }
         {
         }

@@ -388,7 +388,7 @@ namespace turbo {
         progress_point add_buffer_trusted(uint64_t offset, buffer uncompressed, buffer compressed, int32_t compression_level=0);
         // Consumes the compressed allocation after writing, before parsing.
         progress_point add_buffer_trusted(uint64_t offset, buffer uncompressed, uint8_vector &&compressed, int32_t compression_level=0);
-        void add_file(uint64_t offset, const std::string &local_path, int32_t compression_level=0);
+        void add_file(uint64_t offset, const std::string &local_path, int32_t compression_level=0, size_t expected_size=0);
         // Ingestion requires an explicit target; a target at slot zero is valid.
         [[nodiscard]] std::exception_ptr accept_progress(const cardano::optional_point &start, const progress_point &target,
             const std::function<void()> &action);
