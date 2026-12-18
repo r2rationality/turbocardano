@@ -10,9 +10,6 @@
 #include <turbo/chunk-registry.hpp>
 
 namespace turbo::sync {
-    using validation_mode_t = validator::validation_mode;
-    extern validation_mode_t validation_mode_from_text(std::string_view);
-
     struct peer_info {
         virtual ~peer_info() =default;
         virtual std::string id() const =0;
@@ -28,9 +25,6 @@ namespace turbo::sync {
         chunk_registry &local_chain() noexcept;
         cardano::network::peer_selection &peer_list() noexcept;
     protected:
-        [[nodiscard]] std::exception_ptr accept_progress(const cardano::optional_point &start, const progress_point &target,
-            const std::function<void()> &action);
-        virtual void cancel_tasks(uint64_t max_valid_offset) =0;
         // True when the slot limit was observed, including a limit between blocks.
         virtual bool sync_attempt(peer_info &peer, cardano::optional_slot max_slot) =0;
         virtual void wait_before_retry(std::chrono::milliseconds delay);

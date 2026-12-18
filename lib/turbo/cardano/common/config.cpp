@@ -592,7 +592,7 @@ namespace turbo::cardano {
 
     config::config(
             std::shared_ptr<const immutable> immutable_,
-            const std::optional<uint64_t> shelley_start_slot_) noexcept:
+            const uint64_t shelley_start_slot_) noexcept:
         _immutable { std::move(immutable_) },
         byron_genesis_hash { _immutable->byron_genesis_hash },
         byron_protocol_magic { _immutable->byron_protocol_magic },
@@ -635,25 +635,25 @@ namespace turbo::cardano {
         conway_committee_members { _immutable->conway_committee_members },
         conway_committee_threshold { _immutable->conway_committee_threshold },
         conway_constitution { _immutable->conway_constitution },
-        _mutable { shelley_start_slot_ }
+        _shelley_start_slot { shelley_start_slot_ }
     {
     }
 
     config::config(const configs &cfg):
-        config { std::make_shared<immutable>(cfg), std::nullopt }
+        config { std::make_shared<immutable>(cfg), unknown_slot }
     {
         reset_shelley_start_epoch();
     }
 
     config::config(const config &o):
-        config { o._immutable, o._mutable.shelley_start_slot }
+        config { o._immutable, o._shelley_start_slot.load(std::memory_order_relaxed) }
     {
     }
 
     config::config(config &&o) noexcept:
         // Keep the source's reference facade valid as well. Sharing the
         // immutable payload is still constant-time and avoids every deep copy.
-        config { o._immutable, o._mutable.shelley_start_slot }
+        config { o._immutable, o._shelley_start_slot.load(std::memory_order_relaxed) }
     {
     }
 
@@ -668,12 +668,12 @@ namespace turbo::cardano {
 
     void config::set_shelley_start_epoch(const uint64_t epoch) const
     {
-        if (epoch > std::numeric_limits<uint64_t>::max() / byron_epoch_length) [[unlikely]]
+        if (epoch > (unknown_slot - 1) / byron_epoch_length) [[unlikely]]
             throw error{"Shelley start epoch {} overflows the slot number", epoch};
         const auto slot = epoch * byron_epoch_length;
         if (byron_slot_duration && slot > (std::numeric_limits<uint64_t>::max() - byron_start_time) / byron_slot_duration) [[unlikely]]
             throw error{"Shelley start epoch {} overflows the timestamp", epoch};
-        _mutable.shelley_start_slot = slot;
+        _shelley_start_slot.store(slot, std::memory_order_relaxed);
     }
 
     void config::reset_shelley_start_epoch() const
@@ -685,6 +685,6 @@ namespace turbo::cardano {
         else if (byron_genesis_hash == mainnet_byron_hash && shelley_genesis_hash == mainnet_shelley_hash)
             set_shelley_start_epoch(208);
         else
-            _mutable.shelley_start_slot.reset();
+            _shelley_start_slot.store(unknown_slot, std::memory_order_relaxed);
     }
 }

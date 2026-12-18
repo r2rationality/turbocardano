@@ -73,6 +73,7 @@ namespace turbo::parallel {
                 // then write the actual data
                 for (const auto &buf: _buffers)
                     ws.write(buf);
+                ws.close();
             }
             // ensures the correct file exists only if the whole saving procedure is successful
             std::filesystem::rename(tmp_path, path);

@@ -315,29 +315,28 @@ suite chunk_registry_suite = [] {
         };
 
         "startup replay preserves the registered chain across an interrupted prefix commit"_test = [] {
-            const auto chain = sync::gen_chain({ .height=1 });
-            const auto slot = chain.cardano_cfg.shelley_epoch_length;
-            const auto second = successor_bytes(chain.cardano_cfg, *chain.blocks.front()->blk, slot);
+            const auto slot = cardano::config::get().shelley_epoch_length;
+            const auto chain = sync::gen_chain({ .slots={ 0, slot } });
+            const auto first = chain.blocks.front()->blk.raw();
             const file::tmp_directory dir{ "chunk-registry-startup-prefix" };
             file_remover remover;
-            chunk_registry_settings_t settings{ .validate_vrf=false, .ccfg=chain.cardano_cfg, .fr=remover,
-                .validation=validator::validation_mode::none };
+            const chunk_registry_settings_t settings{ .ccfg=chain.cardano_cfg, .fr=remover };
+            const auto state = dir.path() + "/compressed/state.bin";
+            const auto source = dir.path() + "/compressed/revalidate-source.bin";
             cardano::optional_point target;
+            uint8_vector prefix;
             {
                 chunk_registry cr{ dir.path(), settings };
-                cr.accept_anything_or_throw({}, progress_point{ slot }, [&] {
-                    cr.add_buffer(0, chain.data);
-                    cr.add_buffer(chain.data.size(), second);
+                cr.accept_anything_or_throw({}, progress_point{ slot }, [&] { cr.add_buffer(0, uint8_vector{ first }); });
+                prefix = file::read(state);
+                cr.accept_anything_or_throw(cr.tip(), progress_point{ slot }, [&] {
+                    cr.add_buffer(first.size(), uint8_vector{ chain.blocks.back()->blk.raw() });
                 });
                 target = cr.tip();
             }
+            std::filesystem::copy_file(state, source);
+            file::write(state, prefix);
             json::save_pretty(dir.path() + "/validate/state.json", json::array{});
-            const auto source = dir.path() + "/compressed/revalidate-source.bin";
-            settings.max_undo_bytes = 1;
-            expect(throws([&] { chunk_registry interrupted{ dir.path(), settings }; }));
-            expect(std::filesystem::exists(source));
-            remover.remove();
-            settings.max_undo_bytes = 0;
             chunk_registry recovered{ dir.path(), settings };
             expect_equal(recovered.tip(), target);
             expect(!std::filesystem::exists(source));
@@ -495,13 +494,14 @@ suite chunk_registry_suite = [] {
 
         "store opens require repair without modifying files"_test = [] {
             const auto chain = sync::gen_chain({ .height=2 });
-            enum class damage_t { temporary, orphan, missing_chunk, compression_metadata, pending_state,
+            enum class damage_t { temporary, orphan, missing_chunk, compression_metadata, unversioned_index, pending_state,
                 ledger_metadata, ledger_slot, deletion_mark, snapshot_deletion_mark, temporary_registry, restore_state };
             const std::pair<damage_t, const char *> cases[] {
                 { damage_t::temporary, "temporary chunk" },
                 { damage_t::orphan, "orphan chunk" },
                 { damage_t::missing_chunk, "missing chunk" },
                 { damage_t::compression_metadata, "compression metadata" },
+                { damage_t::unversioned_index, "unversioned registry metadata" },
                 { damage_t::pending_state, "pending state" },
                 { damage_t::ledger_metadata, "ledger metadata" },
                 { damage_t::ledger_slot, "ledger slot" },
@@ -547,7 +547,11 @@ suite chunk_registry_suite = [] {
                     case damage_t::compression_metadata: {
                         auto chunks = turbo::zpp::load<storage::chunk_map>(state_path);
                         ++chunks.begin()->second.compressed_size;
-                        turbo::zpp::save(state_path, chunks);
+                        storage::save_fixture_index(state_path, chunks);
+                        break;
+                    }
+                    case damage_t::unversioned_index: {
+                        turbo::zpp::save(state_path, turbo::zpp::load<storage::chunk_map>(state_path));
                         break;
                     }
                     case damage_t::pending_state:
@@ -1083,10 +1087,9 @@ suite chunk_registry_suite = [] {
         };
 
         "epoch notifications wait for contiguous chunks and flush the final epoch"_test = [] {
-            const auto chain = sync::gen_chain({ .height=1 });
+            const auto next_slot = cardano::config::get().shelley_epoch_length;
+            const auto chain = sync::gen_chain({ .slots={ 0, next_slot } });
             const auto first = chain.blocks.front()->blk.raw();
-            const auto next_slot = chain.cardano_cfg.shelley_epoch_length;
-            const auto second = successor_bytes(chain.cardano_cfg, *chain.blocks.front()->blk, next_slot);
             const file::tmp_directory dir { "chunk-registry-epoch-notifications" };
             std::vector<uint64_t> epochs;
             uint64_t notified_bytes = 0;
@@ -1096,17 +1099,17 @@ suite chunk_registry_suite = [] {
                     notified_bytes += info.size();
                 }
             };
-            chunk_registry cr { dir.path(), chunk_registry_settings_t { .validate_vrf=false, .ccfg=chain.cardano_cfg } };
+            chunk_registry cr { dir.path(), chunk_registry_settings_t { .ccfg=chain.cardano_cfg } };
             cr.register_processor(observer);
             cr.accept_anything_or_throw({}, progress_point { next_slot + 1 }, [&] {
-                cr.add_buffer(first.size(), second);
+                cr.add_buffer(first.size(), uint8_vector { chain.blocks.back()->blk.raw() });
                 expect(epochs.empty());
                 cr.add_buffer(0, uint8_vector { first });
                 expect(epochs == std::vector<uint64_t> { 0 });
                 expect_equal(notified_bytes, first.size());
             });
             expect(epochs == std::vector<uint64_t> { 0, 1 });
-            expect_equal(notified_bytes, first.size() + second.size());
+            expect_equal(notified_bytes, chain.data.size());
             expect_equal(cr.num_bytes(), notified_bytes);
         };
 

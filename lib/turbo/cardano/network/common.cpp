@@ -93,11 +93,11 @@ namespace turbo::cardano::network {
                 _conn.reset();
                 std::rethrow_exception(idle_failure);
             }
-            _check_stop(stop);
-            _check_stop(_stop);
             try {
                 return f.get();
             } catch (const boost::system::system_error &ex) {
+                _check_stop(stop);
+                _check_stop(_stop);
                 _rethrow_transport_error(ex);
             }
         }
@@ -105,9 +105,11 @@ namespace turbo::cardano::network {
         void process_impl(scheduler *sched, asio::worker *iow)
         {
             static constexpr std::chrono::milliseconds wait_period { 100 };
+            const auto poll = iow ? std::chrono::milliseconds{ 0 }
+                : sched && sched->num_workers() == 1 ? std::chrono::milliseconds{ 1 } : wait_period;
             std::scoped_lock lk { _futures_mutex };
             for (const auto &f: _futures) {
-                while (f.wait_for(std::chrono::milliseconds { 0 }) != std::future_status::ready) {
+                while (f.wait_for(poll) != std::future_status::ready) {
                     if (sched)
                         sched->process_once();
                     if (iow)
@@ -213,14 +215,20 @@ namespace turbo::cardano::network {
         static void _check_stop(const std::stop_token stop)
         {
             if (stop.stop_requested())
-                throw error{"network operation stopped"};
+                throw request_stopped{};
         }
 
         std::exception_ptr _current_request_error() const
         {
-            if (_stop.stop_requested())
-                return std::make_exception_ptr(error{"network operation stopped"});
-            return std::current_exception();
+            if (!_stop.stop_requested())
+                return std::current_exception();
+            try {
+                throw;
+            } catch (const boost::system::system_error &) {
+                return std::make_exception_ptr(request_stopped{});
+            } catch (...) {
+                return std::current_exception();
+            }
         }
 
         [[noreturn]] static void _rethrow_transport_error(const boost::system::system_error &ex)
@@ -503,8 +511,7 @@ namespace turbo::cardano::network {
             auto last_keepalive = std::chrono::steady_clock::now();
             const auto request_started = last_keepalive;
             for (;;) {
-                if (stop.stop_requested())
-                    throw error{"ChainSync stopped"};
+                _check_stop(stop);
                 while (const auto message = pending.next()) {
                     if (result) [[unlikely]]
                         throw error{"unsolicited ChainSync response"};

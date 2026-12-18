@@ -287,6 +287,9 @@ suite cardano_ledger_state_suite = [] {
             st.save_zpp(path.path());
             st.load_zpp(path.path());
             expect(!st.has_pool(fixture.pool_id));
+            const auto tick = st.advance_slot(cfg.shelley_epoch_length + cfg.shelley_rewards_ready_slot);
+            expect(fatal(tick.size() == 1));
+            st.rollback(update_undo_t::decode(tick.front().encode()));
             (void)st.to_cbor({});
             st.rollback(update_undo_t::decode(boundary.encode()));
             expect(st.has_pool(fixture.pool_id));

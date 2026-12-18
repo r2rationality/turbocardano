@@ -179,17 +179,16 @@ namespace turbo::storage {
     using chunk_cptr_list = std::vector<const chunk_info *>;
     using chunk_map = std::map<uint64_t, chunk_info>;
 
-    inline bool matches_block_boundary(const chunk_map &chunks, const uint64_t end, const uint64_t slot)
+    inline bool matches_block_boundary(const chunk_map &chunks, const uint64_t end, const cardano::point2 &point)
     {
-        if (!end) {
-            return slot == 0;
-        }
+        if (!end)
+            return false;
         const auto chunk = chunks.lower_bound(end - 1);
         if (chunk == chunks.end()) {
             return false;
         }
         const auto &blocks = chunk->second.blocks;
         const auto block = std::ranges::lower_bound(blocks, end, {}, &block_info::end_offset);
-        return block != blocks.end() && block->end_offset() == end && block->slot == slot;
+        return block != blocks.end() && block->end_offset() == end && block->point2() == point;
     }
 }

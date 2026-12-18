@@ -90,6 +90,8 @@ namespace turbo::cardano::network {
         // Called by the sole chain writer after all validation and commit work.
         void publish(const optional_point &intersection)
         {
+            if (_cr->tx() || _cr->valid_end_offset() != _cr->num_bytes()) [[unlikely]]
+                throw error("only committed, fully validated chains can be published");
             // The live writer bounds fragmentation before publishing the new view.
             // Existing readers retain pins on the files in their previous views.
             if (_cr->continuous())

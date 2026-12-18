@@ -73,14 +73,11 @@ namespace turbo::cli::node_api {
             cmd.opts.emplace("peer-host", "follow this peer instead of a random topology peer");
             cmd.opts.try_emplace("peer-port", "upstream peer TCP port", "3001");
             cmd.opts.try_emplace("snapshot-interval", "minimum seconds between live snapshots", "600");
-            cmd.opts.try_emplace("validation", "follower validation (full)", "full");
         }
 
         void run(const arguments &args, const options &opts) const override
         {
             const auto &data_dir = args.at(0);
-            if (opts.at("validation").value() != "full") [[unlikely]]
-                throw error{"following requires full validation"};
             const auto ip = opts.at("ip").value();
             const auto port = opts.at("port").value();
             const auto positive_size = [&](const std::string &name) {

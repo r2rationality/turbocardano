@@ -59,10 +59,6 @@ namespace {
         std::function<void()> _on_retry {};
         bool _fail_after_progress;
 
-        void cancel_tasks(uint64_t) override
-        {
-        }
-
         void wait_before_retry(std::chrono::milliseconds) override
         {
         }
@@ -94,7 +90,7 @@ suite turbo_sync_base_suite = [] {
                 const file::tmp_directory dir { "sync-final-snapshot" };
                 const auto chain = gen_chain({ .height=3 });
                 file_remover remover;
-                chunk_registry cr { dir.path(), chunk_registry_settings_t { .validate_vrf=false, .ccfg=chain.cardano_cfg, .fr=remover, .validation=validation_mode_t::none } };
+                chunk_registry cr { dir.path(), chunk_registry_settings_t { .ccfg=chain.cardano_cfg, .fr=remover } };
                 const auto split = chain.blocks.front()->blk.raw().size();
                 uint8_vector first { static_cast<buffer>(chain.data).subbuf(0, split) };
                 uint8_vector second { static_cast<buffer>(chain.data).subbuf(split) };
@@ -112,40 +108,82 @@ suite turbo_sync_base_suite = [] {
                 expect_equal(cr.validator().snapshots().rbegin()->end_offset, cr.num_bytes());
             }
         };
-        "non-transient action and commit failures stop retries after progress"_test = [] {
-            for (const bool fail_commit: { false, true }) {
+        "a rejected replacement keeps its peer intersection and consumes a retry"_test = [] {
+            const file::tmp_directory dir{ "sync-rejected-replacement" };
+            const auto chain = gen_chain({ .height=3 });
+            chunk_registry cr{ dir.path(), chunk_registry_settings_t{ .ccfg=chain.cardano_cfg } };
+            cr.accept_anything_or_throw({}, *chain.tip, [&] { cr.add_buffer(0, chain.data); });
+            const auto selected = cr.tip();
+            const optional_point intersection{ cr.find_block_by_offset(0).point() };
+            auto peer = std::make_shared<test_peer_info>(*chain.tip);
+            peer->intersection(intersection);
+            size_t attempts = 0;
+            partial_progress_syncer syncer{ cr, {}, {}, {}, [&] {
+                expect_equal(peer->intersection(), intersection);
+                if (++attempts > 3)
+                    throw std::logic_error{ "unexpected extra retry" };
+                throw cardano::network::transient_error{ "interrupted replacement" };
+            } };
+            expect(throws<cardano::network::transient_error>([&] { syncer.sync(peer); }));
+            expect_equal(attempts, 3U);
+            expect_equal(peer->intersection(), intersection);
+            expect_equal(cr.tip(), selected);
+            expect(fatal(!cr.validator().snapshots().empty()));
+            expect_equal(cr.validator().snapshots().back().end_offset, selected->end_offset);
+        };
+        "terminal sync failures preserve the error and checkpoint accepted progress when possible"_test = [] {
+            enum class fault { action, commit, snapshot };
+            for (const auto fail: { fault::action, fault::commit, fault::snapshot }) {
                 const file::tmp_directory dir { "sync-permanent-failure" };
                 const auto chain = gen_chain({ .height=3 });
                 file_remover remover;
                 chunk_registry cr { dir.path(), chunk_registry_settings_t {
-                    .validate_vrf=false, .ccfg=chain.cardano_cfg, .fr=remover, .validation=validation_mode_t::none } };
+                    .ccfg=chain.cardano_cfg, .fr=remover } };
                 const auto first = chain.blocks.front()->blk.raw();
                 const auto obsolete = dir.path() + "/obsolete";
                 file::write(obsolete, std::string_view{"obsolete"});
                 size_t retries = 0;
                 partial_progress_syncer syncer { cr, uint8_vector{first}, {}, obsolete, [&] { ++retries; } };
-                if (fail_commit)
+                if (fail == fault::commit)
                     cr.before_commit([] { throw std::logic_error{"commit failed"}; });
                 else
                     syncer.failure = std::make_exception_ptr(std::logic_error{"action failed"});
+                if (fail == fault::snapshot)
+                    std::filesystem::create_directory(dir.path() + "/validate/state.json.tmp");
                 auto peer = std::make_shared<test_peer_info>(*chain.tip);
                 expect(throws<std::logic_error>([&] { syncer.sync(peer); }));
                 expect_equal(retries, 0);
-                expect_equal(cr.valid_end_offset(), fail_commit ? 0 : first.size());
+                expect_equal(cr.valid_end_offset(), fail == fault::commit ? 0 : first.size());
                 expect(!cr.tx());
+                const auto snapshots = cr.validator().snapshots();
+                expect(fatal(snapshots.size() == (fail == fault::action ? 1U : 0U)));
+                if (fail == fault::action)
+                    expect_equal(snapshots.front().end_offset, first.size());
             }
         };
-        "witness validation modes"_test = [] {
-            expect(validation_mode_from_text("full") == validation_mode_t::full);
-            expect(validation_mode_from_text("none") == validation_mode_t::none);
-            expect(throws([] { validation_mode_from_text("turbo"); }));
+        "exhausted network retries checkpoint the last accepted progress"_test = [] {
+            const file::tmp_directory dir{ "sync-retry-snapshot" };
+            const auto chain = gen_chain({ .height=3 });
+            chunk_registry cr{ dir.path(), chunk_registry_settings_t{ .ccfg=chain.cardano_cfg } };
+            const auto first = chain.blocks.front()->blk.raw();
+            const auto obsolete = dir.path() + "/obsolete";
+            file::write(obsolete, std::string_view{ "obsolete" });
+            partial_progress_syncer syncer{ cr, uint8_vector{ first }, {}, obsolete, [&] {
+                expect(cr.validator().snapshots().empty());
+                throw cardano::network::transient_error{ "peer unavailable" };
+            } };
+            auto peer = std::make_shared<test_peer_info>(*chain.tip);
+            expect(throws<cardano::network::transient_error>([&] { syncer.sync(peer); }));
+            const auto snapshots = cr.validator().snapshots();
+            expect(fatal(snapshots.size() == 1));
+            expect_equal(snapshots.front().end_offset, first.size());
         };
         "cleanup after recoverable progress"_test = [] {
             const auto directory = test_directory("test-sync-base-cleanup");
             const auto &data_dir = directory.path();
             const auto chain = gen_chain();
             file_remover remover {};
-            chunk_registry cr { data_dir, chunk_registry_settings_t { .ccfg=chain.cardano_cfg, .fr=remover, .validation=validation_mode_t::none } };
+            chunk_registry cr { data_dir, chunk_registry_settings_t { .ccfg=chain.cardano_cfg, .fr=remover } };
             const auto obsolete_path = fmt::format("{}/obsolete-ledger.bin", data_dir);
             file::write(obsolete_path, std::string_view { "obsolete" });
             uint8_vector first_chunk {}, second_chunk {};

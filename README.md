@@ -3,7 +3,7 @@
 >
 > TurboCardano is transitioning to a full, block-producing Cardano node. To simplify conformance testing, audits and further development, several legacy features have been removed from the `main` branch, including Turbo validation and on-the-fly wallet history indexing.
 >
-> `sync` and `revalidate` verify all transaction witnesses by default. Both accept `--validation=none` to skip witness checks. The `node-api` follower always verifies witnesses.
+> `sync`, `revalidate` and the `node-api` follower verify transaction witnesses, VRF proofs and leader eligibility. Revalidate older databases before opening them read-only with metadata version 14.
 >
 > If you encounter issues or have questions, please [open a GitHub issue](https://github.com/r2rationality/turbocardano/issues/new).
 
@@ -118,7 +118,7 @@ docker run -it --rm -v turbo:/data tada tip /data
 docker run -it --rm -p 3001:3001 -v turbo:/data tada node-api /data --ip=0.0.0.0 --no-sync
 ```
 
-The `node-api` server follows a random upstream peer by default and publishes validated chain updates while serving downstream peers. The use of `--no-sync` above ensures that the subsequent `sync` command will transfer exactly the same data as the previous one.
+The `node-api` server follows a random upstream peer by default. With `--no-sync`, it serves the stored chain read-only. Both modes publish only committed, validated blocks, including those committed after the latest ledger checkpoint.
 
 (Optional) Re-download blockchain data from the experimental server started in the previous command (with compression enabled), where:
 - ```172.17.0.2``` to be replaced with the IP address on the Docker's host machine of the node-api server exposed by Docker;

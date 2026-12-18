@@ -5,6 +5,7 @@
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
 #include <algorithm>
+#include <chrono>
 #include <map>
 #include <set>
 #include <string>
@@ -21,13 +22,12 @@
 #include <turbo/storage/const-iterator.hpp>
 #include <turbo/storage/const-reverse-iterator.hpp>
 #include <turbo/validator.hpp>
+#include <turbo/validation-run.hpp>
 #include <turbo/zpp.hpp>
 
 #include "utfcpp/utf8/checked.h"
 
 namespace turbo {
-
-    typedef uint64_t chunk_offset_t;
 
     struct epoch_info {
         using chunk_list = storage::chunk_cptr_list;
@@ -173,11 +173,15 @@ namespace turbo {
         std::function<void()> stage_tx {};
     };
 
+    struct revalidation_t {
+        std::optional<uint64_t> max_epoch{};
+        const chunk_processor *observer = nullptr;
+    };
+
     struct chunk_registry_settings_t {
         enum class mode_t { store, validate };
 
         mode_t mode = mode_t::validate;
-        bool validate_vrf = true;
         bool continuous = false;
         cardano::config ccfg = cardano::config::get();
         file_remover &fr = file_remover::get();
@@ -185,14 +189,18 @@ namespace turbo {
         // Existing committed state is authoritative unless salvage is requested.
         // A database without registry state is salvaged automatically.
         bool recover_orphans = false;
-        validator::validation_mode validation = validator::validation_mode::full;
-        size_t max_undo_bytes = 0;
         std::optional<cardano::block_hash> recover_to{};
+        std::optional<revalidation_t> revalidate{};
     };
 
     struct chunk_registry {
         using mode = chunk_registry_settings_t::mode_t;
         enum class repack_mode_t { full, merge_closed, merge_fragmented };
+        struct transaction_result {
+            bool committed = false;
+            std::exception_ptr failure{};
+        };
+        using selection_check = std::function<void(const std::exception_ptr &)>;
 
         struct repack_stats_t {
             size_t chunks_analyzed = 0;
@@ -224,7 +232,7 @@ namespace turbo {
             cardano::optional_point start {};
             std::optional<progress_point> target {};
             bool restore_ledger = false;
-            bool defer_epoch_updates = false;
+            std::optional<uint64_t> shelley_start_epoch{};
 
             uint64_t start_offset() const
             {
@@ -280,9 +288,18 @@ namespace turbo {
         void remove_processor(const chunk_processor &p);
         void report_progress(const std::string_view name, const progress_point &tip) const;
 
-        void validation_failure_handler(const std::function<void(uint64_t)> &);
+        validator::validation_run &validation_tasks() const { return _validation_tasks; }
+        void submit_parse(uint64_t offset, int64_t priority, auto parse)
+        {
+            _validation_tasks.submit(offset, "parse", priority, [this, offset, parse=std::move(parse)]() mutable {
+                try {
+                    parse();
+                } catch (...) {
+                    _validation_tasks.fail(_parse_failure_offset(offset));
+                }
+            });
+        }
         const validator::incremental &validator() const;
-        validator::validation_mode validation(validator::validation_mode);
 
         std::optional<active_transaction> tx() const;
         const cardano::config &config() const;
@@ -345,17 +362,19 @@ namespace turbo {
         std::string stage_path(const std::filesystem::path &relative) const;
         std::string read_path(const std::filesystem::path &relative) const;
         void stage_output(const std::filesystem::path &relative);
-        // Reconcile committed state and reclaim unused files. Explicit salvage
-        // may also validate and adopt unregistered chunks.
+        // Explicit salvage retries retained replay input before considering unregistered chunks.
         void maintenance(bool recover_orphans=false);
         bool continuous() const noexcept { return _continuous; }
         // Save the ordinary ledger snapshot, reclaim obsolete files, and compact closed chunks.
         repack_stats_t save_state(bool force=true);
+        void save_snapshot_on_failure();
         bool commit_requested() const { return _commit_requested.load(std::memory_order_acquire); }
         void request_commit() { _commit_requested.store(true, std::memory_order_release); }
         // Replay the registered prefix through a chunk boundary; nullopt selects genesis.
         void revalidate(cardano::optional_point target,
-            std::chrono::steady_clock::duration snapshot_interval=validator::snapshot_policy::catchup_interval);
+            std::chrono::steady_clock::duration snapshot_interval=std::chrono::steady_clock::duration::max());
+        // Includes retained input from a failed replay.
+        void revalidate_epochs(std::optional<uint64_t> max_epoch={});
         void before_commit(std::function<void()> check) { _before_commit = std::move(check); }
         // merge_fragmented applies the threshold per logical chunk, including the open chunk.
         repack_stats_t repack(repack_mode_t mode=repack_mode_t::full, size_t fragment_threshold=0);
@@ -371,7 +390,10 @@ namespace turbo {
         progress_point add_buffer_trusted(uint64_t offset, buffer uncompressed, uint8_vector &&compressed, int32_t compression_level=0);
         void add_file(uint64_t offset, const std::string &local_path, int32_t compression_level=0);
         // Ingestion requires an explicit target; a target at slot zero is valid.
-        [[nodiscard]] std::exception_ptr accept_progress(const cardano::optional_point &start, const progress_point &target, const std::function<void()> &action);
+        [[nodiscard]] std::exception_ptr accept_progress(const cardano::optional_point &start, const progress_point &target,
+            const std::function<void()> &action);
+        [[nodiscard]] transaction_result accept_sync(const cardano::optional_point &start, const progress_point &target,
+            const std::function<void()> &action, const selection_check &check={});
         void accept_anything_or_throw(const cardano::optional_point &start, const progress_point &target, const std::function<void()> &action);
         void truncate(const cardano::optional_point &new_tip);
 
@@ -394,14 +416,17 @@ namespace turbo {
         void _repair_or_require_clean_storage(const maintenance_scan_t &scan, chunk_map &chunks,
             const file_remover::remove_point_map &marked);
         void _inspect_derived_state(const chunk_map &chunks, const file_remover::remove_point_map &marked) const;
-        void _maintenance(maintenance_scan_t scan, bool recover_orphans, const std::optional<cardano::block_hash> &recover_to={});
+        void _maintenance(maintenance_scan_t scan, bool recover_orphans, const std::optional<cardano::block_hash> &recover_to={},
+            const std::optional<revalidation_t> &revalidate={});
+        chunk_map _load_replay_input(const cardano::optional_point &start) const;
+        void _resume_replay(maintenance_scan_t &scan, bool retry);
         void _recover_orphans(const std::vector<std::string> &paths, const maintenance_scan_t &scan,
-            const std::optional<cardano::block_hash> &recover_to);
+            const std::optional<cardano::block_hash> &recover_to, const std::optional<revalidation_t> &revalidate);
         void _recover_registered();
         enum class replay_mode { registered, orphans, targeted, revalidation };
         void _replay(const chunk_list &chunks, const cardano::optional_point &start,
-            optional_progress_point target, std::chrono::steady_clock::duration snapshot_interval,
-            replay_mode mode=replay_mode::registered);
+            optional_progress_point target, replay_mode mode=replay_mode::registered,
+            std::chrono::steady_clock::duration snapshot_interval=std::chrono::steady_clock::duration::max());
 
         struct repack_plan_t;
         std::unique_ptr<repack_plan_t> _prepare_repack(repack_mode_t mode, size_t fragment_threshold=0) const;
@@ -418,6 +443,7 @@ namespace turbo {
         std::unique_ptr<storage::registry_writer_lock> _writer_lock {};
         const cardano::config _cardano_cfg;
         scheduler &_sched;
+        mutable validator::validation_run _validation_tasks{ _sched };
         file_remover &_file_remover;
         mutable mutex::unique_lock::mutex_type _processors_mutex alignas(mutex::alignment) {};
         std::set<const chunk_processor *> _processors {}; // initialize before the validator which calls register_processor/remove_processor
@@ -436,7 +462,6 @@ namespace turbo {
         // Active transaction data
         chunk_map _unmerged_chunks {};
         uint64_t _notify_end_offset = 0;
-        uint64_t _notify_next_epoch = 0;
         chunk_map _truncated_chunks {};
         static thread_local uint8_vector _read_buffer;
 
@@ -444,20 +469,23 @@ namespace turbo {
         std::pair<chunk_info, std::exception_ptr> _parse(uint64_t offset, const buffer &raw_data, size_t compressed_size,
             int32_t compression_level, const std::optional<cardano::block_hash> &data_hash) const;
 
-        epoch_info _epoch(const uint64_t epoch) const;
+        uint64_t _parse_failure_offset(uint64_t offset) const;
         void _my_truncate(const cardano::optional_point &new_tip, const bool track_changes);
         void _my_start_tx();
         uint64_t _my_end_offset() const;
         void _my_prepare_tx();
         void _my_rollback_tx();
         void _my_commit_tx();
-        void _require_better_candidate_chain(bool allow_existing_prefix=false);
+        bool _better_candidate_chain(bool allow_existing_prefix) const;
+        enum class transaction_policy { atomic, progress, replay };
+        bool _prepare_candidate(transaction_policy policy, bool recovering);
         // Can commit progress while still returning the error that stopped the attempt.
         // An unset target is reserved for internal transactions selecting genesis.
-        [[nodiscard]] std::exception_ptr _accept_progress(const cardano::optional_point &start, const std::optional<progress_point> &target,
-                const bool aim_progress, const std::function<void()> &action);
+        [[nodiscard]] transaction_result _accept_progress(const cardano::optional_point &start, const optional_progress_point &target,
+            transaction_policy policy, const std::function<void()> &action, const selection_check &check={},
+            const std::function<void(bool)> &stage_replay={});
         void _start_tx(cardano::optional_point start, const std::optional<progress_point> &target);
-        void _prepare_tx();
+        void _stage_tx();
         void _rollback_tx();
         void _commit_tx();
         void _stage_state(storage::commit_journal &journal) const;
@@ -477,7 +505,6 @@ namespace turbo {
         chunk_map::const_iterator _find_chunk_by_slot(const uint64_t slot) const;
         // can return the closest succeeding block if there is no block at that slot
         storage::block_list::const_iterator _find_block_by_slot(const chunk_map::const_iterator chunk_it, const uint64_t slot) const;
-        bool _has_epoch(const uint64_t epoch, mutex::unique_lock &update_lk) const;
     };
 }
 

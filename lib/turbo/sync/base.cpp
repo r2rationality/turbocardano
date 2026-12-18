@@ -7,15 +7,6 @@
 #include <turbo/sync/base.hpp>
 
 namespace turbo::sync {
-    validation_mode_t validation_mode_from_text(const std::string_view s)
-    {
-        if (s == "none")
-            return validation_mode_t::none;
-        if (s == "full")
-            return validation_mode_t::full;
-        throw error{"unsupported validation mode: {}", s};
-    }
-
     struct syncer::impl {
         impl(syncer &parent, chunk_registry &cr, cardano::network::peer_selection &ps)
             : _parent { parent }, _cr { cr }, _ps { ps }
@@ -51,39 +42,37 @@ namespace turbo::sync {
                 target.end_offset = 0;
             }
             if (!peer.intersection() || (peer.intersection() < target && peer.intersection() < peer_tip)) {
-                for (size_t num_retries = max_retries; num_retries; --num_retries) {
+                size_t retries = max_retries;
+                for (;;) {
                     logger::info("syncing from {} to {}", peer.intersection(), target);
                     bool limit_reached = false;
-                    const auto ex_ptr = _parent.accept_progress(peer.intersection(), target, [&] {
+                    const auto result = _cr.accept_sync(peer.intersection(), target, [&] {
                         limit_reached = _parent.sync_attempt(peer, max_slot);
                     });
-                    const auto end_tip = _cr.tip();
-                    const auto made_progress = end_tip && peer.intersection() < end_tip;
-                    if (made_progress)
+                    if (result.committed) {
+                        peer.intersection(_cr.tip());
+                        retries = max_retries;
+                    }
+                    if (!result.failure) {
+                        if (limit_reached)
+                            break;
+                        if (!result.committed)
+                            throw error{"peer did not supply any blocks up to the requested target"};
+                        if (!(peer.intersection() < target))
+                            break;
                         _cr.repack(chunk_registry::repack_mode_t::merge_closed, repack_fragment_threshold);
-                    if (!ex_ptr) {
-                        if (!limit_reached && made_progress && end_tip < target) {
-                            peer.intersection(end_tip);
-                            ++num_retries;
-                            continue;
-                        }
-                        break;
+                        continue;
                     }
                     try {
-                        std::rethrow_exception(ex_ptr);
+                        std::rethrow_exception(result.failure);
                     } catch (const cardano::network::transient_error &) {
-                        if (!made_progress && num_retries == 1)
+                        if (result.committed && peer.intersection() == peer_tip)
+                            break;
+                        if (!result.committed && --retries == 0)
                             throw;
                     }
-                    // reset the retry count if made progress
-                    if (made_progress) {
-                        num_retries = max_retries + 1; // +1 to adjust for the post-cycle-body decrement
-                        peer.intersection(end_tip);
-                    }
-                    if (num_retries > 1) {
-                        logger::info("retrying after a failure, attempts left: {}", num_retries - 1);
-                        _parent.wait_before_retry(std::chrono::seconds { 1 });
-                    }
+                    logger::info("retrying after a failure, attempts left: {}", retries);
+                    _parent.wait_before_retry(std::chrono::seconds { 1 });
                 }
             }
             _cr.save_state();
@@ -124,11 +113,14 @@ namespace turbo::sync {
 
     syncer::~syncer() =default;
 
-    bool syncer::sync(const std::shared_ptr<peer_info> &peer, const cardano::optional_slot max_slot)
+    bool syncer::sync(const std::shared_ptr<peer_info> &peer, const cardano::optional_slot max_slot) try
     {
         if (!peer) [[unlikely]]
             throw error("peer must be initialized!");
         return _impl->sync(*peer, max_slot);
+    } catch (...) {
+        local_chain().save_snapshot_on_failure();
+        throw;
     }
 
     chunk_registry &syncer::local_chain() noexcept
@@ -139,21 +131,6 @@ namespace turbo::sync {
     cardano::network::peer_selection &syncer::peer_list() noexcept
     {
         return _impl->peer_list();
-    }
-
-    std::exception_ptr syncer::accept_progress(const cardano::optional_point &start, const progress_point &target,
-        const std::function<void()> &action)
-    {
-        auto &cr = local_chain();
-        const auto failure = cr.accept_progress(start, target, [&] {
-            cr.validation_failure_handler([this](uint64_t offset) { cancel_tasks(offset); });
-            action();
-        });
-        // Rolled-back attempts may still need files marked for removal until recovery completes.
-        const auto end = cr.tip();
-        if (!failure || (end && start < end))
-            cr.remover().remove();
-        return failure;
     }
 
     void syncer::wait_before_retry(const std::chrono::milliseconds delay)

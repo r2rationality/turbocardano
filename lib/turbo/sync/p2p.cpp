@@ -11,7 +11,6 @@
 #include <turbo/cbor/zero2.hpp>
 #include <turbo/chunk-registry.hpp>
 #include <turbo/sync/p2p.hpp>
-#include <turbo/common/scope-exit.hpp>
 
 namespace turbo::sync::p2p {
     using namespace turbo::cardano::network;
@@ -50,7 +49,7 @@ namespace turbo::sync::p2p {
                 return storage::chunk_work_policy_t::can_admit(_used, amount, _limit);
             });
             if (stop.stop_requested())
-                throw error{ "sync memory-budget wait stopped" };
+                throw network::request_stopped{};
             _used += amount;
             return std::make_shared<lease>(shared_from_this(), amount);
         }
@@ -72,10 +71,9 @@ namespace turbo::sync::p2p {
 
     struct syncer::impl {
         impl(syncer &parent, client_manager &cm, const size_t max_inflight_bytes)
-            : _parent { parent }, _client_manager { cm }, _raw_dir { _parent.local_chain().data_dir() / "raw" },
+            : _parent { parent }, _client_manager { cm },
                 _inflight_budget { std::make_shared<inflight_budget>(max_inflight_bytes) }
         {
-            std::filesystem::create_directories(_raw_dir);
             logger::info("sync in-flight memory budget: {} MiB", max_inflight_bytes >> 20);
         }
 
@@ -124,22 +122,26 @@ namespace turbo::sync::p2p {
             return std::make_shared<peer_info>(std::move(client), *tip, first_it->point());
         }
 
-        bool sync_attempt(peer_info &peer, const cardano::optional_slot max_slot, const std::stop_token stop={})
+        bool sync_attempt(peer_info &peer, const optional_slot max_slot, const std::stop_token stop={},
+            std::optional<std::pair<point2, point2>> range={})
         {
-            // target offset is unbounded since the cardano network protocol does not provide the size information
-            _invalid_first_offset.store(no_recorded_value, std::memory_order_relaxed);
-            _parse_error = {};
-            _next_chunk_offset = 0;
+            if (!range) {
+                const auto headers = peer.client().fetch_headers_sync(peer.intersection(), 1, true).first;
+                if (headers.empty())
+                    return false;
+                if (!peer.tip())
+                    throw error{ "cannot fetch blocks from a tip at origin" };
+                range.emplace(headers.front(), peer.tip().value());
+            }
+            if (max_slot && range->first.slot > *max_slot)
+                return true;
+            _next_chunk_offset = _parent.local_chain().num_bytes();
             _last_chunk.clear();
             _last_chunk_id.reset();
             _last_block_slot.store(no_recorded_value, std::memory_order_relaxed);
             _slot_limit_reached.store(false, std::memory_order_relaxed);
-
-            if (peer.intersection())
-                _next_chunk_offset = _parent.local_chain().get_block_info(*peer.intersection()).end_offset();
-            _sync(peer, peer.intersection(), max_slot, stop);
-            return _slot_limit_reached.load(std::memory_order_relaxed)
-                && _invalid_first_offset.load(std::memory_order_relaxed) == no_recorded_value;
+            _fetch_blocks(peer, range->first, range->second, max_slot, stop);
+            return _slot_limit_reached.load(std::memory_order_relaxed);
         }
 
         void follow(const std::stop_token stop, const std::function<void(const optional_point &)> &publish,
@@ -149,7 +151,6 @@ namespace turbo::sync::p2p {
             auto &cr = _parent.local_chain();
             if (!cr.continuous() || snapshot_interval.count() <= 0)
                 throw error{ "follow requires a continuous registry and a positive snapshot interval" };
-            cr.validation(validator::validation_mode::full);
             auto last_snapshot = std::chrono::steady_clock::now();
             auto snapshot_tip = cr.tip();
             if (cr.save_state(false).partial_groups_merged)
@@ -256,50 +257,45 @@ namespace turbo::sync::p2p {
                             : cr.cend() - (start ? cr.find_block(*start) + 1 : cr.cbegin());
                         point2 target = bulk ? remote_tip.value() : headers.back();
                         peer.intersection(start);
-                        std::exception_ptr failure;
                         bool commit_requested = false;
-                        {
-                            scope_exit clear { [&] { cr.before_commit({}); _follow_range.reset(); } };
-                            bool fetched = false;
-                            cr.before_commit([&] {
-                                // Enforce this even after fetch failure, shutdown or a partial
-                                // commit request. Otherwise repeated short rollbacks could
-                                // walk the immutable boundary backwards, including on restart.
-                                if (replaced_blocks) {
-                                    const auto first = cr.find_by_offset(start ? start->end_offset : 0);
-                                    // Iterator addition stops at end; inspect at most k blocks.
-                                    if (first + (replaced_blocks - 1) == cr.cend())
-                                        throw error{ "following cannot commit a shorter selected chain" };
+                        progress_point progress_target{ target.slot };
+                        progress_target.height = remote_tip.height;
+                        const auto result = cr.accept_sync(start, progress_target, [&] {
+                            sync_attempt(peer, target.slot, stop, std::pair{ headers.front(), target });
+                        }, [&](const std::exception_ptr &failure) {
+                            // Even an interrupted replacement must preserve the immutable boundary.
+                            if (replaced_blocks) {
+                                const auto offset = start ? start->end_offset : 0;
+                                if (cr.find_by_offset(offset) + (replaced_blocks - 1) == cr.cend()) {
+                                    if (stop.stop_requested()) {
+                                        if (failure)
+                                            std::rethrow_exception(failure);
+                                        throw network::request_stopped{};
+                                    }
+                                    throw error{ "following cannot commit a shorter selected chain" };
                                 }
-                                if (!fetched || stop.stop_requested())
-                                    return;
+                            }
+                            commit_requested = cr.commit_requested();
+                            if (!failure && !stop.stop_requested() && !commit_requested) {
                                 const auto tip = cr.tip();
-                                if (!tip || (tip->hash != target.hash && !cr.commit_requested()))
+                                if (!tip || tip->hash != target.hash)
                                     throw network::transient_error{ "block fetch did not reach the announced boundary" };
-                            });
-                            _follow_range = std::make_pair(headers.front(), target);
-                            progress_point progress_target { target.slot };
-                            progress_target.height = remote_tip.height;
-                            failure = _parent.accept_progress(start, progress_target, [&] {
-                                sync_attempt(peer, target.slot, stop);
-                                // Commit may clear the request after saving state.
-                                commit_requested = cr.commit_requested();
-                                fetched = true;
-                            });
-                        }
+                            }
+                        });
                         if (const auto tip = cr.tip(); tip && (!highest_tip || tip->height > highest_tip->height)) {
                             highest_tip = tip;
                             peer_wait = {};
                         }
-                        if (cr.tip() != committed_tip)
+                        if (result.committed)
                             publish(start);
                         isect = cr.tip();
-                        if (stop.stop_requested()) {
+                        if (result.failure)
+                            std::rethrow_exception(result.failure);
+                        if (stop.stop_requested())
                             break;
-                        }
+                        if (!result.committed)
+                            throw network::transient_error{ "block fetch made no progress" };
                         maybe_save_state();
-                        if (failure)
-                            std::rethrow_exception(failure);
                         if (bulk || commit_requested) {
                             target = static_cast<point2>(*cr.tip());
                             // Bulk fetches advance beyond the ChainSync cursor. A commit request
@@ -318,10 +314,10 @@ namespace turbo::sync::p2p {
                     publish(cr.tip());
                     for (size_t i = 0; i < 10 && !stop.stop_requested(); ++i)
                         _parent.wait_before_retry(std::chrono::milliseconds { 100 });
-                } catch (...) {
-                    if (stop.stop_requested())
-                        break;
-                    throw;
+                } catch (const network::request_stopped &) {
+                    if (!stop.stop_requested())
+                        throw;
+                    break;
                 }
             }
             logger::info("continuous sync stopped; saving final snapshot");
@@ -330,19 +326,6 @@ namespace turbo::sync::p2p {
             logger::info("continuous sync final snapshot complete");
         }
 
-        void cancel_tasks(const uint64_t max_valid_offset)
-        {
-            logger::debug("sync::p2p::cancel_tasks max_valid_offset: {}", max_valid_offset);
-            mutex::scoped_lock lk { _invalid_mutex };
-            const auto last_val = _invalid_first_offset.load(std::memory_order_relaxed);
-            if (last_val == no_recorded_value || last_val > max_valid_offset) {
-                _invalid_first_offset.store(max_valid_offset, std::memory_order_relaxed);
-                const auto num_tasks = _parent.local_chain().sched().cancel([max_valid_offset](const auto &, const auto &param) {
-                    return param && param->type() == typeid(chunk_offset_t) && std::any_cast<chunk_offset_t>(*param) >= max_valid_offset;
-                });
-                logger::warn("validation failure at offset {}: cancelled {} validation tasks", max_valid_offset, num_tasks);
-            }
-        }
     private:
         static constexpr uint64_t no_recorded_value = std::numeric_limits<uint64_t>::max();
 
@@ -374,10 +357,8 @@ namespace turbo::sync::p2p {
 
         syncer &_parent;
         client_manager &_client_manager;
-        std::filesystem::path _raw_dir;
         std::shared_ptr<inflight_budget> _inflight_budget;
 
-        std::optional<std::pair<point2, point2>> _follow_range;
         uint8_vector _last_chunk{};
         std::optional<uint64_t> _last_chunk_id {};
         std::atomic<uint64_t> _last_block_slot { no_recorded_value };
@@ -387,36 +368,11 @@ namespace turbo::sync::p2p {
         uint64_t _parse_target_chunk_id = 0;
         uint64_t _parse_next_chunk_id = 0;
 
-        alignas(mutex::alignment) mutex::unique_lock::mutex_type _invalid_mutex{};
-        std::atomic<uint64_t> _invalid_first_offset { no_recorded_value };
-        std::exception_ptr _parse_error;
-
-        static void _record_monotonic(std::atomic<uint64_t> &target, const uint64_t value, auto should_replace)
-        {
-            for (;;) {
-                auto current = target.load(std::memory_order_relaxed);
-                if (current != no_recorded_value && !should_replace(value, current))
-                    break;
-                if (target.compare_exchange_weak(current, value, std::memory_order_relaxed, std::memory_order_relaxed))
-                    break;
-            }
-        }
-
-        void _record_parse_error(const uint64_t chunk_offset, const std::exception_ptr &failure)
-        {
-            mutex::scoped_lock lk { _invalid_mutex };
-            if (!_parse_error)
-                _parse_error = failure;
-            _record_monotonic(_invalid_first_offset, chunk_offset, [](const auto candidate, const auto current) {
-                return candidate < current;
-            });
-        }
-
         void _record_last_block_slot(const uint64_t slot)
         {
-            _record_monotonic(_last_block_slot, slot, [](const auto candidate, const auto current) {
-                return candidate > current;
-            });
+            auto last = _last_block_slot.load(std::memory_order_relaxed);
+            while ((last == no_recorded_value || last < slot)
+                    && !_last_block_slot.compare_exchange_weak(last, slot, std::memory_order_relaxed)) {}
         }
 
         void _report_chunk_download_progress(const progress_point &progress)
@@ -425,96 +381,79 @@ namespace turbo::sync::p2p {
             _parent.local_chain().report_progress("download", progress);
         }
 
-        void _sync(peer_info &peer, const std::optional<point> &local_tip, const optional_slot max_slot,
+        void _fetch_blocks(peer_info &peer, const point2 &first, const point2 &tip, const optional_slot max_slot,
             const std::stop_token stop)
         {
-            const auto [headers, tip] = [&]() -> std::pair<header_list, optional_point2> {
-                if (_follow_range)
-                    return { header_list { _follow_range->first }, _follow_range->second };
-                auto headers = peer.client().fetch_headers_sync(local_tip, 1, true).first;
-                // Keep the range endpoint fixed across retries and advancing peer tips.
-                return { std::move(headers), peer.tip() ? optional_point2 { peer.tip().value() } : optional_point2 {} };
-            }();
-            if (!headers.empty() && max_slot && headers.front().slot > *max_slot) {
-                _slot_limit_reached.store(true, std::memory_order_relaxed);
-                return;
-            }
-            if (!headers.empty() && (!max_slot || headers.front().slot <= *max_slot)) {
-                if (!tip)
-                    throw error{ "cannot fetch blocks from a tip at origin" };
-                _parse_start_chunk_id = cardano::slot { headers.front().slot, _parent.local_chain().config() }.chunk_id();
-                _parse_target_chunk_id = cardano::slot { max_slot.value_or(tip->slot), _parent.local_chain().config() }.chunk_id();
-                _parse_next_chunk_id = _parse_start_chunk_id;
-                // Completed batches preserve the connection; early stops close it promptly.
-                std::exception_ptr err;
-                try {
-                    peer.client().fetch_blocks(headers.front(), *tip, [&](auto resp) {
-                        return std::visit([&](auto &&rv) -> bool {
-                            using T = std::decay_t<decltype(rv)>;
-                            if constexpr (std::is_same_v<T, client::error_msg>) {
-                                err = std::move(rv);
-                                return false;
-                            } else if constexpr (std::is_same_v<T, client::msg_block_t>) {
-                                if (stop.stop_requested() || _parent.local_chain().commit_requested())
-                                    return false;
-                                std::unique_ptr<parsed_block> blk;
-                                try {
-                                    blk = std::make_unique<parsed_block>(rv.bytes, _parent.local_chain().config());
-                                } catch (const std::exception &ex) {
-                                    logger::error("a block failed to parse: {}", ex.what());
-                                    logger::run_log_errors([&] {
-                                        const auto path = _parent.local_chain().full_path("last-failed-block.cbor");
-                                        file::write(path, rv.bytes);
-                                        logger::error("saved the block that failed to parse to {}: ", path);
-                                    });
-                                    logger::run_log_errors([&] {
-                                        auto parsed = cbor::zero2::parse(rv.bytes);
-                                        const header_container hdr{parsed.get(), _parent.local_chain().config()};
-                                        logger::error("failed block slot: {} hash: {}", hdr->slot(), hdr->hash());
-                                    });
-                                    throw;
-                                }
-                                if (_invalid_first_offset.load(std::memory_order_relaxed) != no_recorded_value)
-                                    return false;
-                                if (max_slot && blk->blk->slot() > *max_slot) {
-                                    _slot_limit_reached.store(true, std::memory_order_relaxed);
-                                    return false;
-                                }
-                                _add_block(blk->blk);
-                                return true;
-                            } else if constexpr (std::is_same_v<T, client::msg_compressed_blocks_t>) {
-                                if (stop.stop_requested() || _parent.local_chain().commit_requested())
-                                    return false;
-                                if (rv.encoding != T::encoding_zstd_fast && rv.encoding != T::encoding_zstd_max) [[unlikely]] {
-                                    throw error{"unsupported encoding: {}", rv.encoding};
-                                }
-                                if (_invalid_first_offset.load(std::memory_order_relaxed) != no_recorded_value
-                                        || _slot_limit_reached.load(std::memory_order_relaxed))
-                                    return false;
-                                // Physical fragments can share a logical chunk ID. Only
-                                // BatchDone completes an unrestricted range fetch.
-                                const auto compression_level = rv.compression_level();
-                                _add_compressed_chunk(std::move(rv.payload), compression_level,
-                                    _parse_priority(_parse_next_chunk_id++), stop,
-                                    max_slot && *max_slot < tip->slot ? max_slot : optional_slot {});
-                                return true;
-                            } else {
-                                throw error{"unsupported message: {}", typeid(T).name()};
+            _parse_start_chunk_id = cardano::slot { first.slot, _parent.local_chain().config() }.chunk_id();
+            _parse_target_chunk_id = cardano::slot { max_slot.value_or(tip.slot), _parent.local_chain().config() }.chunk_id();
+            _parse_next_chunk_id = _parse_start_chunk_id;
+            // Completed batches preserve the connection; early stops close it promptly.
+            std::exception_ptr err;
+            try {
+                peer.client().fetch_blocks(first, tip, [&](auto resp) {
+                    return std::visit([&](auto &&rv) -> bool {
+                        using T = std::decay_t<decltype(rv)>;
+                        auto &chain = _parent.local_chain();
+                        if constexpr (std::is_same_v<T, client::error_msg>) {
+                            err = std::move(rv);
+                            return false;
+                        } else if (stop.stop_requested() || chain.commit_requested() || chain.validation_tasks().failed()) {
+                            return false;
+                        } else if constexpr (std::is_same_v<T, client::msg_block_t>) {
+                            std::unique_ptr<parsed_block> blk;
+                            try {
+                                blk = std::make_unique<parsed_block>(rv.bytes, _parent.local_chain().config());
+                            } catch (const std::exception &ex) {
+                                logger::error("a block failed to parse: {}", ex.what());
+                                logger::run_log_errors([&] {
+                                    const auto path = _parent.local_chain().full_path("last-failed-block.cbor");
+                                    file::write(path, rv.bytes);
+                                    logger::error("saved the block that failed to parse to {}: ", path);
+                                });
+                                logger::run_log_errors([&] {
+                                    auto parsed = cbor::zero2::parse(rv.bytes);
+                                    const header_container hdr{parsed.get(), _parent.local_chain().config()};
+                                    logger::error("failed block slot: {} hash: {}", hdr->slot(), hdr->hash());
+                                });
+                                throw;
                             }
-                        }, std::move(resp));
-                    });
-                } catch (...) {
-                    if (!err)
-                        err = std::current_exception();
-                }
+                            if (max_slot && blk->blk->slot() > *max_slot) {
+                                _slot_limit_reached.store(true, std::memory_order_relaxed);
+                                return false;
+                            }
+                            _add_block(blk->blk);
+                            return true;
+                        } else if constexpr (std::is_same_v<T, client::msg_compressed_blocks_t>) {
+                            if (rv.encoding != T::encoding_zstd_fast && rv.encoding != T::encoding_zstd_max) [[unlikely]] {
+                                throw error{"unsupported encoding: {}", rv.encoding};
+                            }
+                            if (_slot_limit_reached.load(std::memory_order_relaxed))
+                                return false;
+                            // Physical fragments can share a logical chunk ID. Only
+                            // BatchDone completes an unrestricted range fetch.
+                            const auto compression_level = rv.compression_level();
+                            _add_compressed_chunk(std::move(rv.payload), compression_level,
+                                _parse_priority(_parse_next_chunk_id++), stop,
+                                max_slot && *max_slot < tip.slot ? max_slot : optional_slot {});
+                            return true;
+                        } else {
+                            throw error{"unsupported message: {}", typeid(T).name()};
+                        }
+                    }, std::move(resp));
+                });
                 peer.client().process(&_parent.local_chain().sched());
-                _add_last_chunk_if_not_empty();
-                _parent.local_chain().sched().process();
-                if (_parse_error)
-                    std::rethrow_exception(_parse_error);
-                if (err && !stop.stop_requested()) [[unlikely]]
-                    std::rethrow_exception(err);
+            } catch (...) {
+                if (!err)
+                    err = std::current_exception();
             }
+            if (!_parent.local_chain().validation_tasks().failed())
+                _add_last_chunk_if_not_empty();
+            if (max_slot && *max_slot < tip.slot)
+                _parent.local_chain().sched().process();
+            if (err) [[unlikely]]
+                std::rethrow_exception(err);
+            if (stop.stop_requested())
+                throw network::request_stopped{};
         }
 
         [[nodiscard]] int64_t _parse_priority(const uint64_t chunk_id) const
@@ -544,47 +483,41 @@ namespace turbo::sync::p2p {
             logger::debug("sync received a compressed chunk at offset {}: size: {}, compression ratio: {:.2f}",
                 chunk_offset, uncompressed_size, compressed.empty() ? 0.0 : static_cast<double>(uncompressed_size) / compressed.size());
             _next_chunk_offset += uncompressed_size;
-            auto compressed_ptr = std::make_shared<uint8_vector>(std::move(compressed));
-            _parent.local_chain().sched().submit("parse", priority,
-                [this, compressed=std::move(compressed_ptr), chunk_offset=chunk_offset,
-                    compression_level=compression_level, budget_lease=std::move(budget_lease), max_slot]() mutable {
+            _parent.local_chain().submit_parse(chunk_offset, priority,
+                [this, chunk_offset, compression_level, max_slot, budget_lease=std::move(budget_lease),
+                    compressed=std::move(compressed)]() mutable {
                     static_cast<void>(budget_lease);
-                    const auto ex_ptr = logger::run_log_errors([&] {
-                        if (max_slot) {
-                            const auto raw = zstd::decompress(*compressed);
-                            cbor::zero2::decoder dec { raw };
-                            size_t keep = 0;
-                            while (!dec.done()) {
-                                auto &tuple = dec.read();
-                                const block_container block { chunk_offset + keep, tuple, _parent.local_chain().config() };
-                                if (block->slot() > *max_slot)
-                                    break;
-                                keep += block.raw().size();
+                    if (max_slot) {
+                        const auto raw = zstd::decompress(compressed);
+                        cbor::zero2::decoder dec { raw };
+                        size_t keep = 0;
+                        while (!dec.done()) {
+                            auto &tuple = dec.read();
+                            const block_container block { chunk_offset + keep, tuple, _parent.local_chain().config() };
+                            if (block->slot() > *max_slot)
+                                break;
+                            keep += block.raw().size();
+                        }
+                        if (keep < raw.size()) {
+                            uint8_vector {}.swap(compressed);
+                            if (keep) {
+                                const auto prefix = static_cast<buffer>(raw).subbuf(0, keep);
+                                const auto level = client::msg_compressed_blocks_t::fast_compression_level;
+                                auto trimmed = zstd::compress(prefix, level);
+                                const auto progress = _parent.local_chain().add_buffer_trusted(
+                                    chunk_offset, prefix, std::move(trimmed), level);
+                                _report_chunk_download_progress(progress);
                             }
-                            if (keep < raw.size()) {
-                                uint8_vector {}.swap(*compressed);
-                                if (keep) {
-                                    const auto prefix = static_cast<buffer>(raw).subbuf(0, keep);
-                                    const auto level = client::msg_compressed_blocks_t::fast_compression_level;
-                                    auto trimmed = zstd::compress(prefix, level);
-                                    const auto progress = _parent.local_chain().add_buffer_trusted(
-                                        chunk_offset, prefix, std::move(trimmed), level);
-                                    _report_chunk_download_progress(progress);
-                                }
-                                _slot_limit_reached.store(true, std::memory_order_relaxed);
-                                return;
-                            }
-                            const auto progress = _parent.local_chain().add_buffer_trusted(
-                                chunk_offset, raw, std::move(*compressed), compression_level);
-                            _report_chunk_download_progress(progress);
+                            _slot_limit_reached.store(true, std::memory_order_relaxed);
                             return;
                         }
-                        auto progress = _parent.local_chain().add_compressed(
-                            chunk_offset, std::move(*compressed), compression_level);
+                        const auto progress = _parent.local_chain().add_buffer_trusted(
+                            chunk_offset, raw, std::move(compressed), compression_level);
                         _report_chunk_download_progress(progress);
-                    });
-                    if (ex_ptr) [[unlikely]]
-                        _record_parse_error(chunk_offset, ex_ptr);
+                        return;
+                    }
+                    const auto progress = _parent.local_chain().add_compressed(chunk_offset, std::move(compressed), compression_level);
+                    _report_chunk_download_progress(progress);
                 });
         }
 
@@ -598,18 +531,11 @@ namespace turbo::sync::p2p {
             _next_chunk_offset += uncompressed.size();
             const auto compressed_capacity = ZSTD_compressBound(uncompressed.size());
             auto budget_lease = _inflight_budget->acquire(storage::chunk_work_policy_t::estimated_cost(uncompressed.capacity(), compressed_capacity));
-            auto uncompressed_ptr = std::make_shared<uint8_vector>(std::move(uncompressed));
-            _parent.local_chain().sched().submit("parse", priority,
-                [this, uncompressed=std::move(uncompressed_ptr), chunk_offset=chunk_offset,
-                    budget_lease=std::move(budget_lease)]() mutable {
+            _parent.local_chain().submit_parse(chunk_offset, priority,
+                [this, chunk_offset, budget_lease=std::move(budget_lease), uncompressed=std::move(uncompressed)]() mutable {
                     static_cast<void>(budget_lease);
-                    const auto ex_ptr = logger::run_log_errors([&] {
-                        auto progress = _parent.local_chain().add_buffer(
-                            chunk_offset, std::move(*uncompressed), 21);
-                        _report_chunk_download_progress(progress);
-                    });
-                    if (ex_ptr) [[unlikely]]
-                        _record_parse_error(chunk_offset, ex_ptr);
+                    const auto progress = _parent.local_chain().add_buffer(chunk_offset, std::move(uncompressed), 21);
+                    _report_chunk_download_progress(progress);
                 });
         }
 
@@ -666,14 +592,12 @@ namespace turbo::sync::p2p {
 
     void syncer::follow(const std::stop_token stop, const std::function<void(const optional_point &)> &on_update,
         const std::optional<network::address> addr, const version_config_t &versions,
-        const std::chrono::seconds snapshot_interval)
+        const std::chrono::seconds snapshot_interval) try
     {
         _impl->follow(stop, on_update, addr, versions, snapshot_interval);
-    }
-
-    void syncer::cancel_tasks(const uint64_t max_valid_offset)
-    {
-        _impl->cancel_tasks(max_valid_offset);
+    } catch (...) {
+        local_chain().save_snapshot_on_failure();
+        throw;
     }
 
     bool syncer::sync_attempt(sync::peer_info &peer, const cardano::optional_slot max_slot)

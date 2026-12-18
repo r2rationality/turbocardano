@@ -4,6 +4,8 @@
  * Copyright (c) 2024-2026 R2 Rationality OÜ (info at r2rationality dot com)
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
+#include <atomic>
+#include <limits>
 #include <memory>
 #include <turbo/cardano/common/cert.hpp>
 #include <turbo/config.hpp>
@@ -121,7 +123,7 @@ namespace turbo::cardano {
 
         bool shelley_start_known() const
         {
-            return static_cast<bool>(_mutable.shelley_start_slot);
+            return _shelley_start_slot.load(std::memory_order_relaxed) != unknown_slot;
         }
 
         // Explicitly overrides the network default until the next reset.
@@ -130,9 +132,10 @@ namespace turbo::cardano {
 
         uint64_t shelley_start_slot() const
         {
-            if (!_mutable.shelley_start_slot) [[unlikely]]
+            const auto slot = _shelley_start_slot.load(std::memory_order_relaxed);
+            if (slot == unknown_slot) [[unlikely]]
                 throw error{"Shelley start is unknown"};
-            return *_mutable.shelley_start_slot;
+            return slot;
         }
 
         uint64_t shelley_start_epoch() const
@@ -145,12 +148,10 @@ namespace turbo::cardano {
             return byron_start_time + shelley_start_slot() * byron_slot_duration;
         }
     private:
-        struct mutable_data {
-            std::optional<uint64_t> shelley_start_slot {};
-        };
-        mutable mutable_data _mutable {};
+        static constexpr auto unknown_slot = std::numeric_limits<uint64_t>::max();
+        mutable std::atomic_uint64_t _shelley_start_slot;
 
-        config(std::shared_ptr<const immutable>, std::optional<uint64_t> shelley_start_slot) noexcept;
+        config(std::shared_ptr<const immutable>, uint64_t shelley_start_slot) noexcept;
 
         static plutus_cost_models _prep_plutus_cost_models(const json::object &genesis);
         static shelley_delegate_map _shelley_prep_delegates(const json::object &genesis);

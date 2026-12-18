@@ -45,14 +45,16 @@
                 static const std::string task_id { "validate-reference-scripts" };
                 auto &sched = _cr.sched();
                 const auto join_start = diagnostic_clock::now();
-                sched.wait_all(task_id, [&](const auto &, const auto &submit_f) {
+                part.wait_all(sched, task_id, [&](const auto &submit) {
                     for (size_t pi = 0; pi < batch_info::num_parts; ++pi) {
                         if (part.ref_script_parts[pi].uses.empty())
                             continue;
-                        submit_f({ 2000, task_id, [&, pi] {
+                        submit([&, pi] {
                             const auto &ref_part = part.ref_script_parts[pi];
                             const auto &utxo_part = _st.utxos().partition(pi);
                             for (const auto &use: ref_part.uses) {
+                                if (part.cancelled()) [[unlikely]]
+                                    return;
                                 if (use.tx_info_idx >= num_txs) [[unlikely]]
                                     throw error{
                                         "invalid reference-script transaction index: {} (number of transactions: {})",
@@ -132,7 +134,7 @@
                                 block_script_sizes[use.tx_info_idx].fetch_add(
                                     block_script_size, std::memory_order_relaxed);
                             }
-                        }});
+                        });
                     }
                 });
                 const auto join_ns = _diagnostic_elapsed_ns(join_start);

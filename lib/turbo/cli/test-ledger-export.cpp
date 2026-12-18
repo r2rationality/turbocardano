@@ -39,7 +39,7 @@ namespace turbo::cli::test_ledger_export {
             };
             const auto refs = node_snapshot::discover(orig_dir, epoch_option("from", 0),
                 epoch_option("to", std::numeric_limits<uint64_t>::max()));
-            chunk_registry cr { data_dir, chunk_registry_settings_t { .validation=sync::validation_mode_t::none } };
+            chunk_registry cr { data_dir };
             sync::p2p::syncer syncr { cr };
             std::optional<cardano::network::address> addr;
             if (const auto it = opts.find("host"); it != opts.end() && it->second)

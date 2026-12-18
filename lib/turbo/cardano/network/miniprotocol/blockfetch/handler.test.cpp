@@ -116,12 +116,41 @@ suite cardano_network_miniprotocol_blockfetch_suite = [] {
             }
         };
 
+        "publication waits for commit and can advance beyond the checkpoint"_test = [] {
+            const auto chain = sync::gen_chain({ .height=2 });
+            const file::tmp_directory dir { "blockfetch-validated" };
+            const auto first = chain.blocks.front()->blk.raw();
+            {
+                auto live = std::make_shared<chunk_registry>(dir.path(), chunk_registry_settings_t { .ccfg=chain.cardano_cfg });
+                live->accept_anything_or_throw({}, *chain.tip, [&] { live->add_buffer(0, uint8_vector { first }); });
+                live->save_state();
+                chain_source source { live };
+                const auto previous = source.current();
+                live->before_commit([&] {
+                    expect(throws([&] { source.publish({}); }));
+                    expect(source.current() == previous);
+                });
+                live->accept_anything_or_throw(live->tip(), *chain.tip, [&] {
+                    live->add_buffer(first.size(), uint8_vector { chain.blocks.back()->blk.raw() });
+                });
+                live->before_commit({});
+                source.publish(previous->tip);
+                expect_equal(source.current()->tip, chain.tip);
+                expect_equal(live->validator().snapshots().back().end_offset, first.size());
+            }
+            auto stored = std::make_shared<chunk_registry>(dir.path(), chunk_registry_settings_t {
+                .mode=chunk_registry::mode::store, .ccfg=chain.cardano_cfg });
+            const chain_source source { stored };
+            expect_equal(source.current()->tip, chain.tip);
+            expect_equal(source.current()->chunks.size(), 2U);
+        };
+
         "live publication repacks the fourth fragment while preserving a retained view"_test = [] {
             const auto chain = sync::gen_chain({ .height=4 });
             const file::tmp_directory dir { "blockfetch-live-repack" };
             file_remover remover;
             auto live = std::make_shared<chunk_registry>(dir.path(), chunk_registry_settings_t {
-                .validate_vrf=false, .continuous=true, .ccfg=chain.cardano_cfg, .fr=remover });
+                .continuous=true, .ccfg=chain.cardano_cfg, .fr=remover });
             auto source = std::make_shared<chain_source>(live);
             for (size_t i = 0; i < 3; ++i) {
                 const auto &block = chain.blocks[i]->blk;

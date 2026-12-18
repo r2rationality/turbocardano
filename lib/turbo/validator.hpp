@@ -4,7 +4,6 @@
  * Copyright (c) 2024-2026 R2 Rationality OÜ (info at r2rationality dot com)
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
-#include <chrono>
 #include <span>
 #include <turbo/chunk-registry-fwd.hpp>
 #include <turbo/storage/chunk-info.hpp>
@@ -19,26 +18,20 @@ namespace turbo::index {
 }
 
 namespace turbo::validator {
-    enum class validation_mode { full, none };
-
     static constexpr std::string_view validate_task{"validate"};
     static constexpr std::string_view validate_leaders_task{"validate-epoch"};
-    static constexpr uint64_t snapshot_format_version = 13;
+    static constexpr uint64_t metadata_version = 14;
 
     struct snapshot_policy {
-        static constexpr auto catchup_interval = std::chrono::minutes { 10 };
-
         static bool near_tip(uint64_t height, std::optional<uint64_t> tip_height, uint64_t k)
         {
             return !tip_height || *tip_height <= height || *tip_height - height <= k;
         }
 
         static bool due(uint64_t height, std::optional<uint64_t> tip_height,
-            std::optional<uint64_t> saved_height, uint64_t k, std::chrono::steady_clock::duration elapsed, bool final_snapshot=false)
+            std::optional<uint64_t> saved_height, uint64_t k)
         {
             if (!near_tip(height, tip_height, k))
-                return elapsed >= catchup_interval;
-            if (final_snapshot && tip_height && (height >= *tip_height || elapsed < catchup_interval))
                 return false;
             const auto previous = saved_height.value_or(0);
             return height > previous && height - previous > k;
@@ -50,14 +43,11 @@ namespace turbo::validator {
         uint64_t end_offset;
         uint64_t last_slot;
         bool exportable;
-        uint64_t format_version = snapshot_format_version;
         std::optional<cardano::block_hash> block_hash {};
-        bool full_validation = false;
 
         static snapshot from_json(const json::value &j);
         explicit snapshot(const cardano::ledger::state &st);
-        snapshot(uint64_t epoch_, uint64_t end_offset_, uint64_t last_slot_, bool exportable_,
-            uint64_t format_version_=snapshot_format_version);
+        snapshot(uint64_t epoch_, uint64_t end_offset_, uint64_t last_slot_, bool exportable_);
         json::object to_json() const;
         bool matches(const storage::chunk_map &chunks) const;
 
@@ -67,15 +57,12 @@ namespace turbo::validator {
     struct undo_window_t {
         uint64_t begin_offset;
         size_t segments;
-        size_t bytes;
     };
 
     struct incremental {
-        explicit incremental(chunk_registry &cr, const storage::chunk_map &chunks, bool validate_vrf=true,
-            validation_mode mode=validation_mode::full, size_t max_undo_bytes=0);
+        explicit incremental(chunk_registry &cr, const storage::chunk_map *checkpoint_chain);
         ~incremental();
         [[nodiscard]] cardano::amount unspent_reward(const cardano::stake_ident &id) const;
-        index::chunk_updates make_updates() const;
         void submit_updates(const storage::chunk_info &, buffer, index::chunk_updates &&);
         [[nodiscard]] cardano::optional_slot can_export(const cardano::optional_point &immutable_tip) const;
         std::string node_export(const std::filesystem::path &ledger_dir, const cardano::optional_point &immutable_tip, int prio=1000,
@@ -89,10 +76,10 @@ namespace turbo::validator {
         void save_snapshot(bool force=true);
         void recover();
         // Requires all scheduled validation to have finished.
-        std::optional<uint64_t> prepare_prefix_recovery();
+        uint64_t validated_undo_offset() const;
         void flush();
+        void prepare_checkpoint();
         void request_commit();
-        validation_mode validation(validation_mode);
     private:
         struct impl;
         std::unique_ptr<impl> _impl;
@@ -105,7 +92,7 @@ namespace fmt {
         template<typename FormatContext>
         auto format(const turbo::validator::snapshot &v, FormatContext &ctx) const -> decltype(ctx.out()) {
             return fmt::format_to(ctx.out(), "epoch: {} last_slot: {} end_offset: {} version: {} {}",
-                v.epoch, v.last_slot, v.end_offset, v.format_version, v.exportable ? "exportable" : "");
+                v.epoch, v.last_slot, v.end_offset, turbo::validator::metadata_version, v.exportable ? "exportable" : "");
         }
     };
 }

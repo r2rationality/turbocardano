@@ -17,27 +17,60 @@ if (!valid)
 
 Keep records in application order and roll them back newest first. Epoch
 transitions and VRF updates also return undo records. The validator groups
-them with the ledger changes for the same chain segment. It keeps compressed
-records in memory through the last contiguous validated point and the security
-window. The latest validated checkpoint includes the security window. A target
-inside a segment requires reapplying the retained prefix of that segment.
+them with the ledger changes for the same chain segment. It keeps these
+move-only records in memory and moves them directly into rollback.
+
+The ledger can run up to ten distinct epochs ahead of contiguous validation.
+A partially validated epoch counts as one, regardless of its number of groups.
+At the limit the ledger yields so pending validation can catch up. The
+window limits how far the ledger runs ahead. Memory use depends on the
+size of those epochs and the validated rollback window.
+
+Only checkpoint writes encode complete records. Version 14 stores each record
+as a sequence of Zstd frames with up to 4 MiB of input per frame. If compression
+fails, the frame uses raw Zstd blocks. Loading a checkpoint reconstructs
+native records. Epoch transitions still capture selected ledger fields as
+serialized bytes when they change.
+
+On ledger, witness, VRF or unrecoverable encoding failure, sync stops fetching,
+cancels later work and drains the workers. It attempts to checkpoint the longest
+contiguous validated chain ending at a complete undo group and reports the failure.
+For example, a failed proof inside a chunk covered by one undo group rolls
+back the whole chunk. The validator never splits that group during failure
+recovery. Sync also attempts a checkpoint on terminal errors, including
+exhausted network retries. A retry in progress does not force a checkpoint.
+
+After a replay failure, reopening uses the committed chain. The registry
+keeps the original chunks and their index separately. On ordinary startup,
+an interrupted replay resumes automatically if it recorded no validation
+failure. Explicit salvage with `maintenance(true)` retries just the suffix.
+
+The `revalidate` command skips automatic replay and validates once from
+genesis, including any retained suffix. With `--max-epoch`, it validates
+and keeps only the chain through the requested epoch.
+
+Import and replay verify transaction witnesses, VRF proofs and leader eligibility.
+Version 14 of the registry index and ledger checkpoint requires full validation.
+Read-only access requires a current index. The index can extend beyond the last
+ledger checkpoint because validation finishes before each chain commit.
+
+The validator retains undo through the last contiguous validated point and
+the security window. The latest validated checkpoint includes the window.
+An explicit fork switch inside a segment requires reapplying the retained
+blocks of that segment.
 A deeper rollback replays stored blocks from genesis. A shortened branch can
 also require this replay to replenish the window before saving a checkpoint.
 
-`sync --max-undo-mib` sets the budget for retained compressed segments. The
-default is 64 MiB per scheduler worker with a minimum of 1 GiB. Validation
-pauses admission while earlier proofs finish. As with download admission, one
-segment can exceed the budget alone. If the required window still exceeds the
-budget across multiple segments, the import fails and preserves the previous
-chain. Temporary encoding buffers are separate from this budget.
+Catch-up saves the final checkpoint and skips periodic ledger snapshots.
+An interrupted catch-up can therefore require replaying more stored blocks.
+Explicit saves, failure recovery and live near-tip checkpoints remain available.
 
 Each nonempty partition in `undo.utxos()` stores sorted keys in `del` and sorted
 key/value pairs in `add`. A disk store can apply both lists without reading the current values.
 Capture takes ownership of spent values during forward processing. For multiple
 chunks, a merge uses one cursor per chunk per active worker so intermediate
 outputs cancel inside the request. The [benchmark](../undo.bench.cpp) reports
-median application time and the capacity of the retained UTXO buffers. The byte
-count excludes other ledger changes and allocator overhead.
+median application time and retained UTXO buffer capacity.
 
 ## Conway conformance
 

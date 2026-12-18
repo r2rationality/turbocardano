@@ -244,9 +244,7 @@ namespace turbo::txwit {
             return witness_type::vkey;
         if (s == "script")
             return witness_type::script;
-        if (s == "none")
-            return witness_type::none;
-        throw error{"unsupported value of the wits options: {}", s};
+        throw error{"unsupported witness type: {}", s};
     }
 
     struct processor::impl {
@@ -333,6 +331,7 @@ namespace turbo::txwit {
             }
             _direct.reset();
             progress_guard pg { "txwit" };
+            auto *tasks = _cfg.on_undo ? &_cr.validation_tasks() : nullptr;
             struct pending_batch {
                 std::future<std::unique_ptr<batch_info>> value;
                 size_t bytes;
@@ -347,6 +346,9 @@ namespace turbo::txwit {
             size_t next = 0, pending_bytes = 0;
             const auto replenish = [&] {
                 while (next < batches.size() && pending.size() < _cr.sched().num_workers()) {
+                    const auto begin = std::max(batches[next].front()->offset, _cfg.replay_offset);
+                    if (tasks && tasks->cancelled(begin)) [[unlikely]]
+                        break;
                     const auto bytes = batch_bytes(next);
                     if (!pending.empty() && pending_bytes + bytes > preparation_limit) {
                         break;
@@ -365,13 +367,20 @@ namespace turbo::txwit {
                     // Prefer earlier batches; cap before converting so even a
                     // fragmented epoch or long standalone run stays in 200-399.
                     const auto priority = 399 - static_cast<int64_t>(std::min<size_t>(bi, 199));
-                    _cr.sched().submit("txwit-prepare", priority, [task] { (*task)(); });
+                    if (_cr.sched().num_workers() == 1)
+                        (*task)();
+                    else if (tasks)
+                        tasks->submit(begin, "txwit-prepare", priority, [task] { (*task)(); });
+                    else
+                        _cr.sched().submit("txwit-prepare", priority, [task] { (*task)(); });
                 }
             };
             // Fill the preparation window before epoch setup, within the worker and memory limits.
             replenish();
             prepare_ledger();
             while (!pending.empty()) {
+                if (tasks)
+                    tasks->check(_st.end_offset());
                 auto part = pending.front().value.get();
                 _apply(*part);
                 pending_bytes -= pending.front().bytes;
@@ -380,6 +389,8 @@ namespace turbo::txwit {
                 progress::get().update_inform("txwit", next - pending.size(), batches.size());
                 replenish();
             }
+            if (tasks && next < batches.size())
+                tasks->check(_st.end_offset());
         }
         void apply_transactions(const block_container &block, const uint32_t transaction_index_offset)
         {
@@ -573,6 +584,8 @@ namespace turbo::txwit {
             static constexpr size_t num_parts = 256;
 
             size_t part_id = 0;
+            turbo::validator::validation_run *tasks = nullptr;
+            uint64_t begin = 0;
             size_t epoch = 0;
             bool finalize_after_batch = false;
             batch_stats_t stats {};
@@ -600,8 +613,26 @@ namespace turbo::txwit {
             // graphs. Signature workers decode these independent block views.
             std::vector<std::pair<uint64_t, buffer>> signature_blocks {};
 
+            bool cancelled() const { return tasks && tasks->cancelled(begin); }
+            void check() const { if (tasks) tasks->check(begin); }
+            void fail() const { if (tasks) tasks->fail(begin); }
+
+            void wait_all(scheduler &sched, const std::string &group, const auto &schedule) const
+            {
+                sched.wait_all(group, [&](const auto &, const auto &submit) {
+                    schedule([&](auto action) {
+                        if (tasks)
+                            tasks->submit_part(submit, begin, group, 2000, std::move(action));
+                        else
+                            submit({ 2000, group, std::move(action) });
+                    });
+                });
+                check();
+            }
+
             void reset()
             {
+                tasks = nullptr;
                 stats = {};
                 block_updates.clear();
                 timed_updates.clear();
@@ -759,14 +790,16 @@ namespace turbo::txwit {
                     return;
                 timer t { fmt::format("txwit batch: {} epoch: {} par validate_signatures", part.part_id, part.epoch), logger::level::debug };
                 const std::string task_id { "validate-signatures" };
-                const auto workers = _cr.sched().num_workers();
-                const auto step = (num_checks + workers - 1) / workers;
+                const auto tasks = 8 * _cr.sched().num_workers();
+                const auto step = (num_checks - 1) / tasks + 1;
                 std::vector<wit_cnt> counts((num_checks + step - 1) / step);
-                _cr.sched().wait_all(task_id, [&](const auto &, const auto &submit) {
+                part.wait_all(_cr.sched(), task_id, [&](const auto &submit) {
                     for (size_t start = 0; start < num_checks; start += step)
-                        submit({ 2000, task_id, [&, start] {
-                            auto &count = counts[start / step];
+                        submit([&, start] {
+                            wit_cnt count{};
                             for (size_t i = start; i < std::min(start + step, num_checks); ++i) {
+                                if (part.cancelled()) [[unlikely]]
+                                    return;
                                 if (i < part.signature_checks.size()) {
                                     const auto &[block, tx] = part.signature_checks[i];
                                     count += _cfg.witnesses_ok_stage1(*block, *tx);
@@ -780,7 +813,8 @@ namespace turbo::txwit {
                                     }
                                 }
                             }
-                        }});
+                            counts[start / step] = count;
+                        });
                 });
                 for (const auto &count: counts)
                     part.stats.wit_cnts += count;
@@ -806,11 +840,11 @@ namespace turbo::txwit {
                         "invalid number of transaction frames: {} (expected: {})",
                         part.tx_frames.size(), batch_info::num_parts};
                 std::array<validation_partition_diagnostics_t, batch_info::num_parts> diagnostics {};
-                sched.wait_all(task_id, [&](const auto &, const auto &submit_f) {
+                part.wait_all(sched, task_id, [&](const auto &submit) {
                     for (size_t pi = 0; pi < batch_info::num_parts; ++pi) {
                         if (part.tx_frames[pi].empty() && part.txs[pi].empty())
                             continue;
-                        submit_f({ 2000, task_id, [&, pi] {
+                        submit([&, pi] {
                             const auto task_start = diagnostic_clock::now();
                             auto &diag = diagnostics[pi];
                             wit_cnt batch_cnts {};
@@ -820,6 +854,8 @@ namespace turbo::txwit {
                             auto &txs = part.tx_frames[pi].empty() ? part.txs[pi] : decoded;
                             diag.txs = txs.size();
                             for (auto &tx_ctx: txs) {
+                                if (part.cancelled()) [[unlikely]]
+                                    return;
                                 auto stage_start = diagnostic_clock::now();
                                 auto plutus_ctx = _prep_plutus_ctx(tx_ctx);
                                 diag.prep_context_ns += _diagnostic_elapsed_ns(stage_start);
@@ -848,7 +884,7 @@ namespace turbo::txwit {
                             cnts += batch_cnts;
                             part.collateral_fees += collateral_fees;
                             diag.total_ns = _diagnostic_elapsed_ns(task_start);
-                        }});
+                        });
                     }
                 });
 
@@ -925,10 +961,14 @@ namespace turbo::txwit {
         std::map<block_hash, uint8_vector> _cache {};
         size_t _cache_bytes = 0;
 
-        void _apply(batch_info &part)
+        void _apply(batch_info &part) try
         {
+            part.check();
             _processor.apply_batch(std::move(part));
             _completed_offset = _st.end_offset();
+        } catch (...) {
+            part.fail();
+            throw;
         }
 
         uint8_vector _read(const storage::chunk_info &chunk, stage1_batch_diagnostics_t &diag)
@@ -953,12 +993,15 @@ namespace turbo::txwit {
         }
 
         void _prepare(const storage::chunk_cptr_list &batch, const size_t batch_no,
-            const bool finalize_after_batch, const bool compress, batch_info &part)
+            const bool finalize_after_batch, const bool compress, batch_info &part) try
         {
             const auto &cr = _cr;
             const auto &cfg = _cfg;
             if (batch.empty()) [[unlikely]]
                 throw error{"batch {} is empty!", batch_no};
+            part.tasks = cfg.on_undo ? &cr.validation_tasks() : nullptr;
+            part.begin = std::max(batch.front()->offset, cfg.replay_offset);
+            part.check();
             stage1_batch_diagnostics_t diag {
                 .epoch=cr.make_slot(batch.front()->first_slot).epoch(),
                 .chunks=batch.size(),
@@ -1010,6 +1053,7 @@ namespace turbo::txwit {
                     auto &block_tuple = dec.read();
                     ++diag.blocks;
                     const auto offset = numeric_cast<uint64_t>(chunk.offset + block_tuple.data_begin() - data.data());
+                    part.check();
                     if (offset < cfg.replay_offset || (cfg.to && offset >= cfg.to->end_offset)) {
                         static_cast<void>(block_tuple.data_raw());
                         continue;
@@ -1059,6 +1103,7 @@ namespace turbo::txwit {
                 for (size_t pi = 0; pi < batch_info::num_parts; ++pi) {
                     if (part.txs[pi].empty())
                         continue;
+                    part.check();
                     zstd_io_diagnostics_t tx_io_diag {};
                     part.tx_frames[pi] = _diagnostic_encode_zstd(part.txs[pi], tx_io_diag);
                     diag.tx_frame_compressed_bytes += tx_io_diag.compressed_bytes;
@@ -1072,6 +1117,9 @@ namespace turbo::txwit {
             }
             diag.rss_after_tx_frames_mb = memory::my_usage_mb();
             diag.complete = true;
+        } catch (...) {
+            part.fail();
+            throw;
         }
 
         static void _sort_updates(batch_info &part)

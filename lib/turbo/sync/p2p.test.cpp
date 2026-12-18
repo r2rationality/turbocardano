@@ -57,7 +57,7 @@ suite sync_p2p_suite = [] {
             scheduler sched { 4 };
             file_remover remover;
             chunk_registry cr { dir.path(), chunk_registry_settings_t {
-                .validate_vrf=false, .ccfg=ccfg, .fr=remover, .sched=sched, .validation=validation_mode_t::none } };
+                .ccfg=ccfg, .fr=remover, .sched=sched } };
             struct compressed_client: cardano_client_mock {
                 const mock_chain &chain;
                 const size_t blocks_per_message;
@@ -211,7 +211,7 @@ suite sync_p2p_suite = [] {
             const auto successor = [&](const point3 &previous, const uint64_t slot) {
                 producer.prev_hash = previous.hash;
                 producer.height = previous.height + 1;
-                producer.slot = slot;
+                producer.slot = slot + slot % 2;
                 return std::make_unique<parsed_block>(producer.cbor());
             };
             rollback_fixture fixture { cfg, std::move(chain.data) };
@@ -272,7 +272,7 @@ suite sync_p2p_suite = [] {
                 const auto control_dir = test_directory("p2p-control");
                 file_remover control_remover;
                 chunk_registry control { control_dir.path(), chunk_registry_settings_t {
-                    .validate_vrf=false, .continuous=true, .ccfg=fixture.cfg, .fr=control_remover, .sched=rollback_sched } };
+                    .continuous=true, .ccfg=fixture.cfg, .fr=control_remover, .sched=rollback_sched } };
                 seed_registry(control);
                 const auto start = control.get_block_info(anchor).point();
                 const auto failure = control.accept_progress(start, progress_point { fork.front()->blk->slot() }, [&] {
@@ -346,7 +346,7 @@ suite sync_p2p_suite = [] {
                         }
                     }
                     state.stop.request_stop();
-                    throw error{ "end of rollback script" };
+                    throw network::request_stopped{};
                 }
                 void _find_intersection_impl(const optional_point2_list &points, const find_handler &handler) override
                 {
@@ -422,7 +422,7 @@ suite sync_p2p_suite = [] {
             } manager { state };
             file_remover remover;
             const chunk_registry_settings_t settings {
-                .validate_vrf=false, .continuous=true, .ccfg=fixture.cfg, .fr=remover, .sched=rollback_sched };
+                .continuous=true, .ccfg=fixture.cfg, .fr=remover, .sched=rollback_sched };
             optional_point expected;
             {
                 chunk_registry cr { dir.path(), settings };
@@ -455,6 +455,8 @@ suite sync_p2p_suite = [] {
                 expect_equal(state.commits, advanced ? 2 : 0, context);
                 expect_equal(cr.num_blocks(), advanced ? 11 : 9, context);
                 expect_equal(cr.valid_end_offset(), cr.num_bytes(), context);
+                expect(!cr.validator().snapshots().empty()) << context << fatal;
+                expect_equal(cr.validator().snapshots().front().end_offset, cr.num_bytes(), context);
                 expect_equal(state.fetches, advanced ? 2 : replacement_attempt ? 1 : 0, context);
                 const size_t expected_updates = scenario == rollback_case::buffered ? 7
                     : scenario == rollback_case::replacement ? 4
@@ -508,7 +510,7 @@ suite sync_p2p_suite = [] {
             check_follow_rollback(rollback_case::stopped);
             check_follow_rollback(rollback_case::commit_requested);
         };
-        enum class fetch_interruption { shutdown, timeout, incomplete_response, commit };
+        enum class fetch_interruption { shutdown, shutdown_error, timeout, incomplete_response, commit };
         const auto check_fetch_recovery = [&](const bool continuous, const fetch_interruption interruption,
             const std::source_location &loc=std::source_location::current()) {
             const file::tmp_directory dir { "sync-p2p-fetch-recovery" };
@@ -554,10 +556,13 @@ suite sync_p2p_suite = [] {
                             const auto &b = (*it)->blk;
                             expect(handler(msg_block_t { uint8_vector { b.raw() } })) << state.context << fatal;
                             if (++sent == 2 && state.requests.size() == 1) {
-                                if (state.interruption == fetch_interruption::shutdown) {
+                                if (state.interruption == fetch_interruption::shutdown_error) {
+                                    state.stop.request_stop();
+                                    handler(std::make_exception_ptr(std::logic_error{"local failure during shutdown"}));
+                                } else if (state.interruption == fetch_interruption::shutdown) {
                                     state.stop.request_stop();
                                     expect(!handler(msg_block_t { uint8_vector { chain.blocks.at(2)->blk.raw() } })) << state.context;
-                                    handler(std::make_exception_ptr(error{"network operation stopped"}));
+                                    handler(std::make_exception_ptr(network::request_stopped{}));
                                 } else if (state.interruption == fetch_interruption::timeout) {
                                     handler(std::make_exception_ptr(network::transient_error{"injected network timeout"}));
                                 } else if (state.interruption == fetch_interruption::commit) {
@@ -600,8 +605,9 @@ suite sync_p2p_suite = [] {
                     return std::make_unique<recovering_client>(state);
                 }
             };
-            const auto expected_blocks = interruption == fetch_interruption::shutdown ? 2 : good_chain.blocks.size();
-            const size_t expected_requests = interruption == fetch_interruption::shutdown ? 1 : 2;
+            const bool stopped = interruption == fetch_interruption::shutdown || interruption == fetch_interruption::shutdown_error;
+            const auto expected_blocks = stopped ? 2 : good_chain.blocks.size();
+            const size_t expected_requests = stopped ? 1 : 2;
             file_remover remover;
             {
                 chunk_registry cr { dir.path(), chunk_registry_settings_t { .continuous=continuous, .ccfg=ccfg, .fr=remover } };
@@ -610,11 +616,17 @@ suite sync_p2p_suite = [] {
                 retry_syncer syncer { cr, ps, manager };
                 const network::address addr { "mock", "0" };
                 if (continuous) {
-                    syncer.follow(state.stop.get_token(), [&](const auto &) {
-                        expect_equal(cr.valid_end_offset(), cr.num_bytes(), state.context);
-                        if (cr.num_blocks() == expected_blocks)
-                            state.stop.request_stop();
-                    }, addr);
+                    const auto follow = [&] {
+                        syncer.follow(state.stop.get_token(), [&](const auto &) {
+                            expect_equal(cr.valid_end_offset(), cr.num_bytes(), state.context);
+                            if (cr.num_blocks() == expected_blocks)
+                                state.stop.request_stop();
+                        }, addr);
+                    };
+                    if (interruption == fetch_interruption::shutdown_error)
+                        expect(throws<std::logic_error>(follow));
+                    else
+                        follow();
                 } else {
                     expect(syncer.sync(syncer.find_peer(addr))) << state.context;
                 }
@@ -635,6 +647,9 @@ suite sync_p2p_suite = [] {
         };
         "stopping a bulk fetch commits accepted blocks and restores its snapshot"_test = [&] {
             check_fetch_recovery(true, fetch_interruption::shutdown);
+        };
+        "shutdown does not hide a concurrent local failure"_test = [&] {
+            check_fetch_recovery(true, fetch_interruption::shutdown_error);
         };
         "batch sync retains progress after a network error"_test = [&] {
             check_fetch_recovery(false, fetch_interruption::timeout);
@@ -719,7 +734,7 @@ suite sync_p2p_suite = [] {
                 }
             } manager { good_chain, attempts, failure };
             unexpected_peer_selection peers;
-            chunk_registry cr { dir.path(), chunk_registry_settings_t { .ccfg=ccfg, .validation=validation_mode_t::none } };
+            chunk_registry cr { dir.path(), chunk_registry_settings_t { .ccfg=ccfg } };
             for (const bool transient: { false, true }) {
                 retry_syncer syncer { cr, peers, manager };
                 attempts = 0;
@@ -780,6 +795,8 @@ suite sync_p2p_suite = [] {
             p2p::syncer s { cr, ps, test_ccm};
             expect(throws([&] { s.sync(s.find_peer()); }));
             expect_equal(cr.num_blocks(), 7);
+            expect(fatal(cr.validator().snapshots().size() == 1));
+            expect_equal(cr.validator().snapshots().front().end_offset, cr.valid_end_offset());
             expect(throws([&] { s.sync(s.find_peer()); }));
             expect_equal(cr.num_blocks(), 7);
         };
@@ -816,12 +833,14 @@ suite sync_p2p_suite = [] {
                 block.prev_hash = parsed.blk->hash();
                 ++block.height;
             }
-            chunk_registry cr { data_dir, chunk_registry_settings_t { .ccfg=ccfg, .validation=validation_mode_t::none } };
+            chunk_registry cr { data_dir, chunk_registry_settings_t { .ccfg=ccfg } };
             cardano_client_manager_mock ccm { data };
             sync::p2p::syncer s { cr, ps, ccm };
             s.sync(s.find_peer(), 50'000);
             expect(cr.max_slot() == 50'000ULL);
             expect_equal(cr.chunks().size(), 3);
+            expect(!s.sync(s.find_peer(), 60'000));
+            expect(cr.max_slot() == 50'000ULL);
             s.sync(s.find_peer());
             expect(cr.max_slot() == 80'000ULL);
             expect_equal(cr.chunks().size(), 4);

@@ -3,15 +3,26 @@
 #include <turbo/common/test.hpp>
 #include <turbo/storage/replay.hpp>
 #include <turbo/config.hpp>
+#include <turbo/validator.hpp>
 #include <turbo/zpp.hpp>
 
 namespace turbo::storage {
+    inline void save_fixture_index(const std::string &path, const chunk_map &chunks)
+    {
+        uint8_vector data;
+        ::zpp::bits::out out { data };
+        out(chunks, std::vector<int32_t>(chunks.size()), validator::metadata_version).or_throw();
+        file::write(path, data);
+    }
+
     inline const std::string &sample_registry_path()
     {
         static const auto directory = test_directory("chunk-registry-sample");
         static const auto path = [&] {
             std::filesystem::copy(std::filesystem::path { install_path("data/chunk-registry") } / "compressed",
                 std::filesystem::path { directory.path() } / "compressed", std::filesystem::copy_options::recursive);
+            const auto index = directory.path() + "/compressed/state.bin";
+            save_fixture_index(index, turbo::zpp::load<chunk_map>(index));
             return directory.path();
         }();
         return path;
@@ -53,9 +64,14 @@ namespace turbo::storage {
             _chunks.emplace(chunk.end_offset() - 1, std::move(chunk));
         }
 
-        void save() const
+        void save_unvalidated() const
         {
             turbo::zpp::save(_directory + "/compressed/state.bin", _chunks);
+        }
+
+        void save() const
+        {
+            save_fixture_index(_directory + "/compressed/state.bin", _chunks);
         }
     private:
         std::string _directory;

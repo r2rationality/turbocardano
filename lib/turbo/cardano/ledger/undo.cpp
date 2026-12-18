@@ -3,11 +3,33 @@
 #include <turbo/cardano/ledger/dijkstra.hpp>
 #include <turbo/cardano/ledger/state.hpp>
 #include <turbo/cardano/ledger/undo.hpp>
+#include <turbo/common/numeric-cast.hpp>
 #include <turbo/zpp.hpp>
 #include <atomic>
 #include <ranges>
 
 namespace turbo::cardano::ledger {
+    // Keep ZPP's four-byte length prefix and reject narrowing before writing it.
+    struct undo_lengths_t: ::zpp::bits::option<undo_lengths_t> {
+        struct default_size_type {
+            uint32_t value{};
+
+            default_size_type() =default;
+            explicit default_size_type(size_t size): value{ numeric_cast<uint32_t>(size) } {}
+
+            static constexpr auto serialize(auto &archive, auto &self)
+            {
+                return archive(self.value);
+            }
+        };
+    };
+
+    static void encode_undo(auto &dest, const auto &data)
+    {
+        ::zpp::bits::out out{ dest, undo_lengths_t{} };
+        out(data).or_throw();
+    }
+
     struct undo_data_t {
         update_scope_t scope;
         uint64_t epoch, begin_offset, end_offset, previous_tip, tip;
@@ -168,7 +190,7 @@ namespace turbo::cardano::ledger {
                 size_t index = 0;
                 visit_epoch_fields(s, [&](auto &field) {
                     submit({ 1000, group, [this, &field, i=index++] {
-                        zpp::serialize(epoch_fields[i], field);
+                        encode_undo(epoch_fields[i], field);
                     }});
                 });
                 for (size_t pi = 0; pi < capture.rotations.size(); ++pi) {
@@ -552,7 +574,9 @@ namespace turbo::cardano::ledger {
 
     uint8_vector update_undo_t::encode() const
     {
-        return zpp::serialize(*_data);
+        uint8_vector result;
+        encode_undo(result, *_data);
+        return result;
     }
 
     update_undo_t update_undo_t::decode(const buffer bytes)

@@ -78,8 +78,14 @@
                                     stake_delta(data, static_cast<int64_t>(data.coin));
                                     if (auto [it, created] = utxo_part.try_emplace(id, std::move(data)); !created) [[unlikely]]
                                         logger::warn("a non-unique TXO {}!", it->first);
-                                    else
-                                        undo_capture_t::created(undo, id);
+                                    else {
+                                        try {
+                                            undo_capture_t::created(undo, id);
+                                        } catch (...) {
+                                            utxo_part.erase(it);
+                                            throw;
+                                        }
+                                    }
                                 } else {
                                     auto it = utxo_part.find(id);
                                     if (it == utxo_part.end()) [[unlikely]]

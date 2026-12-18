@@ -5,19 +5,16 @@
 
 #include <turbo/common/mutex.hpp>
 #include <boost/multiprecision/cpp_int.hpp>
-#include <deque>
 #include <ranges>
 #include <turbo/cardano/common/common.hpp>
 #include <turbo/cardano/dijkstra/block.hpp>
 #include <turbo/cardano/ledger/state.hpp>
-#include <turbo/cardano/ledger/updates.hpp>
 #include <turbo/chunk-registry.hpp>
 #include <turbo/storage/replay.hpp>
 #include <turbo/index/updates.hpp>
 #include <turbo/validator.hpp>
+#include <turbo/validator-undo.hpp>
 #include <turbo/txwit/validator.hpp>
-#include <turbo/common/scope-exit.hpp>
-#include <turbo/zpp.hpp>
 
 namespace turbo::validator {
     using namespace cardano::ledger;
@@ -65,16 +62,16 @@ namespace turbo::validator {
     snapshot snapshot::from_json(const json::value &j)
     {
         const auto &obj = j.as_object();
+        if (json::value_to<uint64_t>(obj.at("formatVersion")) != metadata_version) [[unlikely]]
+            throw error("unsupported ledger checkpoint version");
         snapshot snap {
             json::value_to<uint64_t>(obj.at("epoch")),
             json::value_to<uint64_t>(obj.at("endOffset")),
             json::value_to<uint64_t>(obj.at("lastSlot")),
-            json::value_to<bool>(obj.at("exportable")),
-            json::value_to<uint64_t>(obj.at("formatVersion"))
+            json::value_to<bool>(obj.at("exportable"))
         };
         if (!obj.at("blockHash").is_null())
             snap.block_hash = cardano::block_hash::from_hex(json::value_to<std::string>(obj.at("blockHash")));
-        snap.full_validation = json::value_to<bool>(obj.at("fullValidation"));
         return snap;
     }
 
@@ -83,10 +80,8 @@ namespace turbo::validator {
     {
     }
 
-    snapshot::snapshot(const uint64_t epoch_, const uint64_t end_offset_, const uint64_t last_slot_,
-            const bool exportable_, const uint64_t format_version_)
-        : epoch { epoch_ }, end_offset { end_offset_ }, last_slot { last_slot_ },
-        exportable { exportable_ }, format_version { format_version_ }
+    snapshot::snapshot(const uint64_t epoch_, const uint64_t end_offset_, const uint64_t last_slot_, const bool exportable_)
+        : epoch { epoch_ }, end_offset { end_offset_ }, last_slot { last_slot_ }, exportable { exportable_ }
     {
     }
 
@@ -97,203 +92,30 @@ namespace turbo::validator {
             { "endOffset", end_offset },
             { "lastSlot", last_slot },
             { "exportable", exportable },
-            { "fullValidation", full_validation },
-            { "formatVersion", format_version },
+            { "formatVersion", metadata_version },
             { "blockHash", block_hash ? json::value(fmt::format("{}", *block_hash)) : json::value(nullptr) }
         };
     }
 
     bool snapshot::matches(const storage::chunk_map &chunks) const
     {
-        if (!end_offset || format_version != snapshot_format_version
-                || !storage::matches_block_boundary(chunks, end_offset, last_slot))
-            return false;
-        if (!block_hash)
-            return false;
-        const auto chunk = chunks.lower_bound(end_offset - 1);
-        const auto &blocks = chunk->second.blocks;
-        const auto block = std::ranges::lower_bound(blocks, end_offset, {}, &storage::block_info::end_offset);
-        return block != blocks.end() && block->hash == *block_hash;
+        return block_hash && storage::matches_block_boundary(chunks, end_offset, { last_slot, *block_hash });
     }
 
-    struct undo_record_t {
-        std::vector<uint8_vector> frames{};
-
-        size_t bytes() const
-        {
-            size_t total = frames.capacity() * sizeof(uint8_vector);
-            for (const auto &frame: frames)
-                total += frame.capacity();
-            return total;
-        }
-
-        void encode(const update_undo_t &undo, scheduler &sched)
-        {
-            static constexpr size_t frame_size = 4U << 20;
-            const auto start = std::chrono::steady_clock::now();
-            const auto raw = undo.encode();
-            const auto encoded = std::chrono::steady_clock::now();
-            frames.resize((raw.size() + frame_size - 1) / frame_size);
-            const auto compress = [&](size_t i) {
-                const auto offset = i * frame_size;
-                const auto size = std::min(raw.size() - offset, frame_size);
-                zstd::compress(frames[i], buffer{ raw.data() + offset, size }, 1);
-                frames[i].shrink_to_fit();
-            };
-            if (frames.size() == 1 || sched.num_workers() < 4) {
-                for (size_t i = 0; i < frames.size(); ++i)
-                    compress(i);
-            } else {
-                static const std::string group{ "ledger-state:compress-undo" };
-                sched.wait_all(group, [&](const auto &, const auto &submit) {
-                    for (size_t i = 0; i < frames.size(); ++i)
-                        submit({ 1000, group, [&, i] { compress(i); } });
-                });
-                using ms_t = std::chrono::duration<double, std::milli>;
-                logger::debug("ledger undo epoch: {} raw bytes: {} retained bytes: {} encode_ms: {:.3f} compress_ms: {:.3f}",
-                    undo.epoch(), raw.size(), bytes(), ms_t{ encoded - start }.count(),
-                    ms_t{ std::chrono::steady_clock::now() - encoded }.count());
-            }
-        }
-
-        update_undo_t decode() const
-        {
-            size_t size = 0;
-            for (const auto &frame: frames) {
-                const auto len = zstd::decompressed_size(frame);
-                if (len > zstd::max_zstd_buffer || len > std::numeric_limits<size_t>::max() - size) [[unlikely]]
-                    throw error("invalid undo frame size");
-                size += len;
-            }
-            uint8_vector raw(size);
-            std::span<uint8_t> remaining{ raw };
-            for (const auto &frame: frames) {
-                auto dest = remaining.first(zstd::decompressed_size(frame));
-                zstd::decompress(dest, frame);
-                remaining = remaining.subspan(dest.size());
-            }
-            return update_undo_t::decode(raw);
-        }
-    };
-
-    struct undo_segment_t {
-        uint64_t begin, end;
-        size_t num_blocks;
-        bool full;
-        std::vector<undo_record_t> records{};
-
-        static constexpr auto serialize(auto &archive, auto &v)
-        {
-            // Keep the version 13 undo layout readable across upgrades.
-            std::optional<uint64_t> reserved_epoch;
-            uint64_t reserved_offset = 0;
-            return archive(v.begin, v.end, v.num_blocks, v.full, reserved_epoch, reserved_offset, v.records);
-        }
-
-        size_t bytes() const
-        {
-            size_t total = sizeof(*this) + records.capacity() * sizeof(undo_record_t);
-            for (const auto &record: records)
-                total += record.bytes();
-            return total;
-        }
-
-        void revert(cardano::ledger::state &ledger) const
-        {
-            for (const auto &record: std::views::reverse(records))
-                ledger.rollback(record.decode());
-            if (ledger.end_offset() != begin) [[unlikely]]
-                throw error("undo did not reach the segment boundary");
-        }
-    };
-
-    struct undo_history_t {
-        std::deque<undo_segment_t> segments{};
-        size_t bytes = 0, num_blocks = 0;
-        uint64_t pruned_through = 0;
-
-        uint64_t begin_offset(uint64_t end) const
-        {
-            return segments.empty() ? end : segments.front().begin;
-        }
-
-        void account(const undo_segment_t &segment)
-        {
-            bytes += segment.bytes();
-            num_blocks += segment.num_blocks;
-        }
-
-        void discard(const undo_segment_t &segment)
-        {
-            bytes -= segment.bytes();
-            num_blocks -= segment.num_blocks;
-        }
-
-        void prune(uint64_t valid, uint64_t k)
-        {
-            if (valid > pruned_through) {
-                pruned_through = valid;
-                auto available = num_blocks;
-                for (const auto &segment: std::views::reverse(segments)) {
-                    if (segment.end <= valid)
-                        break;
-                    available -= segment.num_blocks;
-                }
-                while (!segments.empty() && available >= k && available - k >= segments.front().num_blocks) {
-                    available -= segments.front().num_blocks;
-                    discard(segments.front());
-                    segments.pop_front();
-                }
-            }
-        }
-
-        uint8_vector encode() const
-        {
-            auto data = zpp::serialize(segments);
-            data << crypto::blake2b::digest<cardano::block_hash>(data);
-            return data;
-        }
-
-        void load(const buffer data, uint64_t end)
-        {
-            constexpr auto hash_size = sizeof(cardano::block_hash);
-            if (data.size() < hash_size) [[unlikely]]
-                throw error("missing undo checksum");
-            const auto payload = data.subbuf(0, data.size() - hash_size);
-            if (data.subbuf(payload.size()) != static_cast<buffer>(crypto::blake2b::digest<cardano::block_hash>(payload))) [[unlikely]]
-                throw error("invalid undo checksum");
-            if (zpp::deserialize(segments, payload) != payload.size()) [[unlikely]]
-                throw error("invalid undo history");
-            bytes = num_blocks = 0;
-            for (const auto &segment: std::views::reverse(segments)) {
-                if (segment.end != end || segment.begin >= end || !segment.num_blocks || segment.records.empty()) [[unlikely]]
-                    throw error("discontinuous undo history");
-                end = segment.begin;
-                account(segment);
-            }
-        }
-    };
-
     struct incremental::impl {
-        impl(chunk_registry &cr, const storage::chunk_map &chunks, const bool validate_vrf, const validation_mode mode, size_t max_undo_bytes)
-        : _cr { cr }, _validate_vrf { validate_vrf },
+        impl(chunk_registry &cr, const storage::chunk_map *checkpoint_chain)
+        : _cr { cr },
             _validate_dir { chunk_registry::init_db_dir((_cr.data_dir() / "validate").string()) },
             _state_path { (_validate_dir / "state.json").string() },
             _state { _cr.config(), _cr.sched(), cardano::ledger::state::init_mode::empty },
-            _witnesses { _cr, _state }, _mode { mode }
+            _witnesses { _cr, _state }
         {
-            _undo_limit = max_undo_bytes ? max_undo_bytes
-                : std::max<size_t>(size_t{ 1 } << 30, storage::chunk_work_policy_t::default_budget(cr.sched().num_workers()));
             _witnesses.on_undo([this](auto &&undo) { _record(std::move(undo)); });
-            _load_state(chunks);
+            _load_state(checkpoint_chain);
             if (!std::filesystem::exists(_state_path)) {
                 _save_metadata(_state_path);
             }
             _cr.register_processor(_proc);
-            if (_mode == validation_mode::none)
-                logger::warn("transaction witness validation is disabled");
-            if (!_validate_vrf)
-                logger::warn("block VRF proof and leader eligibility validation is disabled");
             logger::info("protocol magic: {} byron genesis: {}", _cr.config().byron_protocol_magic, _cr.config().byron_genesis_hash);
         }
 
@@ -305,11 +127,9 @@ namespace turbo::validator {
         void my_truncate(const cardano::optional_point &new_tip, const bool track)
         {
             const auto target = new_tip ? new_tip->end_offset : 0;
-            if (track) {
+            if (track)
                 _committed_snapshot = _snapshot;
-                _committed_time = _last_snapshot_time;
-            }
-            if (_replay_failed || _validation_failed || _state.end_offset() > target) {
+            if (_tasks.failed() || _state.end_offset() > target) {
                 _rewind(target);
                 if (_state.end_offset() < target)
                     recover();
@@ -322,59 +142,36 @@ namespace turbo::validator {
 
         uint64_t my_end_offset() const
         {
-            return _state.valid_end_offset(_applied_offset.load(std::memory_order_acquire));
-        }
-
-        validation_mode validation(const validation_mode mode)
-        {
-            if (_cr.tx())
-                throw error{"cannot change validation mode during an import"};
-            const auto previous = std::exchange(_mode, mode);
-            if (mode == validation_mode::full && !_full_validation && _state.end_offset()) {
-                try {
-                    _rewind(0);
-                    recover();
-                } catch (...) {
-                    _mode = previous;
-                    _rewind(0);
-                    recover();
-                    throw;
-                }
-            }
-            return previous;
+            return _state.valid_end_offset(std::min(_tasks.limit(), _applied_offset.load(std::memory_order_acquire)));
         }
 
         void my_start_tx()
         {
-            _replay_failed = false;
-            _validation_failed = false;
+            _tasks.reset();
             _next_tasks.clear();
-            _snapshot_tip_height = _cr.tx()->target ? _cr.tx()->target->height : std::nullopt;
-            _final_snapshot = _cr.tx()->target && _cr.tx()->target->final_snapshot;
+            _target = _cr.tx()->target;
             _snapshot_requested = false;
         }
 
         void flush()
         {
-            if (_cr.num_bytes() > _state.end_offset())
+            if (_cr.num_bytes() > _state.end_offset() && _has_work())
                 _drain_validation(false);
-            _prune_undo();
-            _check_budget();
-            if (_validation_failed) [[unlikely]]
-                throw error("cannot commit after a validation failure");
-            if (my_end_offset() != _state.end_offset() || _state.end_offset() != _cr.num_bytes()) [[unlikely]] {
-                throw error{"validation reached offset {}, ledger {}, stored chain {}",
-                    my_end_offset(), _state.end_offset(), _cr.num_bytes()};
+            if (const auto failure = _tasks.failure())
+                std::rethrow_exception(failure);
+            const auto valid = my_end_offset();
+            if (valid != _state.end_offset() || valid != _cr.num_bytes()) [[unlikely]] {
+                throw error{"validation reached offset {}, ledger {}, stored chain {}", valid, _state.end_offset(), _cr.num_bytes()};
             }
+            _undo.prune(valid, _cr.config().shelley_security_param);
         }
 
-        void my_prepare_tx()
+        void prepare_checkpoint()
         {
-            timer t { "validator::_prepare_tx" };
-            const auto recovering = std::exchange(_replay_failed, false);
-            flush();
-            if (recovering || _snapshot_requested || (!_snapshot && _committed_snapshot))
-                _save_current_snapshot(true);
+            const bool checkpoint = _target && _target->final_snapshot
+                ? (_target->end_offset ? _state.end_offset() >= _target->end_offset : _cr.max_slot() >= _target->slot)
+                : !_snapshot && _committed_snapshot;
+            _save_current_snapshot(checkpoint || _snapshot_requested);
         }
 
         void my_stage_tx()
@@ -390,17 +187,16 @@ namespace turbo::validator {
             if (_cr.tx() || _validation_running || my_end_offset() != _state.end_offset())
                 throw error("saving a snapshot requires idle, completed validation");
             const auto previous = _snapshot;
-            const auto previous_time = _last_snapshot_time;
             try {
                 // Snapshot bytes are published before metadata; old files remain until
                 // the registry reclaims them after this atomic metadata replacement.
                 _save_current_snapshot(force);
-                _save_metadata(_state_path);
+                if (_snapshot != previous)
+                    _save_metadata(_state_path);
             } catch (...) {
                 if (_snapshot && _snapshot != previous)
                     _cr.remover().mark(_storage_path("ledger", _snapshot->end_offset));
                 _snapshot = previous;
-                _last_snapshot_time = previous_time;
                 for (const auto &snap: snapshots())
                     _cr.remover().unmark(_storage_path("ledger", snap.end_offset));
                 throw;
@@ -409,36 +205,62 @@ namespace turbo::validator {
 
         void request_commit()
         {
-            if (_state.end_offset()) {
-                _snapshot_requested = true;
-                _cr.request_commit();
-            }
+            _snapshot_requested = true;
+            _cr.request_commit();
         }
 
         void recover()
         {
-            if (_state.end_offset() < _cr.num_bytes())
-                _apply_ledger_updates_fast();
+            const auto target_offset = _cr.num_bytes();
+            const auto state_start_offset = _state.end_offset();
+            if (state_start_offset >= target_offset)
+                return;
+            _next_tasks.clear();
+            storage::replay_batch_t batch { _cr.sched() };
+            const auto apply_window = [&] {
+                batch.drain();
+                _drain_validation(true);
+            };
+            auto it = _cr.find_offset_it(state_start_offset);
+            for (; it != _cr.chunks().end() && it->second.offset < target_offset; ++it) {
+                const auto &chunk = it->second;
+                const auto epoch = _cr.make_slot(chunk.first_slot).epoch();
+                if (_next_tasks.size() >= undo_history_t::max_inflight_epochs && !_next_tasks.contains(epoch))
+                    apply_window();
+                batch.admit(chunk.data_size, chunk.compressed_size);
+                const auto offset = std::max(chunk.offset, state_start_offset);
+                const auto first = std::ranges::lower_bound(chunk.blocks, offset, {}, &storage::block_info::offset);
+                if (first == chunk.blocks.end() || first->offset != offset) [[unlikely]]
+                    throw error("snapshot does not end at a block boundary");
+                _next_tasks[epoch].chunks.emplace_back(&chunk);
+                const auto chunk_path = _cr.full_path(chunk.rel_path());
+                _tasks.submit(offset, "parse-replay", 100, [this, &chunk, offset, chunk_path] {
+                    index::chunk_updates updates;
+                    const auto raw_data = zstd::read(chunk_path);
+                    const auto replay_data = static_cast<buffer>(raw_data).subbuf(offset - chunk.offset, chunk.end_offset() - offset);
+                    storage::block_reader_t reader { replay_data, offset, _cr.config() };
+                    while (!reader.done()) {
+                        const auto block = reader.next();
+                        my_on_block_validate(*block);
+                        updates.collect(block);
+                    }
+                    submit_updates(chunk, raw_data, std::move(updates));
+                });
+            }
+            apply_window();
         }
 
-        std::optional<uint64_t> prepare_prefix_recovery()
+        uint64_t validated_undo_offset() const
         {
-            std::optional<uint64_t> validated;
-            if (_validation_failed) {
-                _replay_failed = true;
-                validated = my_end_offset();
-            }
-            return validated;
+            return _undo.boundary_at_or_before(_state.end_offset(), my_end_offset());
         }
 
         void my_rollback_tx()
         {
             _rewind(_cr.tx()->start_offset());
             _snapshot = std::exchange(_committed_snapshot, {});
-            _last_snapshot_time = _committed_time;
             for (const auto &snap: snapshots())
                 _cr.remover().unmark(_storage_path("ledger", snap.end_offset));
-            _replay_failed = false;
         }
 
         void my_commit_tx()
@@ -449,6 +271,8 @@ namespace turbo::validator {
 
         void my_on_epoch_update(const uint64_t epoch, const epoch_info &info)
         {
+            if (_tasks.cancelled(info.chunks().front()->offset)) [[unlikely]]
+                return;
             mutex::unique_lock lk { _next_task_mutex };
             auto &chunks = _next_tasks[epoch].chunks;
             chunks.insert(chunks.end(), info.chunks().begin(), info.chunks().end());
@@ -460,20 +284,9 @@ namespace turbo::validator {
             return _state.unspent_reward(id);
         }
 
-        index::chunk_updates make_updates() const
-        {
-            index::chunk_updates updates;
-            if (_mode == validation_mode::none)
-                updates.ledger = std::make_unique<index::ledger_updates>();
-            return updates;
-        }
-
         void submit_updates(const storage::chunk_info &chunk, const buffer data, index::chunk_updates &&updates)
         {
-            if (updates.ledger)
-                zpp::save_zstd(_updates_path(chunk.offset), *updates.ledger);
-            else
-                _witnesses.cache(chunk.data_hash, data);
+            _witnesses.cache(chunk.data_hash, data);
             if (!updates.leaders.empty()) {
                 mutex::scoped_lock lk { _next_task_mutex };
                 if (!_pending_vrf.try_emplace(chunk.offset, std::move(updates.leaders)).second) [[unlikely]]
@@ -487,14 +300,7 @@ namespace turbo::validator {
         {
             cardano::optional_point point;
             if (_snapshot && _snapshot->exportable && tip) {
-                auto offset = _snapshot->end_offset;
-                for (const auto &segment: std::views::reverse(_undo.segments)) {
-                    if (offset <= tip->end_offset)
-                        break;
-                    if (segment.end == offset)
-                        offset = segment.begin;
-                }
-                if (offset && offset <= tip->end_offset) {
+                if (const auto offset = _undo.boundary_at_or_before(_snapshot->end_offset, tip->end_offset)) {
                     const auto block = _cr.find_block_by_offset(offset - 1);
                     if (block.era >= 2)
                         point = block.point();
@@ -533,7 +339,7 @@ namespace turbo::validator {
                 temporary.load_zpp(_storage_path("ledger", _snapshot->end_offset), [&](buffer bytes) {
                     saved.load(bytes, _snapshot->end_offset);
                 });
-                for (const auto &segment: std::views::reverse(saved.segments)) {
+                for (auto &segment: std::views::reverse(saved.segments)) {
                     if (temporary.end_offset() == point->end_offset)
                         break;
                     if (segment.end == temporary.end_offset())
@@ -557,7 +363,7 @@ namespace turbo::validator {
         {
             if (_cr.tx()) [[unlikely]]
                 throw error("inspect undo after validation has finished");
-            return { _undo.begin_offset(_state.end_offset()), _undo.segments.size(), _undo.bytes };
+            return { _undo.begin_offset(_state.end_offset()), _undo.segments.size() };
         }
 
         std::span<const snapshot> snapshots() const
@@ -581,32 +387,23 @@ namespace turbo::validator {
         using epoch_task_map_t = std::map<uint64_t, epoch_work_t>;
 
         chunk_registry &_cr;
-        const bool _validate_vrf;
+        validation_run &_tasks = _cr.validation_tasks();
         const std::filesystem::path _validate_dir;
         const std::string _state_path;
         cardano::ledger::state _state;
         txwit::processor _witnesses;
-        validation_mode _mode;
-        bool _full_validation = true;
-        bool _replay_failed = false;
         std::atomic_uint64_t _applied_offset { 0 };
         std::atomic_bool _validation_running { false };
-        std::atomic_bool _validation_failed { false };
         mutable mutex::unique_lock::mutex_type _next_task_mutex alignas(mutex::alignment) {};
         epoch_task_map_t _next_tasks {};
         std::map<uint64_t, std::vector<index::vrf::item>> _pending_vrf;
-        size_t _undo_limit = 0;
         undo_history_t _undo{};
         std::optional<snapshot> _snapshot{}, _committed_snapshot{};
-        std::chrono::steady_clock::time_point _committed_time{};
-        std::optional<uint64_t> _snapshot_tip_height {};
-        bool _final_snapshot = false;
+        optional_progress_point _target{};
         bool _snapshot_requested = false;
-        std::chrono::steady_clock::time_point _last_snapshot_time = std::chrono::steady_clock::now();
         chunk_processor _proc {
             .end_offset=[this] { return my_end_offset(); },
             .start_tx=[this] { my_start_tx(); },
-            .prepare_tx=[this] { my_prepare_tx(); },
             .rollback_tx=[this] { my_rollback_tx(); },
             .commit_tx=[this] { my_commit_tx(); },
             .truncate=[this](const auto &new_tip, const auto track) { my_truncate(new_tip, track); },
@@ -615,17 +412,17 @@ namespace turbo::validator {
             .stage_tx=[this] { my_stage_tx(); }
         };
 
-        void _load_state(const storage::chunk_map &chunks)
+        void _load_state(const storage::chunk_map *checkpoint_chain)
         {
             std::string known;
-            if (std::filesystem::exists(_state_path)) {
+            if (checkpoint_chain && std::filesystem::exists(_state_path)) {
                 try {
                     const auto metadata = json::load(_state_path);
                     const auto &entries = metadata.as_array();
                     if (!entries.empty()) {
                         const auto snap = snapshot::from_json(entries.back());
-                        if (entries.size() != 1 || !snap.matches(chunks) || (_mode == validation_mode::full && !snap.full_validation))
-                            throw error("checkpoint does not match the stored chain or validation mode");
+                        if (entries.size() != 1 || !snap.matches(*checkpoint_chain))
+                            throw error("checkpoint does not match the stored chain");
                         const auto path = _storage_path("ledger", snap.end_offset);
                         if (!std::filesystem::is_regular_file(path))
                             throw error("missing ledger checkpoint");
@@ -635,19 +432,17 @@ namespace turbo::validator {
                         if (_undo.begin_offset(snap.end_offset) && _undo.num_blocks < _cr.config().shelley_security_param) [[unlikely]]
                             throw error("incomplete checkpoint undo window");
                         _snapshot = snap;
-                        _full_validation = snap.full_validation;
                         known = path;
                         _cr.remover().unmark(path);
                     }
                 } catch (const std::exception &ex) {
                     logger::warn("cannot use validator checkpoint, replaying stored blocks: {}", ex.what());
-                    _undo = {};
+                    _undo.clear();
                     _save_metadata(_state_path);
                 }
             }
             if (!_snapshot)
                 _state.clear();
-            _check_budget();
             for (const auto &entry: std::filesystem::directory_iterator(_validate_dir)) {
                 const auto path = std::filesystem::weakly_canonical(entry.path()).string();
                 if (entry.is_regular_file() && path != _state_path && path != known)
@@ -655,7 +450,7 @@ namespace turbo::validator {
             }
             _applied_offset.store(_state.end_offset(), std::memory_order_release);
             _validation_running = false;
-            _validation_failed = false;
+            _tasks.reset();
             _witnesses.reset();
         }
 
@@ -669,51 +464,46 @@ namespace turbo::validator {
 
         void _record(update_undo_t &&undo)
         {
+            auto &segment = _undo.segments.back();
             try {
-                undo_record_t record{};
-                record.encode(undo, _cr.sched());
-                _undo.segments.back().records.emplace_back(std::move(record));
+                _tasks.check(segment.begin);
+                segment.records.emplace_back(std::move(undo));
             } catch (...) {
                 _state.rollback(std::move(undo));
                 throw;
             }
         }
 
-        void _revert(const undo_segment_t &segment)
+        void _revert_last()
         {
+            auto &segment = _undo.segments.back();
             segment.revert(_state);
-            _full_validation = segment.full;
+            _undo.num_blocks -= segment.num_blocks;
+            _undo.segments.pop_back();
         }
 
         void _rewind(const uint64_t target)
         {
-            _validation_failed = false;
+            _tasks.reset();
             _validation_running = false;
             _next_tasks.clear();
             _pending_vrf.clear();
             if (target < _undo.begin_offset(_state.end_offset())) {
                 logger::info("requested offset {} precedes retained undo, rebuilding from genesis", target);
-                _undo = {};
+                _undo.clear();
                 _state.clear();
-                _full_validation = true;
             }
-            while (_state.end_offset() > target) {
-                const auto &last = _undo.segments.back();
-                _revert(last);
-                _undo.discard(last);
-                _undo.segments.pop_back();
-            }
+            while (_state.end_offset() > target)
+                _revert_last();
             _undo.pruned_through = 0;
             _state.set_subchains(_validated_prefix(_state.end_offset()));
             _applied_offset.store(_state.end_offset(), std::memory_order_release);
             _witnesses.reset();
         }
 
-        void _prune_undo()
+        std::optional<uint64_t> _tip_height() const
         {
-            const auto k = _cr.config().shelley_security_param;
-            if (_undo.num_blocks > k)
-                _undo.prune(my_end_offset(), k);
+            return _target ? _target->height : std::nullopt;
         }
 
         std::string _storage_path(const std::string_view &prefix, uint64_t end_offset) const
@@ -754,13 +544,13 @@ namespace turbo::validator {
                 fmt::format("saved the ledger's state snapshot epoch: {} end_offset: {}", _state.epoch(), _state.end_offset()),
                     logger::level::info };
             const auto relative = std::filesystem::path { "validate" } / fmt::format("ledger-{:013}.bin", _state.end_offset());
-            const auto path = _cr.tx() ? _cr.stage_path(relative) : (_cr.data_dir() / relative).string();
+            const auto staging = _cr.tx().has_value();
+            const auto path = staging ? _cr.stage_path(relative) : (_cr.data_dir() / relative).string();
             if (my_end_offset() != _state.end_offset()) [[unlikely]]
                 throw error("cannot persist an unvalidated ledger tip");
-            _state.save_zpp(path, [&] { return _undo.encode(); });
+            _state.save_zpp(path, [&] { return _undo.encode(staging ? &_tasks : nullptr); });
             snapshot latest { _state };
             latest.block_hash = _cr.find_block_by_offset(latest.end_offset - 1).hash;
-            latest.full_validation = _full_validation && _validate_vrf;
             for (const auto &old: snapshots())
                 _cr.remover().mark(_storage_path("ledger", old.end_offset));
             _cr.remover().unmark(path);
@@ -769,154 +559,107 @@ namespace turbo::validator {
 
         void _save_current_snapshot(const bool force)
         {
-            const auto upgrade = _snapshot && !_snapshot->full_validation && _full_validation && _validate_vrf;
-            if (!_state.end_offset() || (!upgrade && _snapshot && _snapshot->end_offset == _state.end_offset()))
+            if (!force && _target && _target->final_snapshot)
+                return;
+            if (!_state.end_offset() || (_snapshot && _snapshot->end_offset == _state.end_offset()))
                 return;
             const auto height = _cr.find_block_by_offset(_state.end_offset() - 1).height;
             const auto k = _cr.config().shelley_security_param;
             const auto latest_height = !_snapshot ? std::optional<uint64_t> {}
                 : _cr.find_block_by_offset(_snapshot->end_offset - 1).height;
-            if (!force && !upgrade && !snapshot_policy::due(height, _snapshot_tip_height, latest_height, k,
-                    std::chrono::steady_clock::now() - _last_snapshot_time, _final_snapshot))
+            if (!force && !snapshot_policy::due(height, _tip_height(), latest_height, k))
                 return;
             const auto begin = _undo.begin_offset(_state.end_offset());
             if (begin && _undo.num_blocks < k) {
                 // A shortened branch can need predecessors already pruned at the old tip.
-                const auto mode = _mode;
-                if (_full_validation)
-                    _mode = validation_mode::full;
-                scope_exit reset { [&] { _mode = mode; } };
                 _rewind(0);
                 recover();
             }
             _save_state_snapshot();
-            _last_snapshot_time = std::chrono::steady_clock::now();
         }
 
-        std::string _updates_path(const uint64_t offset) const
-        {
-            const auto file = fmt::format("updates-{}.bin", offset);
-            return _cr.tx() ? _cr.stage_path(std::filesystem::path { "validate" } / file) : (_validate_dir / file).string();
-        }
-
-        void _apply_ledger_updates_fast()
-        {
-            const auto target_offset = _cr.num_bytes();
-            _next_tasks.clear();
-            const auto state_start_offset = _state.end_offset();
-            storage::replay_batch_t batch { _cr.sched() };
-            std::optional<uint64_t> window_epoch;
-            const auto apply_window = [&] {
-                batch.drain();
-                _drain_validation(true);
-            };
-            if (state_start_offset < target_offset) {
-                auto it = _cr.find_offset_it(state_start_offset);
-                for (; it != _cr.chunks().end() && it->second.offset < target_offset; ++it) {
-                    const auto &chunk = it->second;
-                    const auto epoch = _cr.make_slot(chunk.first_slot).epoch();
-                    if (window_epoch && *window_epoch != epoch) {
-                        apply_window();
-                    }
-                    window_epoch = epoch;
-                    batch.admit(chunk.data_size, chunk.compressed_size);
-                    const auto offset = std::max(chunk.offset, state_start_offset);
-                    const auto first = std::ranges::lower_bound(chunk.blocks, offset, {}, &storage::block_info::offset);
-                    if (first == chunk.blocks.end() || first->offset != offset) [[unlikely]]
-                        throw error("snapshot does not end at a block boundary");
-                    _next_tasks[epoch].chunks.emplace_back(&chunk);
-                    const auto chunk_path = _cr.full_path(chunk.rel_path());
-                    _cr.sched().submit("parse-fast", 100, [this, &chunk, offset, chunk_path] {
-                        auto updates = make_updates();
-                        const auto raw_data = zstd::read(chunk_path);
-                        const auto replay_data = static_cast<buffer>(raw_data).subbuf(offset - chunk.offset, chunk.end_offset() - offset);
-                        storage::block_reader_t reader { replay_data, offset, _cr.config() };
-                        while (!reader.done()) {
-                            const auto block = reader.next();
-                            if (_mode == validation_mode::full)
-                                my_on_block_validate(*block);
-                            updates.collect(block);
-                        }
-                        submit_updates(chunk, raw_data, std::move(updates));
-                    });
-                }
-            }
-            apply_window();
-        }
-
-        void _drain_validation(const bool fast)
+        void _drain_validation(const bool replaying)
         {
             do {
-                const auto before = _state.end_offset();
+                const auto before = my_end_offset();
                 {
                     mutex::unique_lock lk{ _next_task_mutex };
-                    _schedule_validation(fast);
+                    _schedule_validation(replaying);
                 }
                 _cr.sched().process(true);
-                if (_state.end_offset() == before && !_next_tasks.empty()) [[unlikely]]
+                if (my_end_offset() == before && _has_work()) [[unlikely]]
                     throw error("ledger validation failed to advance");
-            } while (!_next_tasks.empty());
-            _prune_undo();
-            _check_budget();
+            } while (_has_work());
+            if (const auto failure = _tasks.failure())
+                std::rethrow_exception(failure);
+            if (replaying)
+                _undo.prune(my_end_offset(), _cr.config().shelley_security_param);
         }
 
-        void _check_budget() const
+        uint64_t _take_work(epoch_work_t &work)
         {
-            if (_undo.bytes > _undo_limit && _undo.segments.size() > 1) [[unlikely]]
-                throw error{"required ledger undo uses {} bytes, increase the {} byte undo budget", _undo.bytes, _undo_limit};
-        }
-
-        void _schedule_validation(const bool fast)
-        {
-            if (!_validation_failed && !_next_tasks.empty() && !_validation_running.exchange(true)) {
-                const auto start = _state.end_offset();
-                _cr.sched().submit(std::string{ validate_task }, 400, [this, fast] {
-                    try {
-                        mutex::unique_lock lk{ _next_task_mutex };
-                        while (!_next_tasks.empty() && !_validation_failed) {
-                            auto it = _next_tasks.begin();
-                            const auto epoch = it->first;
-                            auto &queued = it->second;
-                            const auto chunks = std::span{ queued.chunks }.subspan(queued.next);
-                            if (chunks.empty()) {
-                                _next_tasks.erase(it);
-                                continue;
-                            }
-                            uint64_t cost = 0;
-                            auto end = chunks.begin();
-                            for (; end != chunks.end(); ++end) {
-                                const auto *chunk = *end;
-                                if (end != chunks.begin() && chunk->first_slot > (*std::prev(end))->last_block.slot
-                                        && (snapshot_policy::near_tip(chunk->blocks.back().height, _snapshot_tip_height,
-                                                _cr.config().shelley_security_param)
-                                            || !storage::chunk_work_policy_t::can_admit(cost, chunk->data_size, _undo_limit / 4)))
-                                    break;
-                                cost += chunk->data_size;
-                            }
-                            if (my_end_offset() < _state.end_offset()
-                                    && !storage::chunk_work_policy_t::can_admit(_undo.bytes, cost, _undo_limit))
-                                break;
-                            epoch_work_t work;
-                            work.chunks.assign(chunks.begin(), end);
-                            if (end == chunks.end()) {
-                                _next_tasks.erase(it);
-                            } else {
-                                queued.next += work.chunks.size();
-                            }
-                            lk.unlock();
-                            _prune_undo();
-                            _check_budget();
-                            _apply_ledger_state_updates_for_epoch(epoch, work, fast);
-                            lk.lock();
-                        }
-                        _validation_running = false;
-                    } catch (...) {
-                        _validation_failed = true;
-                        _validation_running = false;
-                        throw;
-                    }
-                }, chunk_offset_t{ start });
+            const auto it = _next_tasks.begin();
+            const auto epoch = it->first;
+            auto &queued = it->second;
+            const auto chunks = std::span{ queued.chunks }.subspan(queued.next);
+            auto end = chunks.begin();
+            for (; end != chunks.end(); ++end) {
+                const auto *chunk = *end;
+                if (end != chunks.begin() && chunk->first_slot > (*std::prev(end))->last_block.slot
+                        && snapshot_policy::near_tip(chunk->blocks.back().height, _tip_height(),
+                            _cr.config().shelley_security_param))
+                    break;
             }
+            const bool last = end == chunks.end();
+            if (!queued.next && last)
+                work = std::move(queued);
+            else
+                work.chunks.assign(chunks.begin(), end);
+            if (last)
+                _next_tasks.erase(it);
+            else
+                queued.next += work.chunks.size();
+            return epoch;
+        }
+
+        bool _has_work() const
+        {
+            if (_next_tasks.empty())
+                return false;
+            const auto &work = _next_tasks.begin()->second;
+            return !_tasks.cancelled(work.chunks[work.next]->offset);
+        }
+
+        void _schedule_validation(const bool replaying)
+        {
+            if (!_has_work() || _validation_running.exchange(true))
+                return;
+            _cr.sched().submit(std::string{ validate_task }, 400, [this, replaying] {
+                try {
+                    mutex::unique_lock lk{ _next_task_mutex };
+                    while (_has_work()) {
+                        const auto valid = my_end_offset();
+                        if (_undo.full(valid, _next_tasks.begin()->first)) {
+                            if (!replaying)
+                                _cr.request_commit();
+                            break;
+                        }
+                        epoch_work_t work;
+                        const auto epoch = _take_work(work);
+                        lk.unlock();
+                        _undo.prune(valid, _cr.config().shelley_security_param);
+                        _tasks.check(_state.end_offset());
+                        _apply_ledger_state_updates_for_epoch(epoch, work);
+                        lk.lock();
+                    }
+                    _validation_running = false;
+                } catch (...) {
+                    if (!_tasks.failed())
+                        _tasks.fail(_applied_offset.load(std::memory_order_acquire));
+                    _validation_running = false;
+                    throw;
+                }
+            });
         }
 
         using block_list_t = std::vector<const storage::block_info *>;
@@ -933,81 +676,31 @@ namespace turbo::validator {
             }
         }
 
-        updates_t _load_updates(const epoch_work_t &work) const
-        {
-            std::vector<index::ledger_updates> parts(work.chunks.size());
-            static const std::string group { "ledger-state:load-updates" };
-            _cr.sched().wait_all(group, [&](const auto &, const auto &submit) {
-                for (size_t i = 0; i < parts.size(); ++i) {
-                    const auto path = _updates_path(work.chunks[i]->offset);
-                    submit({ 1000, group, [&, i, path] {
-                        zpp::load_zstd(parts[i], path);
-                        auto &timed = parts[i].timed;
-                        std::sort(timed.begin(), timed.end());
-                        std::filesystem::remove(path);
-                    } });
-                }
-            });
-            updates_t updates;
-            size_t blocks = 0, events = 0;
-            for (const auto &part: parts) {
-                blocks += part.blocks.size();
-                events += part.timed.size();
-            }
-            updates.blocks.reserve(blocks);
-            updates.timed.reserve(events);
-            updates.utxos.reserve(parts.size());
-            for (auto &part: parts) {
-                updates.utxos.emplace_back(std::move(part.utxos));
-                for (auto &item: part.blocks)
-                    updates.blocks.emplace_back(std::move(item));
-                for (auto &item: part.timed)
-                    updates.timed.push_back({ std::move(item) });
-            }
-            return updates;
-        }
-
-        void _apply_ledger_state_updates_for_epoch(const uint64_t epoch, const epoch_work_t &work, const bool fast)
+        void _apply_ledger_state_updates_for_epoch(const uint64_t epoch, const epoch_work_t &work)
         {
             const auto begin = _state.end_offset();
             const auto &last = work.chunks.back()->blocks.back();
-            auto &segment = _undo.segments.emplace_back(begin, last.end_offset(), size_t{ 0 }, _full_validation);
+            auto &segment = _undo.segments.emplace_back(begin, last.end_offset(), size_t{ 0 }, epoch);
             try {
-                const auto witnesses = _mode == validation_mode::full;
-                const auto prepare = [&] {
+                _witnesses.apply(work.chunks, {}, {}, txwit::witness_type::all, [&] {
                     if (!begin || _state.epoch() < epoch)
                         _record(_state.start_epoch(epoch));
-                };
-                if (witnesses) {
-                    _witnesses.apply(work.chunks, {}, {}, txwit::witness_type::all, prepare);
-                } else {
-                    prepare();
-                    auto updates = _load_updates(work);
-                    const auto scope = updates.blocks.size() == 1 ? update_scope_t::block
-                        : _cr.make_slot(work.chunks.front()->first_slot).chunk_id() == _cr.make_slot(last.slot).chunk_id()
-                        ? update_scope_t::chunk : update_scope_t::epoch;
-                    _record(_state.process_updates(scope, std::move(updates)));
-                    _full_validation = false;
-                }
+                });
                 if (_state.end_offset() != segment.end || segment.end <= begin) [[unlikely]]
                     throw error{"ledger update ended at {}, expected {}", _state.end_offset(), segment.end};
-                segment.num_blocks = _process_vrf_update_chunks(begin, work, fast && !witnesses);
-                _undo.account(segment);
+                _tasks.check(begin);
+                segment.num_blocks = _process_vrf_update_chunks(begin, work);
+                _undo.num_blocks += segment.num_blocks;
             } catch (...) {
-                _revert(segment);
-                _undo.segments.pop_back();
+                if (_tasks.limit() >= segment.end)
+                    _tasks.fail(begin);
+                _revert_last();
                 throw;
             }
             _applied_offset.store(segment.end, std::memory_order_release);
-            if (!fast) {
-                if (_undo.bytes >= _undo_limit - _undo_limit / 4)
-                    _cr.request_commit();
-                if (!_snapshot_requested && std::chrono::steady_clock::now() - _last_snapshot_time >= snapshot_policy::catchup_interval)
-                    request_commit();
-            }
         }
 
-        void _validate_epoch_leaders(const uint64_t epoch, const std::shared_ptr<std::vector<index::vrf::item>> &vrf_updates_ptr,
+        void _validate_epoch_leaders(const uint64_t epoch, const block_list_t &blocks, const std::shared_ptr<std::vector<index::vrf::item>> &vrf_updates_ptr,
             const std::shared_ptr<operating_pool_map> &pool_dist_ptr,
             const std::shared_ptr<cardano::shelley_delegate_schedule> &genesis_delegs_ptr, const rational_u64 decentralization,
             const cardano::protocol_version active_protocol_ver,
@@ -1017,6 +710,8 @@ namespace turbo::validator {
             timer t { fmt::format("validate_leaders for epoch {} block indices from {} to {}", epoch, next, end_idx), logger::level::trace };
             const auto active_era = active_protocol_ver.major >= 2 ? active_protocol_ver.era() : 0;
             for (; next < end_idx; ++next) {
+                if (_tasks.cancelled(blocks[next]->offset)) [[unlikely]]
+                    return;
                 const auto &item = vrf_updates_ptr->at(next);
                 if (active_protocol_ver.major >= 2 && item.era != active_era) [[unlikely]]
                     throw error{"block at slot {} has era {} but the active protocol version {} requires era {}",
@@ -1068,7 +763,7 @@ namespace turbo::validator {
             }
         }
 
-        size_t _process_vrf_update_chunks(const uint64_t epoch_min_offset, const epoch_work_t &work, const bool fast)
+        size_t _process_vrf_update_chunks(const uint64_t epoch_min_offset, const epoch_work_t &work)
         {
             const auto epoch = _state.epoch();
             const auto blocks = std::make_shared<block_list_t>();
@@ -1078,67 +773,63 @@ namespace turbo::validator {
                         blocks->emplace_back(&block);
             if (blocks->empty() || blocks->front()->offset != epoch_min_offset) [[unlikely]]
                 throw error("ledger segment does not start on a block boundary");
-            const auto vrf_updates_ptr = std::make_shared<std::vector<index::vrf::item>>();
-            if (blocks->front()->era >= 2) {
-                if (work.chunks.size() > 1)
-                    vrf_updates_ptr->reserve(blocks->size());
-                for (const auto *chunk: work.chunks) {
-                    std::vector<index::vrf::item> items;
-                    {
-                        mutex::scoped_lock lk { _next_task_mutex };
-                        auto node = _pending_vrf.extract(chunk->offset);
-                        if (node.empty()) [[unlikely]]
-                            throw error{"missing VRF updates at offset {}", chunk->offset};
-                        items = std::move(node.mapped());
-                    }
-                    if (work.chunks.size() == 1)
-                        *vrf_updates_ptr = std::move(items);
-                    else
-                        vrf_updates_ptr->insert(vrf_updates_ptr->end(), items.begin(), items.end());
-                }
-            }
-            const auto checked = !fast && _validate_vrf && blocks->front()->era >= 2;
-            if (blocks->front()->era >= 2 && vrf_updates_ptr->size() != blocks->size()) [[unlikely]]
-                throw error("missing VRF updates for ledger segment");
-            if (!vrf_updates_ptr->empty()) {
-                _record(_state.vrf_process_updates(*vrf_updates_ptr));
-                if (checked) {
-                    const auto pool_dist_ptr = std::make_shared<operating_pool_map>(_state.pool_stake_dist());
-                    const auto genesis_delegs_ptr = std::make_shared<cardano::shelley_delegate_schedule>(
-                        _state.shelley_delegs_schedule());
-                    const auto decentralization = _state.params().decentralization;
-                    const auto active_protocol_ver = _state.params().protocol_ver;
-                    const auto &nonce_epoch = _state.vrf_state().nonce_epoch();
-                    const auto &uc_nonce = _state.vrf_state().uc_nonce();
-                    const auto &uc_leader = _state.vrf_state().uc_leader();
-                    static constexpr size_t batch_size = 250;
-                    static const std::string task_name{validate_leaders_task};
-                    for (size_t start = 0; start < vrf_updates_ptr->size(); start += batch_size) {
-                        auto end = std::min(start + batch_size, vrf_updates_ptr->size());
-                        _cr.sched().submit(task_name, -static_cast<int64_t>(epoch), [this, epoch, blocks, vrf_updates_ptr, pool_dist_ptr, genesis_delegs_ptr, decentralization, active_protocol_ver, nonce_epoch, uc_nonce, uc_leader, start, end] {
-                            size_t next = start;
-                            try {
-                                _validate_epoch_leaders(epoch, vrf_updates_ptr, pool_dist_ptr, genesis_delegs_ptr,
-                                    decentralization, active_protocol_ver, nonce_epoch, uc_nonce, uc_leader, next, end);
-                            } catch (...) {
-                                _validation_failed = true;
-                                _publish_valid(*blocks, start, next);
-                                throw;
-                            }
-                            _publish_valid(*blocks, start, end);
-                        }, chunk_offset_t{ blocks->at(start)->offset });
-                    }
-                }
-            }
-            if (!checked)
+            if (std::ranges::all_of(*blocks, [](const auto *block) { return block->era < 2; })) {
                 _publish_valid(*blocks, 0, blocks->size());
+                return blocks->size();
+            }
+            const auto vrf_updates_ptr = std::make_shared<std::vector<index::vrf::item>>();
+            if (work.chunks.size() > 1)
+                vrf_updates_ptr->reserve(blocks->size());
+            for (const auto *chunk: work.chunks) {
+                std::vector<index::vrf::item> items;
+                {
+                    mutex::scoped_lock lk { _next_task_mutex };
+                    auto node = _pending_vrf.extract(chunk->offset);
+                    if (node.empty()) [[unlikely]]
+                        throw error{"missing VRF updates at offset {}", chunk->offset};
+                    items = std::move(node.mapped());
+                }
+                if (work.chunks.size() == 1)
+                    *vrf_updates_ptr = std::move(items);
+                else
+                    vrf_updates_ptr->insert(vrf_updates_ptr->end(), items.begin(), items.end());
+            }
+            if (vrf_updates_ptr->size() != blocks->size()) [[unlikely]]
+                throw error("missing VRF updates for ledger segment");
+            _record(_state.vrf_process_updates(*vrf_updates_ptr));
+            const auto pool_dist_ptr = std::make_shared<operating_pool_map>(_state.pool_stake_dist());
+            const auto genesis_delegs_ptr = std::make_shared<cardano::shelley_delegate_schedule>(
+                _state.shelley_delegs_schedule());
+            const auto decentralization = _state.params().decentralization;
+            const auto active_protocol_ver = _state.params().protocol_ver;
+            const auto &nonce_epoch = _state.vrf_state().nonce_epoch();
+            const auto &uc_nonce = _state.vrf_state().uc_nonce();
+            const auto &uc_leader = _state.vrf_state().uc_leader();
+            static constexpr size_t batch_size = 250;
+            static const std::string task_name{validate_leaders_task};
+            for (size_t start = 0; start < vrf_updates_ptr->size(); start += batch_size) {
+                auto end = std::min(start + batch_size, vrf_updates_ptr->size());
+                _tasks.submit(blocks->at(start)->offset, task_name, -static_cast<int64_t>(epoch),
+                    [this, epoch, blocks, vrf_updates_ptr, pool_dist_ptr, genesis_delegs_ptr, decentralization,
+                        active_protocol_ver, nonce_epoch, uc_nonce, uc_leader, start, end] {
+                    size_t next = start;
+                    try {
+                        _validate_epoch_leaders(epoch, *blocks, vrf_updates_ptr, pool_dist_ptr, genesis_delegs_ptr,
+                            decentralization, active_protocol_ver, nonce_epoch, uc_nonce, uc_leader, next, end);
+                        if (next == end)
+                            _publish_valid(*blocks, start, end);
+                    } catch (...) {
+                        _tasks.fail(blocks->at(next == end ? start : next)->offset);
+                        throw;
+                    }
+                });
+            }
             return blocks->size();
         }
     };
 
-    incremental::incremental(chunk_registry &cr, const storage::chunk_map &chunks, const bool validate_vrf,
-            const validation_mode mode, const size_t max_undo_bytes)
-        : _impl{ std::make_unique<impl>(cr, chunks, validate_vrf, mode, max_undo_bytes) }
+    incremental::incremental(chunk_registry &cr, const storage::chunk_map *checkpoint_chain)
+        : _impl{ std::make_unique<impl>(cr, checkpoint_chain) }
     {
     }
 
@@ -1165,11 +856,6 @@ namespace turbo::validator {
         _impl->visit_exportable_state(tip, exact, visit);
     }
 
-    index::chunk_updates incremental::make_updates() const
-    {
-        return _impl->make_updates();
-    }
-
     void incremental::submit_updates(const storage::chunk_info &chunk, const buffer data, index::chunk_updates &&updates)
     {
         _impl->submit_updates(chunk, data, std::move(updates));
@@ -1190,11 +876,6 @@ namespace turbo::validator {
         return _impl->snapshots();
     }
 
-    validation_mode incremental::validation(const validation_mode mode)
-    {
-        return _impl->validation(mode);
-    }
-
     void incremental::request_commit()
     {
         _impl->request_commit();
@@ -1205,14 +886,19 @@ namespace turbo::validator {
         _impl->flush();
     }
 
+    void incremental::prepare_checkpoint()
+    {
+        _impl->prepare_checkpoint();
+    }
+
     void incremental::recover()
     {
         _impl->recover();
     }
 
-    std::optional<uint64_t> incremental::prepare_prefix_recovery()
+    uint64_t incremental::validated_undo_offset() const
     {
-        return _impl->prepare_prefix_recovery();
+        return _impl->validated_undo_offset();
     }
 
     void incremental::save_snapshot(const bool force)

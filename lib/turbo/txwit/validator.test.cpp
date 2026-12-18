@@ -7,7 +7,8 @@
 #include <turbo/common/test.hpp>
 #include <turbo/cardano/ledger/state.hpp>
 #include <turbo/cardano/common/block-producer.hpp>
-#include <turbo/index/updates.hpp>
+#include <turbo/cardano/ledger/rules/utxos/transition.hpp>
+#include <turbo/index/timed-update.hpp>
 #include <turbo/storage/test.hpp>
 #include <turbo/sync/mocks.hpp>
 #include "validator.hpp"
@@ -23,6 +24,13 @@ suite txwit_validator_suite = [] {
         const chunk_registry cr { src_dir, chunk_registry_settings_t { .mode=chunk_registry::mode::store } };
         const cardano::optional_point target { cr.find_block_by_slot(7167).point() };
         expect_equal(txwit::validate(cr, {}, target), target);
+
+        "witness selection requires at least one check"_test = [] {
+            expect(txwit::witness_type_from_str("all") == txwit::witness_type::all);
+            expect(txwit::witness_type_from_str("vkey") == txwit::witness_type::vkey);
+            expect(txwit::witness_type_from_str("script") == txwit::witness_type::script);
+            expect(throws([] { txwit::witness_type_from_str("none"); }));
+        };
 
         "Dijkstra witness failure cannot be swallowed by the error callback"_test = [] {
             using namespace cardano;
@@ -113,33 +121,39 @@ suite txwit_validator_suite = [] {
                 .bytes(cardano_kes_signature_data {}).raw_cbor(body.cbor());
             const parsed_block parsed { block.cbor(), cfg };
             const file::tmp_directory dir { "dijkstra-governance" };
-            index::ledger_updates delta;
-            delta.collect(parsed.blk);
-            expect_equal(delta.timed.size(), 6);
-            expect(std::ranges::any_of(delta.timed, [&](const auto &item) {
+            std::vector<index::timed_update::item> timed;
+            ledger::rules::transaction_pots pots;
+            for (const auto *tx: parsed.blk->txs()) {
+                pots.add(true, tx->fee(), tx->donation());
+                index::timed_update::collect_ledger_updates(*tx, dynamic_cast<const conway::tx_base *>(tx),
+                    { tx->block().slot(), tx->index(), 0 }, [&](const auto &loc, auto &&update, bool, bool) {
+                        timed.emplace_back(loc, std::forward<decltype(update)>(update));
+                    }, [](const auto &) {});
+            }
+            expect_equal(timed.size(), 6);
+            expect(std::ranges::any_of(timed, [&](const auto &item) {
                 const auto *proposal = std::get_if<proposal_t>(&item.update);
                 if (!proposal)
                     return false;
                 return std::ranges::equal(proposal->id.tx_id, tx_id)
                     && proposal->procedure.deposit == st.params().gov_action_deposit;
             }));
-            expect(std::ranges::any_of(delta.timed, [](const auto &item) {
+            expect(std::ranges::any_of(timed, [](const auto &item) {
                 const auto *prelude = std::get_if<index::timed_update::conway_tx_prelude>(&item.update);
                 return prelude && prelude->has_proposals;
             }));
-            expect(std::ranges::any_of(delta.timed, [&](const auto &item) {
+            expect(std::ranges::any_of(timed, [&](const auto &item) {
                 const auto *vote = std::get_if<conway::vote_info_t>(&item.update);
                 if (!vote)
                     return false;
                 return vote->action_id == gov_action_id_t { tx_id, 0 } && std::ranges::equal(vote->voter.hash, key);
             }));
-            expect(std::ranges::any_of(delta.timed, [&](const auto &item) {
+            expect(std::ranges::any_of(timed, [&](const auto &item) {
                 const auto *prelude = std::get_if<index::timed_update::conway_tx_prelude>(&item.update);
                 return prelude && prelude->voting_dreps.contains(credential_t { key, false });
             }));
-            expect(fatal(delta.blocks.size() == 1));
-            expect_equal(delta.blocks.front().donations, donation);
-            expect_equal(delta.blocks.front().fees, 2 * fee);
+            expect_equal(pots.donations, donation);
+            expect_equal(pots.fees, 2 * fee);
 
             storage::chunk_fixture_t fixture { dir.path(), cfg };
             fixture.add(0, block.cbor());
@@ -280,11 +294,6 @@ suite txwit_validator_suite = [] {
 
             const file::tmp_directory dir { "same-block-collateral-return" };
             scheduler sched { 4 };
-            index::ledger_updates delta;
-            delta.collect(parsed.blk);
-            expect_equal(delta.utxos.size(), 1);
-            expect(!delta.utxos.contains(returned));
-
             storage::chunk_fixture_t fixture { dir.path(), cfg };
             fixture.add(0, bytes);
             fixture.save();
@@ -306,7 +315,9 @@ suite txwit_validator_suite = [] {
             txwit::processor proc { source, st };
             proc.apply({ &source.chunks().begin()->second }, {}, {}, txwit::witness_type::none);
             expect_equal(st.end_offset(), bytes.size());
-            expect(st.utxos() == delta.utxos);
+            expect_equal(st.utxos().size(), 1);
+            expect(!st.utxos().contains(returned));
+            expect(st.utxos().contains(cardano::tx_out_ref { parsed.blk->txs().back()->hash(), 0 }));
         };
 
         "direct and queued batches reject invalid signatures before ledger application"_test = [] {

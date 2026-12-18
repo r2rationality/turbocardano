@@ -72,7 +72,6 @@ namespace turbo::sync::p2p {
         [[nodiscard]] std::shared_ptr<sync::peer_info> find_peer(
             std::optional<cardano::network::address> addr={},
             const cardano::network::version_config_t &versions={}) const;
-        void cancel_tasks(uint64_t max_valid_offset) override;
         bool sync_attempt(sync::peer_info &peer, cardano::optional_slot max_slot) override;
         // on_update runs on the chain writer after validation commits.
         void follow(std::stop_token, const std::function<void(const cardano::optional_point &)> &on_update,

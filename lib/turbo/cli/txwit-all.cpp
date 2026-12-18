@@ -19,7 +19,7 @@ namespace turbo::cli::txwit_all {
             cmd.args.expect({ "<data-dir>" });
             cmd.opts.try_emplace("from-epoch", "only validate witnesses for blocks with the epoch number >= a given one");
             cmd.opts.try_emplace("to-epoch", "only validate witnesses for blocks with the epoch number <= a given one");
-            cmd.opts.try_emplace("wits", "which witnesses to validate: vkey, native, plutus, all", "all");
+            cmd.opts.try_emplace("wits", "which witnesses to check (vkey, script, all)", "all");
         }
 
         void run(const arguments &args, const options &opts) const override {

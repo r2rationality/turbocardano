@@ -4,6 +4,8 @@
  * License: https://github.com/r2rationality/turbocardano/blob/main/LICENSE */
 
 #include <turbo/cardano.hpp>
+#include <turbo/cardano/ledger/shelley.hpp>
+#include <turbo/index/updates.hpp>
 #include <turbo/sync/mocks.hpp>
 
 namespace turbo::sync {
@@ -75,9 +77,23 @@ namespace turbo::sync {
         std::seed_seq seed { 0, 1, 2, 3, 4, 5 };
         std::default_random_engine rnd { seed };
         std::uniform_int_distribution<uint64_t> dist { 0, 40 };
-        while (height < mock_cfg.height) {
+        auto cfg_view = chain.cardano_cfg;
+        cfg_view.set_shelley_start_epoch(0);
+        ledger::shelley::vrf_state vrf { cfg_view };
+        size_t epoch_begin = 0;
+        const auto count = mock_cfg.slots.empty() ? mock_cfg.height : mock_cfg.slots.size();
+        while (height < count) {
+            if (!mock_cfg.slots.empty())
+                slot = mock_cfg.slots[height];
+            if (height && slot / cfg_view.shelley_epoch_length != chain.tip->slot / cfg_view.shelley_epoch_length) {
+                index::chunk_updates updates;
+                for (; epoch_begin < height; ++epoch_begin)
+                    updates.collect(chain.blocks[epoch_begin]->blk);
+                vrf.process_updates(updates.leaders);
+                vrf.finish_epoch({});
+            }
             auto &bp = slot % 2 == 0 ? bp1 : bp2;
-            bp.vrf_nonce = chain.cardano_cfg.shelley_genesis_hash;
+            bp.vrf_nonce = vrf.nonce_epoch();
             bp.height = height;
             bp.slot = slot;
             bp.prev_hash = prev_hash;

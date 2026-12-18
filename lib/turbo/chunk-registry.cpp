@@ -20,10 +20,6 @@ namespace turbo {
     namespace {
         using compression_level_list_t = std::vector<int32_t>;
 
-        struct candidate_chain_rejected_t: error {
-            using error::error;
-        };
-
         // Chunk metadata supplies this relative path from its data hash, so no
         // containment or filesystem canonicalization is needed here.
         std::string trusted_chunk_path(const std::filesystem::path &db_dir, const storage::chunk_info &chunk)
@@ -43,12 +39,12 @@ namespace turbo {
         static_assert(!valid_slot_successor(1, 0, 1, 2));
 
         void require_block_successor(const cardano::point2 &previous, const uint64_t previous_era,
-            const cardano::block_hash &previous_hash, const uint64_t slot, const uint64_t era, const bool check_hash=true)
+            const cardano::block_hash &previous_hash, const uint64_t slot, const uint64_t era)
         {
             if (!valid_slot_successor(previous.slot, previous_era, slot, era)) [[unlikely]] {
                 throw error{"block slot {} is not after predecessor slot {}", slot, previous.slot};
             }
-            if (check_hash && previous_hash != previous.hash) [[unlikely]] {
+            if (previous_hash != previous.hash) [[unlikely]] {
                 throw error{"block at slot {} has predecessor hash {} instead of {}", slot, previous_hash, previous.hash};
             }
         }
@@ -159,13 +155,20 @@ namespace turbo {
             return candidates;
         }
 
+        uint64_t replay_epoch(cardano::config &cfg, const storage::chunk_info &chunk, const uint64_t first_era)
+        {
+            if (first_era >= 2 && !cfg.shelley_start_known())
+                cfg.set_shelley_start_epoch(chunk.offset ? chunk.first_slot / cfg.byron_epoch_length : 0);
+            return cardano::slot { chunk.last_block.slot, cfg }.epoch();
+        }
+
         struct orphan_chain_t {
             storage::chunk_list chunks;
             optional_progress_point target;
         };
 
         orphan_chain_t select_orphans(const std::vector<std::optional<orphan_chunk_t>> &candidates,
-            const cardano::optional_point &start, uint64_t era, const cardano::block_hash &genesis)
+            const cardano::optional_point &start, uint64_t era, cardano::config cfg, const std::optional<uint64_t> max_epoch)
         {
             std::map<cardano::block_hash, std::vector<const orphan_chunk_t *>> successors;
             size_t available = 0;
@@ -181,7 +184,7 @@ namespace turbo {
                         < std::tie(b->source.first_slot, b->source.data_hash);
                 });
             }
-            cardano::point2 previous = start ? static_cast<cardano::point2>(*start) : cardano::point2 { 0, genesis };
+            cardano::point2 previous = start ? static_cast<cardano::point2>(*start) : cardano::point2 { 0, cfg.byron_genesis_hash };
             uint64_t offset = start ? start->end_offset : 0;
             orphan_chain_t chain;
             for (;;) {
@@ -207,6 +210,8 @@ namespace turbo {
                 }
                 auto source = selected->source.without_blocks();
                 source.offset = offset;
+                if (max_epoch && replay_epoch(cfg, source, selected->first_era) > *max_epoch)
+                    return chain;
                 previous = source.last_block;
                 offset = source.end_offset();
                 era = selected->last_era;
@@ -221,7 +226,7 @@ namespace turbo {
             return chain;
         }
 
-        void load_chunk_registry_state(storage::chunk_map &chunks, const std::string &path)
+        uint64_t load_chunk_registry_state(storage::chunk_map &chunks, const std::string &path)
         {
             const auto state_data = file::read(path);
             ::zpp::bits::in in { static_cast<buffer>(state_data) };
@@ -240,25 +245,17 @@ namespace turbo {
                     chunk.compression_level = *level_it++;
                 }
             }
+            uint64_t version = 0;
+            if (in.position() < state_data.size())
+                in(version).or_throw();
+            if (in.position() != state_data.size() || version > validator::metadata_version) [[unlikely]]
+                throw error("unsupported chunk registry metadata");
             chunks = std::move(loaded_chunks);
+            return version;
         }
 
-        std::filesystem::path revalidation_source_path(const std::filesystem::path &data_dir)
-        {
-            return data_dir / "compressed/revalidate-source.bin";
-        }
-
-        void restore_revalidation_source(const std::filesystem::path &data_dir)
-        {
-            const auto source = revalidation_source_path(data_dir);
-            if (!std::filesystem::exists(source))
-                return;
-            const auto state = data_dir / "compressed/state.bin";
-            const auto temporary = state.string() + ".restore";
-            std::filesystem::copy_file(source, temporary, std::filesystem::copy_options::overwrite_existing);
-            std::filesystem::rename(temporary, state);
-            logger::info("restored stored-chain metadata for interrupted revalidation");
-        }
+        constexpr auto replay_source = "compressed/revalidate-source.bin";
+        constexpr auto replay_failed = "compressed/revalidate-failed";
 
         void save_chunk_registry_state(const std::string &path, const storage::chunk_map &chunks)
         {
@@ -269,7 +266,7 @@ namespace turbo {
             }
             uint8_vector state_data {};
             ::zpp::bits::out out { state_data };
-            out(chunks, compression_levels).or_throw();
+            out(chunks, compression_levels, validator::metadata_version).or_throw();
             file::write(path, state_data);
         }
 
@@ -290,15 +287,11 @@ namespace turbo {
         timer t { "chunk-registry construct" };
         if ((settings.recover_orphans || settings.recover_to) && _mode != mode::validate)
             throw error("orphan recovery requires a validating registry: '{}'", _data_dir);
+        if (settings.revalidate && (_mode != mode::validate || settings.recover_orphans || settings.recover_to))
+            throw error("revalidation requires a validating registry without salvage options");
         if (_mode == mode::validate)
             _writer_lock = std::make_unique<storage::registry_writer_lock>(_data_dir);
         storage::commit_journal::recover(_data_dir, _mode == mode::validate);
-        if (settings.mode != mode::validate && std::filesystem::exists(revalidation_source_path(_data_dir))) [[unlikely]] {
-            throw error("interrupted revalidation requires opening the registry in validation mode first");
-        }
-        if (settings.mode == mode::validate) {
-            restore_revalidation_source(_data_dir);
-        }
         chunk_map chunks;
         const bool state_exists = std::filesystem::exists(_state_path);
         _state_needs_save = !state_exists;
@@ -307,8 +300,10 @@ namespace turbo {
         }
         // Independent I/O: merge the inventory with metadata only after both finish.
         auto inventory = std::async(std::launch::async, [this] { return _scan_storage(); });
-        if (state_exists) {
-            load_chunk_registry_state(chunks, _state_path);
+        if (state_exists && load_chunk_registry_state(chunks, _state_path) != validator::metadata_version) {
+            if (_mode == mode::store) [[unlikely]]
+                throw error("outdated registry metadata: revalidate the stored chain first");
+            _state_needs_save = true;
         }
         auto scan = inventory.get();
         file_remover::remove_point_map marked;
@@ -334,27 +329,10 @@ namespace turbo {
             }
         }
         if (_mode == mode::validate) {
-            _validator = std::make_unique<validator::incremental>(*this, chunks, settings.validate_vrf,
-                settings.validation, settings.max_undo_bytes);
+            _validator = std::make_unique<validator::incremental>(*this, settings.revalidate ? nullptr : &chunks);
         } else {
             _inspect_derived_state(chunks, marked);
         }
-
-        std::vector<std::string> recovery_inputs;
-        std::vector<std::shared_ptr<void>> revalidation_pins;
-        if (std::filesystem::exists(revalidation_source_path(_data_dir))) {
-            for (const auto &[offset, chunk]: chunks) {
-                recovery_inputs.emplace_back(trusted_chunk_path(_db_dir, chunk));
-                revalidation_pins.emplace_back(_file_remover.pin(recovery_inputs.back()));
-            }
-        }
-        scope_exit preserve_revalidation_source { [&] {
-            if (std::filesystem::exists(revalidation_source_path(_data_dir))) {
-                for (const auto &path: recovery_inputs) {
-                    _file_remover.unmark(path);
-                }
-            }
-        }};
 
         for (auto &&[last_byte_offset, chunk]: chunks) {
             _add(std::move(chunk), false);
@@ -365,8 +343,7 @@ namespace turbo {
             throw error("inconsistent registry metadata: open the registry in validation mode first");
         }
         if (_mode == mode::validate) {
-            _maintenance(std::move(scan), settings.recover_orphans || !state_exists, settings.recover_to);
-            revalidation_pins.clear();
+            _maintenance(std::move(scan), settings.recover_orphans || !state_exists, settings.recover_to, settings.revalidate);
             _file_remover.remove();
         }
         _opening = false;
@@ -419,16 +396,6 @@ namespace turbo {
         }
     }
 
-    validator::validation_mode chunk_registry::validation(const validator::validation_mode mode)
-    {
-        if (!_validator) {
-            if (mode != validator::validation_mode::none)
-                throw error("witness validation requires a validating registry");
-            return mode;
-        }
-        return _validator->validation(mode);
-    }
-
     void chunk_registry::_recover_registered()
     {
         if (_chunks.empty()) {
@@ -453,7 +420,7 @@ namespace turbo {
             }
         }
         logger::info("replaying stored blocks from {} to {}", start, stored_tip);
-        _replay(tail, start, stored_tip, validator::snapshot_policy::catchup_interval);
+        _replay(tail, start, stored_tip);
     }
 
     void chunk_registry::revalidate(cardano::optional_point target,
@@ -470,35 +437,46 @@ namespace turbo {
             target = it->second.blocks.back().point();
         }
         chunk_list chunks;
-        const auto source = revalidation_source_path(_data_dir);
-        if (!std::filesystem::exists(source)) {
-            const auto temporary = source.string() + ".tmp";
-            std::filesystem::copy_file(_state_path, temporary, std::filesystem::copy_options::overwrite_existing);
-            std::filesystem::rename(temporary, source);
-        }
-        std::vector<std::shared_ptr<void>> input_pins;
-        std::vector<std::string> input_paths;
         for (const auto &[offset, chunk]: _chunks) {
-            input_paths.emplace_back(full_path(chunk.rel_path()));
-            input_pins.emplace_back(_file_remover.pin(input_paths.back()));
-            if (target && chunk.end_offset() <= target->end_offset) {
+            if (!target || chunk.end_offset() > target->end_offset)
+                break;
+            chunks.emplace_back(chunk.without_blocks());
+        }
+        _replay(chunks, {}, target, replay_mode::revalidation, snapshot_interval);
+    }
+
+    void chunk_registry::revalidate_epochs(const std::optional<uint64_t> max_epoch)
+    {
+        if (_transaction || _journal || !_validator) [[unlikely]]
+            throw error("revalidation requires an idle validating registry");
+        chunk_list chunks;
+        cardano::optional_point target;
+        const bool retained = std::filesystem::exists(_data_dir / replay_source);
+        {
+            cardano::optional_point stored_tip;
+            if (retained && !_chunks.empty())
+                stored_tip = _chunks.rbegin()->second.blocks.back().point();
+            const auto input = retained ? _load_replay_input(stored_tip) : chunk_map{};
+            const auto &source = retained ? input : _chunks;
+            if (source.empty())
+                throw error("the registry has no blocks to revalidate");
+            auto cfg = _cardano_cfg;
+            for (const auto &[offset, chunk]: source) {
+                if (max_epoch && replay_epoch(cfg, chunk, chunk.blocks.at(0).era) > *max_epoch)
+                    break;
                 chunks.emplace_back(chunk.without_blocks());
+                target = chunk.blocks.back().point();
             }
         }
-        scope_exit preserve_input { [&] {
-            if (std::filesystem::exists(source)) {
-                for (const auto &path: input_paths) {
-                    _file_remover.unmark(path);
-                }
-            }
-        }};
-        _replay(chunks, {}, target, snapshot_interval, replay_mode::revalidation);
+        _replay(chunks, {}, target, replay_mode::revalidation);
+        if (retained && max_epoch && !_opening)
+            maintenance();
     }
 
     chunk_registry::maintenance_scan_t chunk_registry::_scan_storage() const
     {
         maintenance_scan_t scan;
-        for (const auto *name: { "compressed/state.bin", "compressed/state-pre.bin", "compressed/revalidate-source.bin" }) {
+        for (const auto *name: { "compressed/state.bin", "compressed/state-pre.bin", replay_source }) {
             for (const auto *suffix: { ".tmp", ".restore" }) {
                 const auto path = (_data_dir / name).string() + suffix;
                 if (std::filesystem::exists(path)) {
@@ -532,7 +510,7 @@ namespace turbo {
     void chunk_registry::_require_clean_storage(const maintenance_scan_t &scan, const chunk_map &chunks) const
     {
         if (!std::filesystem::is_regular_file(_state_path) || std::filesystem::exists(_db_dir / "state-pre.bin")
-                || std::filesystem::exists(revalidation_source_path(_data_dir))) [[unlikely]] {
+                || std::filesystem::exists(_data_dir / replay_source)) [[unlikely]] {
             throw error("unfinished registry state: open the registry in validation mode first");
         }
         // Reconciliation below verifies each registered path; matching counts
@@ -616,8 +594,8 @@ namespace turbo {
         if (state.as_array().size() > 1) [[unlikely]] {
             throw error("ledger snapshot cleanup required: open the registry in validation mode first");
         }
-        for (const auto &value: state.as_array()) {
-            const auto snap = validator::snapshot::from_json(value);
+        if (!state.as_array().empty()) {
+            const auto snap = validator::snapshot::from_json(state.as_array().front());
             const auto file = dir / snapshot_relative_path(snap.end_offset).filename();
             if (!snap.matches(chunks) || !std::filesystem::is_regular_file(file)
                     || marked.contains(file.string()) || !known.emplace(file).second) [[unlikely]] {
@@ -632,7 +610,7 @@ namespace turbo {
     }
 
     void chunk_registry::_recover_orphans(const std::vector<std::string> &paths, const maintenance_scan_t &scan,
-        const std::optional<cardano::block_hash> &recover_to)
+        const std::optional<cardano::block_hash> &recover_to, const std::optional<revalidation_t> &revalidate)
     {
         if (paths.empty()) {
             return;
@@ -642,7 +620,7 @@ namespace turbo {
         const auto start_era = start ? find_block_by_offset(start->end_offset - 1).era : 0;
         const auto chain = [&] {
             const auto candidates = discover_orphans(paths, scan.chunks, _db_dir, _cardano_cfg, _sched);
-            return select_orphans(candidates, start, start_era, _cardano_cfg.byron_genesis_hash);
+            return select_orphans(candidates, start, start_era, _cardano_cfg, revalidate ? revalidate->max_epoch : std::nullopt);
         }();
         if (recover_to && (chain.chunks.size() != paths.size() || chain.chunks.back().last_block.hash != *recover_to)) [[unlikely]]
             throw error{"unregistered chunks do not form a single chain to {}, preserving the files", *recover_to};
@@ -651,19 +629,19 @@ namespace turbo {
         }
         logger::info("recovering {} downloaded chunks from offset {} to {}", chain.chunks.size(),
             start ? start->end_offset : 0, chain.chunks.back().end_offset());
-        const auto previous_mode = validation(validator::validation_mode::full);
-        scope_exit restore_mode { [&] {
-            if (!tx())
-                validation(previous_mode);
-        }};
-        _replay(chain.chunks, start, chain.target, validator::snapshot_policy::catchup_interval,
-            recover_to ? replay_mode::targeted : replay_mode::orphans);
+        _replay(chain.chunks, start, chain.target, recover_to || revalidate ? replay_mode::targeted : replay_mode::orphans);
     }
 
     void chunk_registry::_replay(const chunk_list &chunks, const cardano::optional_point &start,
-        optional_progress_point target, const std::chrono::steady_clock::duration snapshot_interval,
-        const replay_mode mode)
+        optional_progress_point target, const replay_mode mode,
+        const std::chrono::steady_clock::duration snapshot_interval)
     {
+        if (mode == replay_mode::revalidation && !std::filesystem::exists(_data_dir / replay_source)) {
+            const auto source = _data_dir / replay_source;
+            const auto temporary = source.string() + ".tmp";
+            std::filesystem::copy_file(_state_path, temporary, std::filesystem::copy_options::overwrite_existing);
+            std::filesystem::rename(temporary, source);
+        }
         // Transactions can truncate or supersede these files before later
         // batches consume them. Keep the originals available across commits.
         std::vector<std::string> paths;
@@ -676,12 +654,11 @@ namespace turbo {
         };
         for (const auto &chunk: chunks)
             pin(chunk);
-        if (mode == replay_mode::registered && start) {
-            for (const auto &[offset, chunk]: _chunks) {
-                if (chunk.end_offset() > start->end_offset)
-                    break;
-                pin(chunk);
-            }
+        const auto start_offset = start ? start->end_offset : 0;
+        const bool registered = mode == replay_mode::registered || mode == replay_mode::revalidation;
+        if (registered) {
+            for (auto it = _chunks.lower_bound(target ? target->end_offset : 0); it != _chunks.end(); ++it)
+                pin(it->second);
         }
         bool complete = false;
         scope_exit preserve_input { [&] {
@@ -691,114 +668,98 @@ namespace turbo {
                 }
             }
         }};
-        const auto start_offset = start ? start->end_offset : 0;
         auto last_snapshot = std::chrono::steady_clock::now();
-        if (target) {
+        if (target)
             target->final_snapshot = true;
-        }
+        bool retire_source = mode == replay_mode::revalidation;
+        const auto policy = registered ? transaction_policy::replay : transaction_policy::atomic;
         size_t next = 0;
-        bool external_check_failed = false;
-        const auto previous_check = std::exchange(_before_commit, {});
-        scope_exit restore_check { [&] { _before_commit = previous_check; } };
-        _before_commit = [&] {
-            const auto actual = tip();
-            const bool reached = next
-                ? actual && static_cast<cardano::point2>(*actual) == chunks.at(next - 1).last_block
-                : actual == start;
-            if (!reached) [[unlikely]] {
-                throw error("revalidation did not reach the submitted prefix");
-            }
-            if (previous_check) {
-                try {
-                    previous_check();
-                } catch (...) {
-                    external_check_failed = true;
-                    throw;
-                }
-            }
-        };
         do {
             const auto committed_tip = next ? tip() : start;
-            const auto failure = _accept_progress(committed_tip, target, false, [&] {
-                // Failed startup discards this ledger. Avoid a second genesis replay during unwinding.
+            bool staging = false;
+            const auto result = _accept_progress(committed_tip, target, policy, [&] {
                 if (_opening && mode != replay_mode::orphans)
                     _transaction->restore_ledger = false;
-                storage::replay_batch_t batch { _sched };
-                while (next < chunks.size()) {
-                    const auto batch_config = _cardano_cfg;
-                    const auto epoch = cardano::slot{ chunks.at(next).first_slot, batch_config }.epoch();
-                    // A Byron epoch typically has one chunk. Parse several before publishing them in ledger order.
-                    const auto byron = batch_config.shelley_start_known() && epoch < batch_config.shelley_start_epoch()
-                        && snapshot_interval > std::chrono::steady_clock::duration::zero();
-                    const auto end_epoch = byron ? std::min(epoch + _sched.num_workers(), batch_config.shelley_start_epoch()) : epoch + 1;
-                    _transaction->defer_epoch_updates = byron;
-                    for (; next < chunks.size() && cardano::slot{ chunks.at(next).first_slot, batch_config }.epoch() < end_epoch; ++next) {
-                        const auto &chunk = chunks.at(next);
-                        const auto &path = paths.at(next);
-                        const auto replay_offset = next ? chunks.at(next - 1).end_offset() : start_offset;
-                        // A partial chunk is recompressed after trimming its prefix.
-                        // Budget for the larger of the input and output allocations.
-                        const auto compressed_bytes = chunk.offset < replay_offset
-                            ? std::max<uint64_t>(chunk.compressed_size, ZSTD_compressBound(chunk.data_size))
-                            : chunk.compressed_size;
-                        batch.admit(chunk.data_size, compressed_bytes);
-                        _sched.submit("parse", 100, [this, &chunk, path, replay_offset] {
-                            if (chunk.offset < replay_offset) {
-                                const auto bytes = zstd::read(path);
-                                const auto skip = replay_offset - chunk.offset;
-                                if (skip >= bytes.size()) [[unlikely]] {
-                                    throw error("invalid replay suffix");
-                                }
-                                const auto suffix = static_cast<buffer>(bytes).subbuf(skip);
-                                const auto compressed = zstd::compress(suffix, default_compression_level);
-                                add_buffer_trusted(replay_offset, suffix, compressed, default_compression_level);
-                            } else {
-                                add_file(chunk.offset, path, chunk.compression_level);
-                            }
-                        });
-                    }
-                    batch.drain();
-                    // Parsing may discover Shelley and extend the epoch beyond this batch.
-                    if (next < chunks.size() && make_slot(chunks.at(next).first_slot).epoch()
-                            == make_slot(chunks.at(next - 1).first_slot).epoch()) {
-                        continue;
-                    }
-                    _my_prepare_tx();
-                    _validator->flush();
-                    if (std::chrono::steady_clock::now() - last_snapshot >= snapshot_interval && next < chunks.size()) {
-                        _validator->request_commit();
-                    }
-                    if (commit_requested()) {
+                storage::replay_batch_t batch{ _sched };
+                while (next < chunks.size() && !_validation_tasks.failed()) {
+                    const auto &chunk = chunks[next];
+                    const auto offset = next ? chunks[next - 1].end_offset() : start_offset;
+                    const auto capacity = chunk.offset < offset
+                        ? std::max<uint64_t>(chunk.compressed_size, ZSTD_compressBound(chunk.data_size))
+                        : chunk.compressed_size;
+                    batch.admit(chunk.data_size, capacity);
+                    submit_parse(offset, 100, [this, &chunk, path=paths[next], offset] {
+                        if (chunk.offset < offset) {
+                            const auto bytes = zstd::read(path);
+                            const auto skip = offset - chunk.offset;
+                            if (skip >= bytes.size()) [[unlikely]]
+                                throw error("invalid replay suffix");
+                            const auto suffix = static_cast<buffer>(bytes).subbuf(skip);
+                            add_buffer_trusted(offset, suffix, zstd::compress(suffix, default_compression_level), default_compression_level);
+                        } else {
+                            add_file(chunk.offset, path, chunk.compression_level);
+                        }
+                    });
+                    ++next;
+                    if (next == chunks.size())
                         break;
+                    if (!registered)
+                        continue;
+                    const bool due = snapshot_interval != std::chrono::steady_clock::duration::max()
+                        && std::chrono::steady_clock::now() - last_snapshot >= snapshot_interval;
+                    if (!due && !commit_requested())
+                        continue;
+                    // The first Shelley block can change the epoch of the next fragment.
+                    if (!_cardano_cfg.shelley_start_known())
+                        batch.drain();
+                    if (make_slot(chunks[next].first_slot).epoch() == make_slot(chunk.first_slot).epoch())
+                        continue;
+                    if (due)
+                        _validator->request_commit();
+                    break;
+                }
+                batch.drain();
+            }, [&](const std::exception_ptr &failure) {
+                if (failure)
+                    return;
+                const auto actual = tip();
+                if (next ? !actual || static_cast<cardano::point2>(*actual) != chunks[next - 1].last_block : actual != start)
+                    throw error("revalidation did not reach the submitted boundary");
+                staging = true;
+            }, [&](const bool recovering) {
+                if (!registered)
+                    return;
+                if (recovering || next < chunks.size()) {
+                    if (!std::filesystem::exists(_data_dir / replay_source)) {
+                        std::filesystem::copy_file(_state_path, _journal->stage(replay_source));
+                        _journal->add(replay_source);
+                        retire_source = true;
                     }
+                    if (recovering) {
+                        file::write(_journal->stage(replay_failed).string(), std::string_view{ "failed" });
+                        _journal->add(replay_failed);
+                    }
+                } else if (retire_source) {
+                    _journal->remove(replay_source);
+                    if (std::filesystem::exists(_data_dir / replay_failed))
+                        _journal->remove(replay_failed);
                 }
-                // A prefix commit replaces state.bin while later chunks are still unread.
-                if (mode == replay_mode::registered && next < chunks.size()
-                        && !std::filesystem::exists(revalidation_source_path(_data_dir))) {
-                    constexpr auto source = "compressed/revalidate-source.bin";
-                    std::filesystem::copy_file(_state_path, _journal->stage(source));
-                    _journal->add(source);
-                }
-                // Retire the recovery source in the same commit as the final
-                // replayed state, including a deliberate truncation to genesis.
-                if (mode == replay_mode::revalidation && next == chunks.size())
-                    _journal->remove("compressed/revalidate-source.bin");
             });
-            if (failure) [[unlikely]] {
-                // Only orphan replay is best-effort. Registered-chain recovery,
-                // explicit commit hooks, and failed rollback must still propagate.
-                if (mode != replay_mode::orphans || external_check_failed || tx()
-                        || tip() != committed_tip || num_bytes() != (committed_tip ? committed_tip->end_offset : 0)
-                        || valid_end_offset() != max_end_offset()) [[unlikely]] {
-                    std::rethrow_exception(failure);
-                }
+            if (result.failure) [[unlikely]] {
+                if (registered && !result.committed)
+                    save_snapshot_on_failure();
+                if (mode != replay_mode::orphans || staging || tx() || tip() != committed_tip
+                        || num_bytes() != (committed_tip ? committed_tip->end_offset : 0)
+                        || valid_end_offset() != max_end_offset())
+                    std::rethrow_exception(result.failure);
                 logger::warn("discarding unregistered candidate after replay failure; restored tip: {}", committed_tip);
                 return;
             }
-            save_state(next == chunks.size());
             last_snapshot = std::chrono::steady_clock::now();
         } while (next < chunks.size());
         complete = true;
+        if (target)
+            save_state(false);
     }
 
     struct chunk_registry::repack_plan_t {
@@ -850,6 +811,15 @@ namespace turbo {
         return repacked;
     }
 
+    void chunk_registry::save_snapshot_on_failure()
+    {
+        logger::run_log_errors([&] {
+            if (_transaction || _journal || !_validator || !num_bytes() || valid_end_offset() != max_end_offset())
+                return;
+            _validator->save_snapshot();
+        });
+    }
+
     void chunk_registry::maintenance(const bool recover_orphans)
     {
         if (_transaction || _journal) [[unlikely]] {
@@ -869,8 +839,52 @@ namespace turbo {
         _file_remover.remove();
     }
 
-    void chunk_registry::_maintenance(maintenance_scan_t scan, const bool recover_orphans,
-        const std::optional<cardano::block_hash> &recover_to)
+    chunk_registry::chunk_map chunk_registry::_load_replay_input(const cardano::optional_point &start) const
+    {
+        chunk_map input;
+        load_chunk_registry_state(input, (_data_dir / replay_source).string());
+        if (start && !storage::matches_block_boundary(input, start->end_offset, *start))
+            throw error("retained replay input does not extend the committed chain");
+        return input;
+    }
+
+    void chunk_registry::_resume_replay(maintenance_scan_t &scan, const bool retry)
+    {
+        const auto source = _data_dir / replay_source;
+        if (!std::filesystem::exists(source))
+            return;
+        const bool hold = !retry && std::filesystem::exists(_data_dir / replay_failed);
+        const auto start = tip();
+        chunk_list tail;
+        std::vector<std::pair<uint64_t, std::string>> superseded;
+        cardano::optional_point target;
+        {
+            const auto input = _load_replay_input(hold ? cardano::optional_point{} : start);
+            for (const auto &[last, chunk]: input) {
+                auto path = trusted_chunk_path(_db_dir, chunk);
+                if (hold || last >= num_bytes())
+                    _file_remover.unmark(path);
+                if (scan.chunks.erase(path) && !hold && chunk.offset < num_bytes())
+                    superseded.emplace_back(last, std::move(path));
+                if (!hold && last >= num_bytes())
+                    tail.emplace_back(chunk.without_blocks());
+            }
+            if (hold)
+                return;
+            if (!input.empty())
+                target = input.rbegin()->second.blocks.back().point();
+        }
+        // Only a validated transaction may extend state.bin with the retained suffix.
+        _replay(tail, start, target, replay_mode::revalidation);
+        for (const auto &[last, path]: superseded) {
+            const auto it = _chunks.find(last);
+            if (it == _chunks.end() || trusted_chunk_path(_db_dir, it->second) != path)
+                _file_remover.mark(path, std::chrono::seconds{ 0 });
+        }
+    }
+
+    void chunk_registry::_maintenance(maintenance_scan_t scan, bool recover_orphans,
+        const std::optional<cardano::block_hash> &recover_to, const std::optional<revalidation_t> &revalidate)
     {
         _file_remover.unmark(_state_path);
         for (const auto &path: scan.temporary) {
@@ -880,6 +894,20 @@ namespace turbo {
             const auto path = trusted_chunk_path(_db_dir, chunk);
             _file_remover.unmark(path);
             scan.chunks.erase(path);
+        }
+        const auto *observer = revalidate ? revalidate->observer : nullptr;
+        if (observer)
+            register_processor(*observer);
+        scope_exit detach { [&] {
+            if (observer)
+                remove_processor(*observer);
+        } };
+        if (!revalidate) {
+            _recover_registered();
+            _resume_replay(scan, recover_orphans);
+        } else if (!recover_orphans || std::filesystem::exists(_data_dir / replay_source)) {
+            revalidate_epochs(revalidate->max_epoch);
+            recover_orphans = false;
         }
         std::vector<std::string> candidates;
         std::vector<std::shared_ptr<void>> pins;
@@ -891,9 +919,10 @@ namespace turbo {
                 candidates.emplace_back(path);
                 pins.emplace_back(_file_remover.pin(path));
             }
+            _recover_orphans(candidates, scan, recover_to, revalidate);
+            if (revalidate && _chunks.empty())
+                throw error("the registry has no blocks to revalidate");
         }
-        _recover_registered();
-        _recover_orphans(candidates, scan, recover_to);
         if (recover_to && (!tip() || tip()->hash != *recover_to)) [[unlikely]]
             throw error{"recovery did not reach {}, preserving the remaining chunks", *recover_to};
         if (valid_end_offset() != max_end_offset()) [[unlikely]] {
@@ -901,26 +930,22 @@ namespace turbo {
         }
         // Publish the reconciled registry before deleting recovery inputs or obsolete files.
         // Startup repairs use the same publication protocol as normal transactions.
-        std::vector<std::string> obsolete_state;
-        for (const auto *relative: { "compressed/revalidate-source.bin", "compressed/state-pre.bin" })
-            if (std::filesystem::exists(_data_dir / relative))
-                obsolete_state.emplace_back(relative);
-        if (_state_needs_save || !obsolete_state.empty()) {
+        const bool obsolete = std::filesystem::exists(_db_dir / "state-pre.bin");
+        if (_state_needs_save || obsolete) {
             auto journal = std::make_unique<storage::commit_journal>(_data_dir);
-            for (const auto &relative: obsolete_state)
-                journal->remove(relative);
+            if (obsolete)
+                journal->remove("compressed/state-pre.bin");
             _commit_state(std::move(journal));
         }
         pins.clear();
-        // Reconcile the original inventory with the final registry. Files made
-        // obsolete during replay/repacking are already tracked by the remover.
+        if (scan.chunks.empty())
+            return;
         for (const auto &[offset, chunk]: _chunks) {
             scan.chunks.erase(trusted_chunk_path(_db_dir, chunk));
         }
         for (const auto &[path, size]: scan.chunks) {
             _file_remover.mark(path, std::chrono::seconds { 0 });
         }
-        // The caller releases its recovery pins before collecting these files.
     }
 
     chunk_registry::repack_stats_t chunk_registry::repack(const repack_mode_t mode, const size_t fragment_threshold)
@@ -1112,22 +1137,6 @@ namespace turbo {
         return plan.stats;
     }
 
-    void chunk_registry::validation_failure_handler(const std::function<void(uint64_t)> &handler)
-    {
-        static const std::vector<std::string> task_names{
-            std::string{validator::validate_leaders_task},
-            std::string{validator::validate_task}
-        };
-        const auto internal_handler = [handler](const scheduled_task_error &err) {
-            const chunk_offset_t *offset_ptr = err.task().param ? std::any_cast<chunk_offset_t>(&*err.task().param) : nullptr;
-            const auto offset = offset_ptr ? *offset_ptr : 0U;
-            logger::debug("chunk_registry::validation_failure_handler at offset {}: {}", offset, err.what());
-            handler(offset);
-        };
-        for (const auto &task: task_names)
-            _sched.on_error(task, internal_handler, true);
-    }
-
     const validator::incremental &chunk_registry::validator() const
     {
         if (_validator) [[likely]]
@@ -1236,7 +1245,9 @@ namespace turbo {
     bool chunk_registry::has_epoch(const uint64_t epoch) const
     {
         mutex::unique_lock lk { _update_mutex };
-        return _has_epoch(epoch, lk);
+        const auto it = std::lower_bound(_chunks.begin(), _chunks.end(), epoch,
+            [this](const auto &el, const auto e) { return make_slot(el.second.first_slot).epoch() < e; });
+        return it != _chunks.end() && make_slot(it->second.first_slot).epoch() == epoch;
     }
 
     cardano::slot chunk_registry::make_slot(uint64_t slot_) const
@@ -1550,7 +1561,7 @@ namespace turbo {
         const buffer uncompressed, const uint64_t compressed_size, const int32_t compression_level,
         std::optional<cardano::block_hash> data_hash)
     {
-        // TODO: add a fast path for data beyond earliest known invalid offset
+        _validation_tasks.check(offset);
         if (!_transaction) [[unlikely]] {
             throw error("add can be executed only inside of a transaction!");
         }
@@ -1577,20 +1588,39 @@ namespace turbo {
         return parsed_progress;
     }
 
-    [[nodiscard]] std::exception_ptr chunk_registry::accept_progress(const cardano::optional_point &start, const progress_point &target, const std::function<void()> &action)
+    [[nodiscard]] std::exception_ptr chunk_registry::accept_progress(const cardano::optional_point &start, const progress_point &target,
+        const std::function<void()> &action)
     {
-        return _accept_progress(start, target, true, action);
+        auto result = accept_sync(start, target, action);
+        if (!result.committed && !result.failure)
+            result.failure = std::make_exception_ptr(error{"import made no progress"});
+        if (result.failure) [[unlikely]]
+            save_snapshot_on_failure();
+        return result.failure;
+    }
+
+    chunk_registry::transaction_result chunk_registry::accept_sync(const cardano::optional_point &start, const progress_point &target,
+        const std::function<void()> &action, const selection_check &check)
+    {
+        auto result = _accept_progress(start, target, transaction_policy::progress, action, check);
+        if (result.committed) {
+            if (const auto err = logger::run_log_errors([&] { _file_remover.remove(); }); err && !result.failure)
+                result.failure = err;
+        }
+        return result;
     }
 
     void chunk_registry::accept_anything_or_throw(const cardano::optional_point &start, const progress_point &target, const std::function<void()> &action)
     {
-        if (const auto ex_ptr = _accept_progress(start, target, false, action); ex_ptr)
+        if (const auto ex_ptr = _accept_progress(start, target, transaction_policy::atomic, action).failure)
             std::rethrow_exception(ex_ptr);
+        if (target.final_snapshot)
+            save_state(false);
     }
 
     void chunk_registry::truncate(const cardano::optional_point &new_tip)
     {
-        if (const auto ex_ptr = _accept_progress(new_tip, new_tip, false, []{}); ex_ptr)
+        if (const auto ex_ptr = _accept_progress(new_tip, new_tip, transaction_policy::atomic, []{}).failure)
             std::rethrow_exception(ex_ptr);
     }
 
@@ -1830,8 +1860,7 @@ namespace turbo {
                     throw error{"internal error: duplicate chunk offset: {} size: {}", inserted_chunk.offset, inserted_chunk.data_size};
             }
             if (normal) {
-                if (!_transaction->defer_epoch_updates)
-                    _notify_of_updates(update_lk);
+                _notify_of_updates(update_lk);
                 logger::debug("chunk_registry::_add: first_slot: {} last_slot: {} -> SUCCESS", make_slot(chunk.first_slot), make_slot(chunk.last_block.slot));
             }
         } catch (...) {
@@ -1847,7 +1876,7 @@ namespace turbo {
         const std::optional<cardano::block_hash> &data_hash) const
     {
         std::exception_ptr ex_ptr{};
-        auto updates = _validator->make_updates();
+        index::chunk_updates updates;
         chunk_info chunk {
             .offset=offset,
             .data_size=raw_data.size(),
@@ -1857,6 +1886,7 @@ namespace turbo {
         size_t valid_data_size = 0;
         storage::block_reader_t reader { raw_data, offset, _cardano_cfg };
         while (!reader.done()) {
+            _validation_tasks.check(offset + valid_data_size);
             const auto num_blocks = chunk.blocks.size();
             try {
                 const auto blk_ptr = reader.next();
@@ -1865,7 +1895,7 @@ namespace turbo {
                     const auto slot = blk.slot();
                     if (!chunk.blocks.empty()) {
                         require_block_successor(chunk.last_block, chunk.blocks.back().era,
-                            blk.prev_hash(), slot, blk.era(), static_cast<bool>(_validator));
+                            blk.prev_hash(), slot, blk.era());
                     }
                     static constexpr auto max_era = std::numeric_limits<uint8_t>::max();
                     if (blk.era() > max_era) [[unlikely]]
@@ -1892,7 +1922,6 @@ namespace turbo {
                     valid_data_size = numeric_cast<size_t>(info.end_offset() - chunk.offset);
                 }
             } catch (...) {
-                // A failed update can leave partially collected ledger changes.
                 if (chunk.blocks.size() != num_blocks)
                     throw;
                 logger::warn("block parsing failed at byte {} in chunk starting at byte {}", offset + valid_data_size, offset);
@@ -1927,15 +1956,16 @@ namespace turbo {
         return std::make_pair(std::move(chunk), std::move(ex_ptr));
     }
 
-    epoch_info chunk_registry::_epoch(const uint64_t epoch) const
+    uint64_t chunk_registry::_parse_failure_offset(const uint64_t offset) const
     {
-        epoch_info::chunk_list chunks {};
-        auto chunk_it = std::lower_bound(_chunks.begin(), _chunks.end(), epoch,
-            [this](const auto &el, const auto &epoch) { return make_slot(el.second.first_slot).epoch() < epoch; });
-        for (; chunk_it != _chunks.end() && make_slot(chunk_it->second.first_slot).epoch() == epoch; ++chunk_it) {
-            chunks.emplace_back(&chunk_it->second);
+        mutex::unique_lock lk{ _update_mutex };
+        // A bad block can follow a usable prefix, even in a fragment waiting on an earlier gap.
+        if (offset > num_bytes()) {
+            const auto it = _unmerged_chunks.lower_bound(offset);
+            if (it != _unmerged_chunks.end() && it->second.offset == offset)
+                return it->second.end_offset();
         }
-        return { std::move(chunks) };
+        return std::max(offset, num_bytes());
     }
 
     void chunk_registry::_my_truncate(const cardano::optional_point &new_tip, const bool track_changes)
@@ -1969,10 +1999,11 @@ namespace turbo {
                 chunk_it = _chunks.insert(next_chunk_it, std::move(node));
                 ++chunk_it;
             }
-            while (chunk_it != _chunks.end()) {
-                if (track_changes)
-                    _truncated_chunks.emplace(chunk_it->first, chunk_it->second);
-                chunk_it = _chunks.erase(chunk_it);
+            if (track_changes) {
+                while (chunk_it != _chunks.end())
+                    _truncated_chunks.insert(_truncated_chunks.end(), _chunks.extract(chunk_it++));
+            } else {
+                _chunks.erase(chunk_it, _chunks.end());
             }
             // reconfigure time if truncating back into Byron era
             if (_chunks.empty() || _chunks.rbegin()->second.blocks.back().era < 2)
@@ -1985,7 +2016,6 @@ namespace turbo {
         _tx_progress_max.clear();
         _tx_progress_parse.store(0, std::memory_order_relaxed);
         _notify_end_offset = num_bytes();
-        _notify_next_epoch = _chunks.empty() ? 0 : make_slot(_chunks.rbegin()->second.first_slot).epoch();
         if (!_unmerged_chunks.empty()) {
             logger::warn("unmerged chunks weren't empty at the beginning of a tx - recovering from an error?");
             _unmerged_chunks.clear();
@@ -1999,20 +2029,17 @@ namespace turbo {
 
     void chunk_registry::_my_prepare_tx()
     {
-        timer t { "chunk_registry::_prepare_tx" };
+        timer t { "chunk_registry::_my_prepare_tx" };
         if (!_unmerged_chunks.empty()) {
             logger::warn("{} unmerged chunks - ignoring them", _unmerged_chunks.size());
-            if (!_chunks.empty())
-                logger::trace("last merged chunk: {}", json::serialize(_chunks.rbegin()->second.to_json()));
-            for (const auto &[last_byte_offset, uchunk]: _unmerged_chunks)
-                logger::trace("unmerged chunk with last byte offset {}: {}", last_byte_offset, json::serialize(uchunk.to_json()));
             _unmerged_chunks.clear();
         }
+        if (_notify_end_offset == num_bytes())
+            return;
         {
             mutex::unique_lock update_lk { _update_mutex };
             _notify_of_updates(update_lk, true);
         }
-        // let the operations potentially scheduled in _on_epoch_merge calls to finish
         _sched.process(true);
     }
 
@@ -2023,46 +2050,38 @@ namespace turbo {
             : std::min(_transaction->start_offset(), _truncated_chunks.begin()->second.offset);
         // New files belong to staging; reused live inputs remain available.
         _chunks.erase(_chunks.lower_bound(restore_offset), _chunks.end());
-        for (auto &&[last_offset, chunk]: _truncated_chunks) {
-            const auto chunk_path = full_path(chunk.rel_path());
-            _file_remover.unmark(chunk_path);
-            const auto [it, created] = _chunks.try_emplace(chunk.offset + chunk.data_size - 1, std::move(chunk));
-            if (!created) [[unlikely]]
-                throw error{"rollback failed: couldn't reinsert chunk {}", chunk_path};
-        }
-        _truncated_chunks.clear();
+        for (const auto &[offset, chunk]: _truncated_chunks)
+            _file_remover.unmark(trusted_chunk_path(_db_dir, chunk));
+        _chunks.merge(_truncated_chunks);
+        if (!_truncated_chunks.empty()) [[unlikely]]
+            throw error("overlapping chunks while rolling back");
         _unmerged_chunks.clear();
     }
 
     void chunk_registry::_my_commit_tx()
     {
         for (const auto &[last_offset, chunk]: _truncated_chunks)
-            _file_remover.mark(full_path(chunk.rel_path()));
+            _file_remover.mark(trusted_chunk_path(_db_dir, chunk));
         _truncated_chunks.clear();
         // Only the boundary chunk and its successors can have changed.
         const auto boundary = _transaction->start_offset();
         for (auto it = _chunks.lower_bound(boundary ? boundary - 1 : 0); it != _chunks.end(); ++it)
-            _file_remover.unmark(full_path(it->second.rel_path()));
+            _file_remover.unmark(trusted_chunk_path(_db_dir, it->second));
     }
 
-    void chunk_registry::_require_better_candidate_chain(const bool allow_existing_prefix)
+    bool chunk_registry::_better_candidate_chain(const bool allow_existing_prefix) const
     {
         const auto new_tip = tip();
-        if (!new_tip || new_tip->end_offset <= _transaction->start_offset()) [[unlikely]] {
-            throw candidate_chain_rejected_t{"candidate chain is not better: proposed tip: {} intersection: {}", new_tip, _transaction->start};
-        }
+        if (!new_tip || new_tip->end_offset <= _transaction->start_offset())
+            return false;
         if (!_truncated_chunks.empty()) {
-            // Revalidating an unchanged prefix is not selection of a competing chain.
+            // Replay can end on either side of the previous tip.
             if (allow_existing_prefix) {
-                const auto old_chunk = _truncated_chunks.lower_bound(new_tip->end_offset - 1);
-                if (old_chunk != _truncated_chunks.end()) {
-                    const auto &blocks = old_chunk->second.blocks;
-                    const auto old_block = std::lower_bound(blocks.begin(), blocks.end(), new_tip->end_offset,
-                        [](const auto &block, const auto end_offset) { return block.end_offset() < end_offset; });
-                    if (old_block != blocks.end() && old_block->point() == *new_tip) {
-                        return;
-                    }
-                }
+                const auto old_tip = _truncated_chunks.rbegin()->second.blocks.back().point();
+                if (new_tip->end_offset <= old_tip.end_offset
+                        ? storage::matches_block_boundary(_truncated_chunks, new_tip->end_offset, *new_tip)
+                        : storage::matches_block_boundary(_chunks, old_tip.end_offset, old_tip))
+                    return true;
             }
             // slot window for the chain density calculation
             auto window_last_slot = cardano::density_default_window;
@@ -2094,98 +2113,126 @@ namespace turbo {
             }
             const auto fork_new_height = const_iterator::block_distance(new_last_it, new_first_it).height();
 
-            if (fork_prev_height >= fork_new_height) [[unlikely]] {
-                throw candidate_chain_rejected_t{"candidate chain at byte {} is not better than the original: candidate block count {} vs {}",
-                    _transaction->start_offset(), fork_new_height, fork_prev_height};
-            }
+            return fork_new_height > fork_prev_height;
         }
+        return true;
     }
 
-    // can commit progress while still returning the error that stopped the attempt
-    [[nodiscard]] std::exception_ptr chunk_registry::_accept_progress(const cardano::optional_point &start, const std::optional<progress_point> &target,
-            const bool aim_progress, const std::function<void()> &action) {
+    chunk_registry::transaction_result chunk_registry::_accept_progress(const cardano::optional_point &start,
+        const optional_progress_point &target, const transaction_policy policy, const std::function<void()> &action,
+        const selection_check &check, const std::function<void(bool)> &stage_replay)
+    {
         if (_transaction || _journal)
             throw error("an unfinished transaction requires reopening the registry");
-        bool started = false;
-        const auto act_err = logger::run_log_errors([&] {
-            _start_tx(start, target);
-            started = true;
-            action();
-        });
-        // Initialization can fail midway through processor truncation. Its
-        // rollback callbacks are not yet initialized; reload the committed state.
-        if (!started) {
+        if (auto failure = logger::run_log_errors([&] { _start_tx(start, target); })) {
             if (_transaction)
                 throw error("transaction initialization interrupted; reopen the registry");
             _journal.reset();
-            return act_err;
+            return { false, failure };
         }
-        std::exception_ptr commit_err = nullptr;
-        if (!act_err || aim_progress) {
-            commit_err = logger::run_log_errors([&]{
-                if (!aim_progress) {
-                    _sched.process(true);
-                    if (!_unmerged_chunks.empty()) [[unlikely]] {
-                        throw error("cannot commit an import with unmerged chunks");
-                    }
-                }
-                _prepare_tx();
-                if (_before_commit) {
-                    _before_commit();
-                }
-                if (aim_progress || num_bytes() > _transaction->start_offset()) {
-                    _require_better_candidate_chain(!aim_progress);
-                }
-                _commit_tx();
+
+        const auto rollback = [&](std::exception_ptr failure) {
+            _rollback_tx();
+            return transaction_result{ false, std::move(failure) };
+        };
+        const auto drain = [&] { return logger::run_log_errors([&] { _sched.process(true); }); };
+        const bool atomic = policy == transaction_policy::atomic;
+        auto failure = logger::run_log_errors(action);
+        if (auto err = drain())
+            failure = err;
+        if (atomic && failure) {
+            if (const auto cause = _validation_tasks.failure())
+                return rollback(cause);
+            return rollback(failure);
+        }
+
+        auto validation = logger::run_log_errors([&] {
+            if (atomic && !_unmerged_chunks.empty())
+                throw error("cannot commit an import with unmerged chunks");
+            _my_prepare_tx();
+            _validator->flush();
+        });
+        if (validation)
+            drain();
+        if (const auto cause = _validation_tasks.failure())
+            validation = cause;
+        if (validation && atomic)
+            return rollback(validation);
+        if (validation)
+            failure = validation;
+
+        bool recovering = validation || (failure && policy == transaction_policy::replay);
+        for (bool retried = false; ; retried = true) {
+            bool selected = false;
+            const auto err = logger::run_log_errors([&] {
+                if (!_prepare_candidate(policy, recovering))
+                    return;
+                if (check)
+                    check(failure);
+                _validator->prepare_checkpoint();
+                selected = true;
             });
-            if (!commit_err)
-                return act_err;
-        }
-        if (_journal && _journal->decided()) {
-            // The durable decision is to complete, never to roll back. Keep all
-            // transaction state and require a reopen before any further mutation.
-            throw error("commit interrupted; reopen the registry to complete the pending transaction");
-        }
-        std::optional<uint64_t> validated_offset;
-        bool candidate_rejected = false;
-        if (commit_err) {
-            try {
-                std::rethrow_exception(commit_err);
-            } catch (const candidate_chain_rejected_t &) {
-                candidate_rejected = true;
-            } catch (...) {
+            if (!err) {
+                if (selected)
+                    break;
+                if (!failure && num_bytes() > _transaction->start_offset())
+                    failure = std::make_exception_ptr(error{"candidate chain does not improve the selected chain"});
+                return rollback(failure);
             }
+            drain();
+            // Encoding can invalidate a previously selected undo group. Retry before sealing only.
+            const auto late = _validation_tasks.failure();
+            if (atomic || retried || !late)
+                return rollback(recovering ? failure : err);
+            failure = late;
+            recovering = true;
         }
-        if (aim_progress && commit_err && !candidate_rejected) {
-            logger::run_log_errors([&] { _sched.process(true); });
-            validated_offset = _validator->prepare_prefix_recovery();
+
+        const auto commit_error = logger::run_log_errors([&] {
+            if (stage_replay)
+                stage_replay(recovering);
+            _stage_tx();
+            _journal->seal();
+            if (_before_commit)
+                _before_commit();
+            _commit_tx();
+        });
+        if (!commit_error)
+            return { true, failure };
+        if (_journal && _journal->decided())
+            throw error("commit interrupted; reopen the registry to complete the pending transaction");
+        drain();
+        return rollback(recovering ? failure : commit_error);
+    }
+
+    bool chunk_registry::_prepare_candidate(const transaction_policy policy, const bool recovering)
+    {
+        const auto start = _transaction->start_offset();
+        if (recovering) {
+            const auto offset = _validator->validated_undo_offset();
+            if (offset < start || (offset == start && policy != transaction_policy::replay))
+                return false;
+            cardano::optional_point boundary;
+            if (offset) {
+                boundary = find_block_by_offset(offset - 1).point();
+                if (boundary->end_offset != offset)
+                    throw error("validated undo does not end at a block boundary");
+            }
+            _do_truncate(boundary, false);
+            _validator->flush();
+            _validator->request_commit();
         }
-        if (aim_progress && validated_offset && *validated_offset > _transaction->start_offset()) {
-            const auto recovery_err = logger::run_log_errors([&] {
-                const auto prefix = find_block_by_offset(*validated_offset - 1).point();
-                if (prefix.end_offset != *validated_offset) [[unlikely]]
-                    throw error{"validated prefix does not end at a block boundary"};
-                logger::info("recovering the locally validated prefix through {}", prefix);
-                _do_truncate(prefix, false);
-                _prepare_tx();
-                if (_before_commit)
-                    _before_commit();
-                _require_better_candidate_chain(false);
-                _commit_tx();
-                logger::info("committed the locally validated prefix through {}", prefix);
-            });
-            if (!recovery_err)
-                return commit_err;
-            if (_journal && _journal->decided()) [[unlikely]]
-                throw error{"prefix commit interrupted; reopen the registry to complete the pending transaction"};
-        }
-        logger::debug("rollback triggers: action error: {} commit error: {}", !!act_err, !!commit_err);
-        logger::run_log_errors([&] { _sched.process(true); });
-        // Before the journal's decision, discard staging and restore in-memory
-        // state. Rollback failure propagates and prevents another transaction.
-        _rollback_tx();
-        logger::run_log_errors([&] { _sched.process(true); });
-        return commit_err && !candidate_rejected ? commit_err : (act_err ? act_err : commit_err);
+        for (const auto *p: _processors)
+            if (p->prepare_tx)
+                p->prepare_tx();
+        if (const auto late = _validation_tasks.failure())
+            std::rethrow_exception(late);
+        if (valid_end_offset() != num_bytes()) [[unlikely]]
+            throw error("candidate is not fully validated");
+        const bool progress = policy == transaction_policy::progress;
+        if (!progress && num_bytes() == start)
+            return true;
+        return _better_candidate_chain(!progress);
     }
 
     void chunk_registry::_start_tx(cardano::optional_point start, const std::optional<progress_point> &target)
@@ -2209,6 +2256,8 @@ namespace turbo {
         storage::commit_journal::recover(_data_dir, true);
         _journal = std::make_unique<storage::commit_journal>(_data_dir);
         _transaction = active_transaction { start, target };
+        if (_cardano_cfg.shelley_start_known())
+            _transaction->shelley_start_epoch = _cardano_cfg.shelley_start_epoch();
         _transaction->restore_ledger = _validator && valid_end_offset() == num_bytes();
         for (const auto &snapshot: _validator->snapshots())
             _transaction_pins.emplace_back(_file_remover.pin(read_path(
@@ -2226,17 +2275,8 @@ namespace turbo {
         }
     }
 
-    void chunk_registry::_prepare_tx()
+    void chunk_registry::_stage_tx()
     {
-        timer t { "chunk_registry::prepare_tx", logger::level::debug };
-        if (!_transaction) [[unlikely]]
-            throw error("prepare_tx can be executed only inside of a transaction!");
-        _my_prepare_tx();
-        for (const auto *p: _processors) {
-            if (p->prepare_tx)
-                p->prepare_tx();
-        }
-        _do_truncate(tip(), false);
         for (const auto *p: _processors) {
             if (p->stage_tx)
                 p->stage_tx();
@@ -2245,7 +2285,6 @@ namespace turbo {
         for (auto it = _chunks.lower_bound(boundary ? boundary - 1 : 0); it != _chunks.end(); ++it)
             stage_output(std::filesystem::path { "compressed" } / it->second.rel_path());
         _stage_state(*_journal);
-        _journal->seal();
     }
 
     void chunk_registry::_rollback_tx()
@@ -2253,16 +2292,25 @@ namespace turbo {
         if (!_transaction) [[unlikely]]
             throw error("rollback_tx can be executed only inside of a transaction!");
         _my_rollback_tx();
+        if (_transaction->shelley_start_epoch)
+            _cardano_cfg.set_shelley_start_epoch(*_transaction->shelley_start_epoch);
+        else
+            _cardano_cfg.reset_shelley_start_epoch();
         _journal.reset();
         for (const auto *p: _processors) {
             if (p->rollback_tx)
                 p->rollback_tx();
         }
         _transaction_pins.clear();
-        const bool restore_ledger = _transaction->restore_ledger;
-        _transaction.reset();
-        if (restore_ledger)
-            _validator->recover();
+        auto previous = std::exchange(_transaction, {});
+        if (previous->restore_ledger) {
+            try {
+                _validator->recover();
+            } catch (...) {
+                _transaction = std::move(previous);
+                throw;
+            }
+        }
     }
 
     void chunk_registry::_commit_tx()
@@ -2280,14 +2328,9 @@ namespace turbo {
                 p->commit_tx();
         }
         _transaction_pins.clear();
-        const auto target = _transaction->target;
-        const bool completed = target && target->final_snapshot
-            && (target->end_offset ? num_bytes() >= target->end_offset : max_slot() >= target->slot);
         _transaction.reset();
         _journal.reset();
-        const auto failure = logger::run_log_errors([&] { save_state(completed); });
-        if (failure && _journal && _journal->decided())
-            std::rethrow_exception(failure);
+        _commit_requested.store(false, std::memory_order_release);
     }
 
     void chunk_registry::_stage_state(storage::commit_journal &journal) const
@@ -2329,29 +2372,24 @@ namespace turbo {
     {
         if (!update_lk) [[unlikely]]
             throw error("update_mutex must be locked when _notify_of_updates is called!");
-        const auto max_epoch = make_slot(max_slot()).epoch();
-        const auto end_offset = num_bytes();
-        if (!force && _transaction->target && _transaction->target->slot == max_slot())
-            force = true;
-        while (end_offset > _notify_end_offset && (_notify_next_epoch < max_epoch || (force && _notify_next_epoch == max_epoch))) {
-            // in unit-tests chunks may have non-continuous epochs
-            if (_has_epoch(_notify_next_epoch, update_lk)) {
-                const auto einfo = _epoch(_notify_next_epoch);
-                epoch_info::chunk_list filtered_chunks {};
-                for (const auto *chunk: einfo.chunks()) {
-                    if (chunk->offset >= _notify_end_offset)
-                        filtered_chunks.emplace_back(chunk);
-                }
-                _notify_end_offset = einfo.end_offset();
-                if (!filtered_chunks.empty()) {
-                    const epoch_info update_info { std::move(filtered_chunks) };
-                    for (const auto *p: _processors) {
-                        if (p->on_epoch_update)
-                            p->on_epoch_update(_notify_next_epoch, update_info);
-                    }
-                }
-            }
-            ++_notify_next_epoch;
+        if (_notify_end_offset == num_bytes())
+            return;
+        const auto last_epoch = make_slot(max_slot()).epoch();
+        auto it = _chunks.lower_bound(_notify_end_offset);
+        while (it != _chunks.end()) {
+            const auto epoch = make_slot(it->second.first_slot).epoch();
+            if (!force && epoch == last_epoch)
+                break;
+            epoch_info::chunk_list chunks;
+            do {
+                chunks.emplace_back(&it->second);
+                ++it;
+            } while (it != _chunks.end() && make_slot(it->second.first_slot).epoch() == epoch);
+            const epoch_info update{ std::move(chunks) };
+            _notify_end_offset = update.end_offset();
+            for (const auto *p: _processors)
+                if (p->on_epoch_update)
+                    p->on_epoch_update(epoch, update);
         }
     }
 
@@ -2401,14 +2439,5 @@ namespace turbo {
             throw error("internal error: a non-empty chunk_iterator is expected!");
         return std::lower_bound(chunk_it->second.blocks.begin(), chunk_it->second.blocks.end(), slot,
             [](const auto &b, const auto &slot) { return b.slot < slot; });
-    }
-
-    bool chunk_registry::_has_epoch(const uint64_t epoch, mutex::unique_lock &update_lk) const
-    {
-        if (!update_lk) [[unlikely]]
-            throw error("internal error: update lock must be held at the call to _has_epoch");
-        const auto chunk_it = std::lower_bound(_chunks.begin(), _chunks.end(), epoch,
-            [this](const auto &el, const auto &epoch) { return make_slot(el.second.first_slot).epoch() < epoch; });
-        return chunk_it != _chunks.end() && make_slot(chunk_it->second.first_slot).epoch() == epoch;
     }
 }

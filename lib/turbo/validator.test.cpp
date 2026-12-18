@@ -8,7 +8,14 @@
 #include <turbo/cardano/network/chain-source.hpp>
 #include <turbo/chunk-registry.hpp>
 #include <turbo/common/test.hpp>
+#include <turbo/storage/test.hpp>
 #include <turbo/sync/mocks.hpp>
+#include <turbo/validator-undo.hpp>
+#include <array>
+#include <atomic>
+#include <latch>
+#include <stdexcept>
+#include <system_error>
 
 namespace {
     using namespace turbo;
@@ -25,7 +32,139 @@ namespace {
 
 suite validator_suite = [] {
     "validator"_test = [] {
-        "Dijkstra Praos imports, rollback and restart in both validation modes"_test = [] {
+        "validation cancels only this run beyond its earliest failure"_test = [] {
+            scheduler sched{ 1 };
+            validator::validation_run run{ sched }, other{ sched };
+            size_t completed = 0;
+            auto token = std::make_shared<int>();
+            run.submit(10, "earlier", 1, [&] { ++completed; });
+            run.submit(20, "failed", 1, [&, token] { completed += 10; });
+            run.submit(30, "later", 1, [&, token] { completed += 10; });
+            other.submit(30, "later", 1, [&] { ++completed; });
+            const auto first = std::make_exception_ptr(std::logic_error{ "first" });
+            const auto earlier = std::make_exception_ptr(std::logic_error{ "earlier" });
+            run.fail(30, first);
+            run.fail(20, earlier);
+            run.fail(40, first);
+            run.submit(21, "late submission", 1, [&, token] { completed += 10; });
+            expect_equal(token.use_count(), 1);
+            expect(run.failure() == earlier);
+            expect(throws<std::logic_error>([&] { run.check(20); }));
+            sched.process(false);
+            expect_equal(completed, 2U);
+            run.reset();
+            expect(!run.failed());
+            run.check(30);
+        };
+        "validation cancels queued partitions and drains earlier work during submission"_test = [] {
+            scheduler sched{ 4 };
+            validator::validation_run run{ sched }, other{ sched };
+            const auto failure = std::make_exception_ptr(std::logic_error{ "invalid witness" });
+            std::latch busy{ 4 }, release{ 1 };
+            std::atomic_size_t completed = 0;
+            auto token = std::make_shared<int>();
+            expect(throws<scheduler_error>([&] {
+                sched.wait_all("part", [&](const auto &, const auto &submit) {
+                    for (size_t i = 0; i < 4; ++i)
+                        run.submit_part(submit, 10, "part", 1, [&] {
+                            busy.count_down();
+                            release.wait();
+                            ++completed;
+                        });
+                    busy.wait();
+                    run.submit_part(submit, 20, "part", 1, [&, token] { completed += 100; });
+                    run.submit_part(submit, 30, "part", 1, [&, token] { completed += 100; });
+                    other.submit_part(submit, 30, "part", 1, [&] { ++completed; });
+                    run.fail(20, failure);
+                    run.submit_part(submit, 20, "part", 1, [&, token] { completed += 100; });
+                    run.submit_part(submit, 15, "part", 1, [&] { ++completed; });
+                    const auto refs = token.use_count();
+                    release.count_down();
+                    expect_equal(refs, 1);
+                });
+            }));
+            expect_equal(completed.load(), 6U);
+            expect(run.failure() == failure);
+            expect(sched.process_ok(false));
+        };
+        "a failing partition cancels later siblings and preserves its exception"_test = [] {
+            scheduler sched{ 4 };
+            validator::validation_run run{ sched };
+            std::latch busy{ 3 }, release{ 1 }, submitted{ 1 };
+            for (size_t i = 0; i < 3; ++i)
+                sched.submit("busy", 1, [&] { busy.count_down(); release.wait(); });
+            busy.wait();
+            size_t completed = 0;
+            expect(throws<scheduler_error>([&] {
+                sched.wait_all("part", [&](const auto &, const auto &submit) {
+                    run.submit_part(submit, 20, "part", 2, [&] {
+                        submitted.wait();
+                        throw std::logic_error{ "invalid partition" };
+                    });
+                    run.submit_part(submit, 30, "part", 1, [&] { completed += 100; });
+                    run.submit_part(submit, 10, "part", 1, [&] { ++completed; });
+                    submitted.count_down();
+                });
+            }));
+            release.count_down();
+            expect_equal(completed, 1U);
+            expect_equal(run.limit(), 20U);
+            expect(throws<std::logic_error>([&] { run.check(20); }));
+            expect(!sched.process_ok(false));
+        };
+        "native undo round-trips through checkpoint frames"_test = [] {
+            using namespace cardano::ledger;
+            const auto &cfg = cardano::config::get();
+            cardano::ledger::state ledger{ cfg, scheduler::get(), cardano::ledger::state::init_mode::empty };
+            const cardano::tx_out_ref id{};
+            cardano::tx_out_data output{ .address_raw=uint8_vector(57, 0), .coin=1,
+                .datum=cardano::datum_option_t{ uint8_vector(validator::undo_segment_t::frame_size, 0x45) } };
+            output.address_raw[0] = cfg.shelley_network_id;
+            utxo_update_list initial(1), spend(1);
+            initial.front().try_emplace(id, std::move(output));
+            spend.front().try_emplace(id);
+            (void)ledger.process_updates(update_scope_t::epoch, { .utxos=std::move(initial) });
+            validator::undo_history_t history;
+            auto &segment = history.segments.emplace_back(0, 1, 1, 42);
+            segment.records.emplace_back(ledger.process_updates(update_scope_t::epoch, { .utxos=std::move(spend) }));
+            segment.records.emplace_back(ledger.vrf_process_updates({}));
+            const auto disk = history.encode();
+            struct disk_segment {
+                using serialize = ::zpp::bits::members<4>;
+                uint64_t begin, end;
+                size_t num_blocks;
+                std::vector<std::vector<uint8_vector>> records;
+            };
+            auto encoded = turbo::zpp::deserialize<std::vector<disk_segment>>(disk);
+            expect(fatal(encoded.size() == 1 && encoded.front().records.size() == 2));
+            expect(fatal(encoded.front().records.front().size() == 2));
+            validator::undo_history_t restored;
+            restored.load(disk, 1);
+            expect(fatal(restored.segments.size() == 1 && restored.segments.front().records.size() == 2));
+            for (size_t i = 0; i < segment.records.size(); ++i) {
+                uint8_vector unpacked;
+                for (const auto &frame: encoded.front().records[i])
+                    unpacked << zstd::decompress(frame);
+                expect_equal(unpacked, segment.records[i].encode());
+                expect_equal(restored.segments.front().records[i].encode(), unpacked);
+            }
+            auto &first = encoded.front().records.front().front();
+            first = validator::undo_segment_t::uncompressed_frame(zstd::decompress(first));
+            auto fallback = turbo::zpp::serialize(encoded);
+            fallback << crypto::blake2b::digest<cardano::block_hash>(fallback);
+            restored.load(fallback, 1);
+            restored.segments.front().revert(ledger);
+        };
+        "uncompressed undo frames span raw Zstd block boundaries"_test = [] {
+            for (const size_t size: { 1U, 128U << 10, (128U << 10) + 1U, 4U << 20 }) {
+                uint8_vector data(size, 0x5a);
+                data.back() = 0xff;
+                const auto frame = validator::undo_segment_t::uncompressed_frame(data);
+                expect_equal(zstd::decompressed_size(frame), size);
+                expect_equal(zstd::decompress(frame), data);
+            }
+        };
+        "Dijkstra Praos imports, rollback and restart"_test = [] {
             using namespace cardano;
             const auto seed = crypto::blake2b::digest<crypto::ed25519::seed>(std::string_view { "dijkstra-validator" });
             const auto sk = crypto::ed25519::create_sk_from_seed(seed);
@@ -70,68 +209,55 @@ suite validator_suite = [] {
                 producer.prev_hash = parsed.blk->hash();
                 points.emplace_back(point { parsed.blk->hash(), producer.slot, producer.height, bytes.size() });
             }
-            for (const auto mode: { validator::validation_mode::full, validator::validation_mode::none }) {
-                const file::tmp_directory dir { "validator-dijkstra-modes" };
-                file_remover remover;
-                const chunk_registry_settings_t settings { .continuous=true, .ccfg=cfg, .fr=remover, .validation=mode };
-                {
-                    chunk_registry cr { dir.path(), settings };
-                    expect_equal(cr.validator().state().utxos().size(), 2ULL);
-                    expect_equal(cr.validator().state().utxo_balance(), 30'000'000'900'000'000ULL);
-                    expect_equal(cr.validator().state().pool_stake_dist().at(pool_hash::from_hex(pool_id)).active_stake, 900'000'000ULL);
-                    cr.accept_anything_or_throw({}, points.back(), [&] { cr.add_buffer(0, uint8_vector { bytes }); });
-                    expect_equal(cr.valid_end_offset(), bytes.size());
-                    cr.save_state();
-                    expect(fatal(!cr.validator().snapshots().empty()));
-                    expect_equal(cr.validator().snapshots().rbegin()->full_validation, mode == validator::validation_mode::full);
-                }
-                {
-                    chunk_registry cr { dir.path(), settings };
-                    expect_equal(cr.tip(), optional_point { points.back() });
-                    if (mode == validator::validation_mode::none) {
-                        expect(cr.validation(validator::validation_mode::full) == mode);
-                        expect_equal(cr.valid_end_offset(), bytes.size());
-                        cr.save_state();
-                        expect(cr.validator().snapshots().rbegin()->full_validation);
-                        cr.validation(mode);
-                    }
-                    cr.truncate(points.at(10));
-                    const auto accepted = cr.tip();
-                    producer.height = 11;
-                    producer.slot = 22;
-                    producer.prev_hash = accepted->hash;
-                    producer.vrf_nonce = cardano::vrf_nonce {};
-                    expect(throws([&] {
-                        cr.accept_anything_or_throw(accepted, points.back(), [&] {
-                            cr.add_buffer(accepted->end_offset, producer.empty_dijkstra_cbor());
-                        });
-                    }));
-                    expect_equal(cr.tip(), accepted);
-                    producer.vrf_nonce = cfg.shelley_genesis_hash;
-                    producer.op_seq_no = 2;
-                    expect(throws([&] {
-                        cr.accept_anything_or_throw(accepted, points.back(), [&] {
-                            cr.add_buffer(accepted->end_offset, producer.empty_dijkstra_cbor());
-                        });
-                    }));
-                    producer.op_seq_no = 0;
-                    expect_equal(cr.tip(), accepted);
-                    cr.save_state();
-                }
-                {
-                    auto full_settings = settings;
-                    full_settings.validation = validator::validation_mode::full;
-                    chunk_registry cr { dir.path(), full_settings };
-                    expect_equal(cr.tip(), optional_point { points.at(10) });
-                    cr.save_state();
-                    expect(fatal(!cr.validator().snapshots().empty()));
-                    expect(cr.validator().snapshots().rbegin()->full_validation);
-                }
+            const file::tmp_directory dir { "validator-dijkstra" };
+            file_remover remover;
+            const chunk_registry_settings_t settings { .continuous=true, .ccfg=cfg, .fr=remover };
+            {
+                chunk_registry cr { dir.path(), settings };
+                expect_equal(cr.validator().state().utxos().size(), 2ULL);
+                expect_equal(cr.validator().state().utxo_balance(), 30'000'000'900'000'000ULL);
+                expect_equal(cr.validator().state().pool_stake_dist().at(pool_hash::from_hex(pool_id)).active_stake, 900'000'000ULL);
+                cr.accept_anything_or_throw({}, points.back(), [&] { cr.add_buffer(0, uint8_vector { bytes }); });
+                expect_equal(cr.valid_end_offset(), bytes.size());
+                cr.save_state();
+                expect(fatal(!cr.validator().snapshots().empty()));
+            }
+            {
+                chunk_registry cr { dir.path(), settings };
+                expect_equal(cr.tip(), optional_point { points.back() });
+                cr.truncate(points.at(10));
+                const auto accepted = cr.tip();
+                producer.height = 11;
+                producer.slot = 22;
+                producer.prev_hash = accepted->hash;
+                producer.vrf_nonce = cardano::vrf_nonce {};
+                expect(throws([&] {
+                    cr.accept_anything_or_throw(accepted, points.back(), [&] {
+                        cr.add_buffer(accepted->end_offset, producer.empty_dijkstra_cbor());
+                    });
+                }));
+                expect_equal(cr.tip(), accepted);
+                producer.vrf_nonce = cfg.shelley_genesis_hash;
+                producer.op_seq_no = 2;
+                expect(throws([&] {
+                    cr.accept_anything_or_throw(accepted, points.back(), [&] {
+                        cr.add_buffer(accepted->end_offset, producer.empty_dijkstra_cbor());
+                    });
+                }));
+                producer.op_seq_no = 0;
+                expect_equal(cr.tip(), accepted);
+                cr.save_state();
+            }
+            {
+                chunk_registry cr { dir.path(), settings };
+                expect_equal(cr.tip(), optional_point { points.at(10) });
+                cr.save_state();
+                expect(fatal(!cr.validator().snapshots().empty()));
             }
         };
         "a failed ledger update cannot contaminate the next import"_test = [] {
             const auto chain = gen_chain({ .height=1 });
-            const auto seed = crypto::blake2b::digest<crypto::ed25519::seed>(std::string_view { "duplicate-output" });
+            const auto seed = crypto::blake2b::digest<crypto::ed25519::seed>(std::string_view { "1" });
             const auto sk = crypto::ed25519::create_sk_from_seed(seed);
             uint8_vector address { 0x61 };
             address << crypto::blake2b::digest<key_hash>(crypto::ed25519::extract_vk(sk));
@@ -139,13 +265,12 @@ suite validator_suite = [] {
             block.height = 1;
             block.slot = chain.tip->slot + 2;
             block.prev_hash = chain.tip->hash;
+            block.vrf_nonce = chain.cardano_cfg.shelley_genesis_hash;
             block.txs.resize(2, block_producer::tx { .outputs={{address, 1}} });
             auto bytes = chain.data;
             bytes << block.cbor();
             const file::tmp_directory dir { "validator-duplicate-output" };
-            chunk_registry cr { dir.path(), chunk_registry_settings_t {
-                .validate_vrf=false, .ccfg=chain.cardano_cfg, .validation=validator::validation_mode::none
-            } };
+            chunk_registry cr { dir.path(), chunk_registry_settings_t { .ccfg=chain.cardano_cfg } };
             const auto failure = cr.accept_progress({}, progress_point { block.slot }, [&] {
                 cr.add_buffer(0, std::move(bytes));
             });
@@ -153,36 +278,6 @@ suite validator_suite = [] {
             expect(cr.empty());
             cr.accept_anything_or_throw({}, *chain.tip, [&] { cr.add_buffer(0, uint8_vector { chain.data }); });
             expect_equal(cr.tip(), chain.tip);
-        };
-        "failed Full mode promotion restores the previous state and mode"_test = [] {
-            const auto chain = gen_chain({ .height=1 });
-            const auto seed = crypto::blake2b::digest<crypto::ed25519::seed>(std::string_view { "mode-promotion" });
-            const auto sk = crypto::ed25519::create_sk_from_seed(seed);
-            uint8_vector address { 0x61 };
-            address << crypto::blake2b::digest<key_hash>(crypto::ed25519::extract_vk(sk));
-            block_producer block { sk, seed, vrf03_create_sk_from_seed(seed) };
-            block.prev_hash = chain.cardano_cfg.byron_genesis_hash;
-            block.txs.push_back({ {}, {{address, 1}} });
-            const auto bytes = block.cbor();
-            const parsed_block parsed { bytes, chain.cardano_cfg };
-            const point tip { parsed.blk->hash(), 0, 0, bytes.size() };
-            const file::tmp_directory dir { "validator-mode-promotion" };
-            chunk_registry cr { dir.path(), chunk_registry_settings_t {
-                .validate_vrf=false, .continuous=true, .ccfg=chain.cardano_cfg, .validation=validator::validation_mode::none
-            } };
-            cr.accept_anything_or_throw({}, tip, [&] { cr.add_buffer(0, uint8_vector { bytes }); });
-            cr.save_state();
-            cardano::ledger::state expected { chain.cardano_cfg };
-            cr.validator().load_snapshot(expected, *cr.validator().snapshots().rbegin());
-            expect(cr.validator().state() == expected);
-            expect(throws([&] { cr.validation(validator::validation_mode::full); }));
-            expect_equal(cr.tip(), optional_point { tip });
-            expect(cr.validator().state() == expected);
-            expect(cr.validation(validator::validation_mode::none) == validator::validation_mode::none);
-            cr.truncate({});
-            cr.validation(validator::validation_mode::full);
-            cr.accept_anything_or_throw({}, *chain.tip, [&] { cr.add_buffer(0, uint8_vector { chain.data }); });
-            expect_equal(cr.valid_end_offset(), chain.data.size());
         };
         const auto temporary = test_directory("validator");
         const auto &data_dir = temporary.path();
@@ -229,34 +324,75 @@ suite validator_suite = [] {
             expect_equal(reloaded.num_blocks(), chain.blocks.size());
             expect_equal(reloaded.valid_end_offset(), offset);
         };
-        "undo pressure preserves the required window when the budget is too small"_test = [] {
-            const file::tmp_directory dir{ "validator-undo-budget" };
-            const auto chain = gen_chain({ .height=2 });
-            chunk_registry cr{ dir.path(), chunk_registry_settings_t{
-                .validate_vrf=false, .ccfg=chain.cardano_cfg, .validation=validator::validation_mode::none, .max_undo_bytes=1
-            } };
-            const auto append = [&](size_t i) {
-                cr.accept_anything_or_throw(cr.tip(), *chain.tip, [&] {
-                    cr.add_buffer(cr.num_bytes(), uint8_vector{ chain.blocks.at(i)->blk.raw() });
+        "a late undo encoding failure rolls back the affected group and saves the previous one"_test = [] {
+            const file::tmp_directory dir{ "validator-undo-failure" };
+            const auto chain = gen_chain({ .height=3 });
+            const chunk_registry_settings_t settings{ .continuous=true, .ccfg=chain.cardano_cfg };
+            const auto split = chain.blocks.front()->blk.raw().size();
+            {
+                chunk_registry cr{ dir.path(), settings };
+                cardano::ledger::state ledger{ cr.config() };
+                validator::undo_history_t history;
+                auto &segment = history.segments.emplace_back(split, chain.data.size(), 2);
+                segment.records.emplace_back(ledger.vrf_process_updates({}));
+                const chunk_processor failing_checkpoint{ .prepare_tx=[&] {
+                    if (cr.num_bytes() <= split)
+                        return;
+                    expect_equal(cr.valid_end_offset(), chain.data.size());
+                    std::array<uint8_t, sizeof(uint32_t)> too_small{};
+                    ::zpp::bits::out out{ too_small };
+                    history.write(out, &cr.validation_tasks());
+                } };
+                cr.register_processor(failing_checkpoint);
+                const auto failure = cr.accept_progress({}, *chain.tip, [&] {
+                    cr.add_buffer(0, uint8_vector{ chain.blocks.front()->blk.raw() });
+                    cr.add_buffer(split, uint8_vector{ static_cast<buffer>(chain.data).subbuf(split) });
                 });
-            };
-            append(0);
-            const auto accepted = cr.tip();
-            const auto window = cr.validator().undo_window();
-            expect_equal(window.segments, 1);
-            expect(window.bytes > 1);
-            expect(throws([&] { append(1); }));
-            expect_equal(cr.tip(), accepted);
-            expect_equal(cr.valid_end_offset(), accepted->end_offset);
-            expect_equal(cr.validator().undo_window().bytes, window.bytes);
-            cr.truncate({});
-            expect_equal(cr.validator().undo_window().bytes, 0);
+                cr.remove_processor(failing_checkpoint);
+                expect(fatal(static_cast<bool>(failure)));
+                expect(throws<std::system_error>([&] { std::rethrow_exception(failure); }));
+                ledger.rollback(std::move(segment.records.front()));
+                expect_equal(cr.valid_end_offset(), split);
+                expect_equal(cr.validator().undo_window().segments, 1U);
+                expect(!cr.validation_tasks().failed());
+                const auto snapshots = cr.validator().snapshots();
+                expect(fatal(snapshots.size() == 1));
+                expect_equal(snapshots.front().end_offset, split);
+            }
+            chunk_registry restored{ dir.path(), settings };
+            expect_equal(restored.num_bytes(), split);
+            expect_equal(restored.valid_end_offset(), split);
+            expect_equal(restored.validator().undo_window().segments, 1U);
+            restored.truncate({});
+            expect_equal(restored.valid_end_offset(), 0U);
+            expect_equal(restored.validator().undo_window().segments, 0U);
         };
-        "batch and single-block imports agree with ledger-only updates"_test = [] {
+        "undo limits outstanding epochs independently of the security window"_test = [] {
+            validator::undo_history_t history;
+            const auto limit = history.max_inflight_epochs;
+            for (size_t i = 0; i < limit; ++i) {
+                const auto epoch = 3 * i;
+                expect(!history.full(0, epoch));
+                for (size_t j = 0; j < 2; ++j) {
+                    const auto begin = history.num_blocks;
+                    history.segments.emplace_back(begin, begin + 2, 2, epoch);
+                    history.num_blocks += 2;
+                }
+            }
+            expect(!history.full(0, 3 * (limit - 1)));
+            expect(history.full(0, 3 * limit));
+            expect(history.full(3, 3 * limit));
+            expect(!history.full(4, 3 * limit));
+            history.prune(5, 3);
+            expect_equal(history.segments.front().begin, 0U);
+            history.prune(6, 3);
+            expect_equal(history.segments.front().begin, 2U);
+            expect(!history.full(6, 3 * limit));
+        };
+        "batch and single-block imports agree with a single chunk"_test = [] {
             const auto chain = gen_chain({ .height=3 });
             const file::tmp_directory baseline_dir { "validator-shared-baseline" };
             chunk_registry baseline { baseline_dir.path(), chunk_registry_settings_t { .continuous=true, .ccfg=chain.cardano_cfg } };
-            baseline.validation(validator::validation_mode::none);
             baseline.accept_anything_or_throw({}, *chain.tip, [&] { baseline.add_buffer(0, uint8_vector { chain.data }); });
             {
                 const file::tmp_directory dir { "validator-shared-batch" };
@@ -295,12 +431,13 @@ suite validator_suite = [] {
                 cr.accept_anything_or_throw({}, *chain.tip, [&] { cr.add_buffer(0, block.cbor()); });
             }));
             expect_equal(cr.validator().state().end_offset(), 0);
+            expect_equal(cr.validator().undo_window().segments, 0U);
             expect(cr.validator().snapshots().empty());
             expect(cr.empty());
             cr.accept_anything_or_throw({}, *chain.tip, [&] { cr.add_buffer(0, uint8_vector { chain.data }); });
             expect_equal(cr.valid_end_offset(), chain.data.size());
         };
-        "Full validation failures commit only a validated prefix and survive restart"_test = [] {
+        "validation failures save complete undo groups and survive restart"_test = [] {
             const auto chain = gen_chain({ .height=2 });
             auto prefix = *chain.tip;
             prefix.end_offset = chain.data.size();
@@ -315,17 +452,17 @@ suite validator_suite = [] {
                 bool fail_consensus = false;
                 bool fail_recovery = false;
                 bool drain_failure = false;
+                bool same_chunk = false;
             };
             for (const auto test: { scenario {}, scenario { .committed_start=true },
                     scenario { .fail_first=true }, scenario { .fail_consensus=true },
-                    scenario { .committed_start=true, .fail_recovery=true }, scenario { .drain_failure=true } }) {
+                    scenario { .committed_start=true, .fail_recovery=true }, scenario { .drain_failure=true },
+                    scenario { .same_chunk=true }, scenario { .fail_consensus=true, .same_chunk=true } }) {
                 const file::tmp_directory dir { "validator-full-prefix-recovery" };
                 const file::tmp_directory baseline_dir { "validator-full-prefix-baseline" };
-                const chunk_registry_settings_t settings {
-                    .continuous=true, .ccfg=chain.cardano_cfg, .validation=validator::validation_mode::full
-                };
+                const chunk_registry_settings_t settings { .continuous=true, .ccfg=chain.cardano_cfg };
                 const optional_point expected = test.fail_first ? optional_point {}
-                    : optional_point { test.fail_recovery ? start : prefix };
+                    : optional_point { test.fail_recovery || test.same_chunk ? start : prefix };
                 chunk_registry baseline { baseline_dir.path(), settings };
                 cardano::ledger::state expected_state { chain.cardano_cfg };
                 if (expected) {
@@ -341,7 +478,7 @@ suite validator_suite = [] {
                 }
                 block_producer block { sk, seed, vrf03_create_sk_from_seed(seed) };
                 block.height = test.fail_first ? 0 : 2;
-                block.slot = test.fail_first ? 0 : chain.cardano_cfg.shelley_epoch_length;
+                block.slot = test.fail_first ? 0 : test.same_chunk ? prefix.slot + 1 : chain.cardano_cfg.shelley_epoch_length;
                 block.prev_hash = test.fail_first ? chain.cardano_cfg.byron_genesis_hash : prefix.hash;
                 block.vrf_nonce = test.fail_consensus ? cardano::vrf_nonce {} : chain.cardano_cfg.shelley_genesis_hash;
                 if (!test.fail_consensus)
@@ -350,19 +487,23 @@ suite validator_suite = [] {
                 const parsed_block parsed { bytes, chain.cardano_cfg };
                 progress_point target { point { parsed.blk->hash(), block.slot, block.height,
                     (test.fail_first ? 0 : prefix.end_offset) + bytes.size() } };
-                target.height = block.height + chain.cardano_cfg.shelley_security_param + 1;
+                if (!test.same_chunk)
+                    target.height = block.height + chain.cardano_cfg.shelley_security_param + 1;
                 {
                     chunk_registry cr { dir.path(), settings };
                     if (test.committed_start) {
                         cr.accept_anything_or_throw({}, start, [&] {
                             cr.add_buffer(0, uint8_vector { chain.blocks.front()->blk.raw() });
                         });
-                        cr.save_state();
+                        if (test.fail_recovery)
+                            expect(cr.validator().snapshots().empty());
+                        else
+                            cr.save_state();
                     }
                     bool recovery_attempted = false;
                     chunk_processor observer {
                         .truncate=[&](const auto &tip, bool track) {
-                            if (!track && tip == optional_point { prefix })
+                            if (!track && tip == optional_point { test.same_chunk ? start : prefix })
                                 recovery_attempted = true;
                         },
                         .stage_tx=[&] {
@@ -372,6 +513,13 @@ suite validator_suite = [] {
                     };
                     cr.register_processor(observer);
                     const auto failure = cr.accept_progress(cr.tip(), target, [&] {
+                        if (test.same_chunk) {
+                            cr.add_buffer(0, uint8_vector{ chain.blocks.front()->blk.raw() });
+                            uint8_vector tail{ chain.blocks.back()->blk.raw() };
+                            tail << bytes;
+                            cr.add_buffer(cr.num_bytes(), std::move(tail));
+                            return;
+                        }
                         if (!test.fail_first) {
                             const auto offset = cr.num_bytes();
                             cr.add_buffer(offset, uint8_vector { static_cast<buffer>(chain.data).subbuf(offset) });
@@ -400,7 +548,6 @@ suite validator_suite = [] {
                         expect(fatal(snapshots.size() == 1));
                         const auto *snap = &snapshots.front();
                         expect_equal(snap->end_offset, expected->end_offset);
-                        expect(snap->full_validation);
                         cardano::ledger::state actual_state { chain.cardano_cfg, scheduler::get(), cardano::ledger::state::init_mode::empty };
                         cr.validator().load_snapshot(actual_state, *snap);
                         expect(actual_state == expected_state);
@@ -445,7 +592,6 @@ suite validator_suite = [] {
                 chunk_registry recovered { dir.path(), settings };
                 expect_equal(recovered.tip(), target);
                 expect_equal(recovered.valid_end_offset(), target->end_offset);
-                expect(recovered.validation(validator::validation_mode::full) == validator::validation_mode::full);
                 expect(fatal(!recovered.validator().snapshots().empty()));
                 cardano::ledger::state actual { chain.cardano_cfg, scheduler::get(), cardano::ledger::state::init_mode::empty };
                 recovered.validator().load_snapshot(actual, *recovered.validator().snapshots().rbegin());
@@ -663,6 +809,8 @@ suite validator_suite = [] {
             });
             expect(static_cast<bool>(ex_ptr));
             expect(cr.valid_end_offset() == chain1.data.size()) << cr.valid_end_offset();
+            expect(fatal(cr.validator().snapshots().size() == 1));
+            expect_equal(cr.validator().snapshots().front().end_offset, cr.valid_end_offset());
         };
         "failure at block 7"_test = [&] {
             static constexpr uint64_t failure_height = 7;
@@ -683,6 +831,8 @@ suite validator_suite = [] {
                 expected_size += chain1.blocks.at(i)->blk.raw().size();
             const auto expected_data = static_cast<buffer>(chain1.data).subbuf(0, expected_size);
             expect_equal(expected_size, cr.valid_end_offset());
+            expect(fatal(cr.validator().snapshots().size() == 1));
+            expect_equal(cr.validator().snapshots().front().end_offset, expected_size);
             expect(cr.valid_end_offset() < chain1.data.size()) << cr.valid_end_offset();
             expect(!cr.chunks().empty());
             if (!cr.chunks().empty()) {
@@ -694,19 +844,13 @@ suite validator_suite = [] {
         };
         "snapshot cadence follows the security window"_test = [] {
             using policy = validator::snapshot_policy;
-            using namespace std::chrono_literals;
-            expect(!policy::due(100, 103, 90, 2, 9min));
-            expect(policy::due(100, 103, 90, 2, 10min));
-            expect(policy::due(100, 102, 97, 2, 0s));
-            expect(!policy::due(100, 102, 98, 2, 20min));
-            expect(!policy::due(100, 100, 100, 2, 20min));
-            expect(policy::due(100, {}, 97, 2, 0s));
-            expect(!policy::due(2, {}, {}, 2, 20min));
-            expect(policy::due(3, {}, {}, 2, 0s));
-            expect(!policy::due(100, 102, 97, 2, 9min, true));
-            expect(policy::due(100, 102, 97, 2, 10min, true));
-            expect(!policy::due(102, 102, 97, 2, 20min, true));
-            expect(policy::due(100, 103, 90, 2, 10min, true));
+            expect(!policy::due(100, 103, 90, 2));
+            expect(policy::due(100, 102, 97, 2));
+            expect(!policy::due(100, 102, 98, 2));
+            expect(!policy::due(100, 100, 100, 2));
+            expect(policy::due(100, {}, 97, 2));
+            expect(!policy::due(2, {}, {}, 2));
+            expect(policy::due(3, {}, {}, 2));
         };
         "one checkpoint retains the security window across restart"_test = [] {
             const auto initial = gen_chain({ .height=0 });
@@ -721,7 +865,7 @@ suite validator_suite = [] {
                 const file::tmp_directory dir { continuous ? "validator-two-live" : "validator-two-batch" };
                 file_remover remover;
                 const chunk_registry_settings_t registry_settings {
-                    .validate_vrf=false, .continuous=continuous, .ccfg=cfg, .fr=remover, .validation=validator::validation_mode::none
+                    .continuous=continuous, .ccfg=cfg, .fr=remover
                 };
                 std::vector<cardano::point> tips;
                 {
@@ -792,17 +936,20 @@ suite validator_suite = [] {
             settings.cfg.emplace("shelley-genesis", std::move(genesis));
             const auto chain = gen_chain(settings);
             const file::tmp_directory dir { "validator-window-entry" };
-            chunk_registry cr { dir.path(), chunk_registry_settings_t { .validate_vrf=false, .ccfg=chain.cardano_cfg } };
+            chunk_registry cr { dir.path(), chunk_registry_settings_t { .ccfg=chain.cardano_cfg } };
             progress_point target { *chain.tip };
             target.final_snapshot = true;
-            cr.before_commit([&] { expect(cr.validator().snapshots().empty()); });
             cr.accept_anything_or_throw({}, target, [&] {
-                size_t offset = 0;
-                for (const auto &block: chain.blocks) {
-                    const auto bytes = block->blk.raw();
-                    cr.add_buffer(offset, uint8_vector { bytes });
-                    offset += bytes.size();
-                }
+                for (size_t i = 0; i + 1 < chain.blocks.size(); ++i)
+                    cr.add_buffer(cr.num_bytes(), uint8_vector{ chain.blocks[i]->blk.raw() });
+            });
+            expect(cr.validator().snapshots().empty());
+            cr.before_commit([&] {
+                expect(json::load(dir.path() + "/validate/state.json").as_array().empty());
+                expect_equal(cr.validator().snapshots().size(), 1U);
+            });
+            cr.accept_anything_or_throw(cr.tip(), target, [&] {
+                cr.add_buffer(cr.num_bytes(), uint8_vector{ chain.blocks.back()->blk.raw() });
             });
             cr.before_commit({});
             const auto points = snapshot_points(cr);
@@ -817,31 +964,200 @@ suite validator_suite = [] {
             for (const auto &[path, modified]: snapshots)
                 expect(std::filesystem::exists(path) && std::filesystem::last_write_time(path) == modified);
         };
+        "explicit startup revalidation visits each selected block once"_test = [] {
+            const auto &cfg = cardano::config::get();
+            const auto chain = gen_chain({ .slots={ 0, cfg.byron_epoch_length + 2, cfg.shelley_epoch_length + 2 } });
+            for (const bool indexed: { false, true }) {
+                const file::tmp_directory dir { "validator-single-replay" };
+                file_remover remover;
+                storage::chunk_fixture_t fixture { dir.path(), chain.cardano_cfg };
+                uint64_t offset = 0;
+                for (const auto &block: chain.blocks) {
+                    fixture.add(offset, block->blk.raw());
+                    offset += block->blk.raw().size();
+                }
+                if (indexed) {
+                    fixture.save_unvalidated();
+                    auto old = validator::snapshot { 1, offset, chain.tip->slot, true }.to_json();
+                    old["formatVersion"] = validator::metadata_version - 1;
+                    std::filesystem::create_directories(dir.path() + "/validate");
+                    json::save_pretty(dir.path() + "/validate/state.json", json::array { old });
+                }
+                std::atomic_size_t visits = 0;
+                const chunk_processor observer { .on_block_validate=[&](const auto &) { ++visits; } };
+                chunk_registry_settings_t settings { .ccfg=chain.cardano_cfg, .fr=remover,
+                    .revalidate=revalidation_t { {}, &observer } };
+                {
+                    chunk_registry cr { dir.path(), settings };
+                    expect_equal(visits.load(), 3U);
+                    expect_equal(cr.tip(), chain.tip);
+                    expect_equal(cr.valid_end_offset(), chain.data.size());
+                }
+                if (!indexed)
+                    std::filesystem::remove(dir.path() + "/compressed/state.bin");
+                visits = 0;
+                settings.revalidate->max_epoch = 0;
+                {
+                    chunk_registry cr { dir.path(), settings };
+                    expect_equal(visits.load(), 2U);
+                    expect_equal(cr.max_slot(), cfg.byron_epoch_length + 2);
+                }
+                settings.revalidate.reset();
+                chunk_registry reopened { dir.path(), settings };
+                expect_equal(reopened.num_blocks(), 2U);
+                expect_equal(reopened.valid_end_offset(), reopened.num_bytes());
+            }
+        };
+        "startup VRF failure saves the validated boundary and retains the original chain"_test = [] {
+            const file::tmp_directory dir{ "validator-startup-failure" };
+            const auto chain = gen_chain({ .height=1 });
+            const auto seed = crypto::blake2b::digest<crypto::ed25519::seed>(std::string_view{ "1" });
+            block_producer bad{ crypto::ed25519::create_sk_from_seed(seed), seed, vrf03_create_sk_from_seed(seed) };
+            bad.height = 1;
+            bad.slot = chain.cardano_cfg.shelley_epoch_length;
+            bad.prev_hash = chain.tip->hash;
+            bad.vrf_nonce = cardano::vrf_nonce{};
+            file_remover remover;
+            const chunk_registry_settings_t settings{ .ccfg=chain.cardano_cfg, .fr=remover };
+            storage::chunk_fixture_t fixture { dir.path(), chain.cardano_cfg };
+            fixture.add(0, chain.data);
+            fixture.add(chain.data.size(), bad.cbor());
+            fixture.save_unvalidated();
+            expect(throws([&] {
+                chunk_registry reader { dir.path(), chunk_registry_settings_t {
+                    .mode=chunk_registry::mode::store, .ccfg=chain.cardano_cfg, .fr=remover } };
+            }));
+            expect(throws([&] { chunk_registry failed{ dir.path(), settings }; }));
+            const auto metadata = json::load(dir.path() + "/validate/state.json");
+            expect(fatal(metadata.as_array().size() == 1));
+            const auto snap = validator::snapshot::from_json(metadata.as_array().front());
+            expect_equal(snap.end_offset, chain.data.size());
+            expect(std::filesystem::exists(dir.path() + "/compressed/revalidate-source.bin"));
+            remover.remove();
+            {
+                auto reopened = std::make_shared<chunk_registry>(dir.path(), settings);
+                expect_equal(reopened->num_blocks(), 1U);
+                expect_equal(reopened->valid_end_offset(), chain.data.size());
+                expect(throws([&] { reopened->revalidate_epochs(); }));
+                cardano::network::chain_source source { reopened };
+                expect_equal(source.current()->tip, chain.tip);
+                expect_equal(source.current()->chunks.size(), 1U);
+            }
+            // An interrupted replay has a retained source but no failure marker.
+            expect(std::filesystem::remove(dir.path() + "/compressed/revalidate-failed"));
+            chunk_registry capped { dir.path(), { .ccfg=chain.cardano_cfg, .fr=remover, .revalidate=revalidation_t { 0 } } };
+            expect_equal(capped.tip(), chain.tip);
+            expect(!std::filesystem::exists(dir.path() + "/compressed/revalidate-source.bin"));
+            expect(!std::filesystem::exists(dir.path() + "/compressed/revalidate-failed"));
+        };
+        "failed revalidation checkpoints complete groups and preserves the replay source"_test = [] {
+            const auto chain = gen_chain({ .height=3 });
+            const auto split = chain.blocks.front()->blk.raw().size();
+            for (const bool late: { false, true }) {
+                const file::tmp_directory dir{ "validator-replay-failure" };
+                const auto source = dir.path() + "/compressed/revalidate-source.bin";
+                file_remover remover;
+                const chunk_registry_settings_t settings{ .ccfg=chain.cardano_cfg, .fr=remover };
+                optional_point target;
+                {
+                    chunk_registry cr{ dir.path(), settings };
+                    cr.accept_anything_or_throw({}, *chain.tip, [&] {
+                        if (late)
+                            cr.add_buffer(0, uint8_vector{ chain.blocks.front()->blk.raw() });
+                        const auto offset = cr.num_bytes();
+                        cr.add_buffer(offset, uint8_vector{ static_cast<buffer>(chain.data).subbuf(offset) });
+                    });
+                    target = cr.tip();
+                    const chunk_processor fault{
+                        .prepare_tx=[&] {
+                            if (late && cr.num_bytes() > split) {
+                                const auto failure = std::make_exception_ptr(std::logic_error{ "late validation failure" });
+                                cr.validation_tasks().fail(split, failure);
+                                std::rethrow_exception(failure);
+                            }
+                        },
+                        .on_block_validate=[&](const auto &block) {
+                            if (!late && block.offset() == split)
+                                throw std::logic_error{ "replay parser failure" };
+                        }
+                    };
+                    cr.register_processor(fault);
+                    expect(throws([&] { cr.revalidate(target); }));
+                    cr.remove_processor(fault);
+                    expect(!cr.tx());
+                    expect_equal(cr.num_bytes(), split);
+                    expect_equal(cr.valid_end_offset(), split);
+                    expect_equal(cr.validator().undo_window().segments, 1U);
+                    const auto snapshots = cr.validator().snapshots();
+                    expect(fatal(snapshots.size() == 1));
+                    expect_equal(snapshots.front().end_offset, split);
+                    expect(std::filesystem::exists(source));
+                }
+                remover.remove();
+                chunk_registry reopened{ dir.path(), settings };
+                expect_equal(reopened.num_bytes(), split);
+                expect_equal(reopened.valid_end_offset(), split);
+                reopened.maintenance(true);
+                expect_equal(reopened.tip(), target);
+                expect(!std::filesystem::exists(source));
+                expect(!std::filesystem::exists(dir.path() + "/compressed/revalidate-failed"));
+            }
+        };
+        "a parser failure still lets earlier groups finish"_test = [] {
+            const file::tmp_directory dir{ "validator-out-of-order-failure" };
+            const auto chain = gen_chain({ .height=3 });
+            chunk_registry cr{ dir.path(), chunk_registry_settings_t{ .ccfg=chain.cardano_cfg } };
+            const auto first = chain.blocks.front()->blk.raw();
+            bool ran_later = false;
+            const auto failure = cr.accept_progress({}, *chain.tip, [&] {
+                cr.submit_parse(first.size(), 100, [] { throw std::logic_error{ "invalid second fragment" }; });
+                cr.sched().process();
+                cr.submit_parse(0, 100, [&] { cr.add_buffer(0, uint8_vector{ first }); });
+                cr.submit_parse(first.size() + 1, 100, [&] { ran_later = true; });
+            });
+            expect(fatal(static_cast<bool>(failure)));
+            expect(throws<std::logic_error>([&] { std::rethrow_exception(failure); }));
+            expect(!ran_later);
+            expect_equal(cr.valid_end_offset(), first.size());
+            expect(fatal(cr.validator().snapshots().size() == 1));
+            expect_equal(cr.validator().snapshots().front().end_offset, first.size());
+        };
+        "failure in the first replay group leaves genesis committed until retry"_test = [] {
+            const file::tmp_directory dir{ "validator-first-replay-failure" };
+            const auto chain = gen_chain({ .height=2 });
+            const chunk_registry_settings_t settings{ .ccfg=chain.cardano_cfg };
+            {
+                chunk_registry cr{ dir.path(), settings };
+                cr.accept_anything_or_throw({}, *chain.tip, [&] { cr.add_buffer(0, chain.data); });
+                const chunk_processor fault{ .on_block_validate=[](const auto &) {
+                    throw std::logic_error{ "invalid first block" };
+                } };
+                cr.register_processor(fault);
+                expect(throws([&] { cr.revalidate(cr.tip()); }));
+                cr.remove_processor(fault);
+                expect(cr.empty());
+                expect(!cr.tx());
+            }
+            chunk_registry reopened{ dir.path(), settings };
+            expect(reopened.empty());
+            reopened.maintenance(true);
+            expect_equal(reopened.tip(), chain.tip);
+        };
         "revalidation commits recoverable prefixes without losing unread chunks"_test = [] {
-            const auto chain = gen_chain({ .height=0 });
-            const auto seed = crypto::blake2b::digest<crypto::ed25519::seed>(std::string_view { "1" });
+            const auto length = cardano::config::get().shelley_epoch_length;
+            const auto chain = gen_chain({ .slots={ 0, 2, length, length + 2, 2 * length, 2 * length + 2 } });
             for (const size_t interrupt_at: { 0, 1, 2 }) {
                 const file::tmp_directory dir { "validator-revalidate-prefix" };
                 file_remover remover;
-                const chunk_registry_settings_t settings { .validate_vrf=false, .ccfg=chain.cardano_cfg, .fr=remover };
+                const chunk_registry_settings_t settings { .ccfg=chain.cardano_cfg, .fr=remover };
                 std::vector<std::string> source_paths;
                 cardano::optional_point target;
                 const auto source = dir.path() + "/compressed/revalidate-source.bin";
                 {
                     chunk_registry cr { dir.path(), settings };
-                    cr.validation(validator::validation_mode::none);
-                    block_producer block { crypto::ed25519::create_sk_from_seed(seed), seed, vrf03_create_sk_from_seed(seed) };
-                    block.prev_hash = chain.cardano_cfg.byron_genesis_hash;
-                    block.vrf_nonce = chain.cardano_cfg.shelley_genesis_hash;
-                    cr.accept_anything_or_throw({}, progress_point { 3 * chain.cardano_cfg.shelley_epoch_length }, [&] {
-                        for (size_t height = 0; height < 6; ++height) {
-                            block.height = height;
-                            block.slot = height / 2 * chain.cardano_cfg.shelley_epoch_length + height % 2 * 2;
-                            auto bytes = block.cbor();
-                            const parsed_block parsed { bytes, chain.cardano_cfg };
-                            block.prev_hash = parsed.blk->hash();
-                            cr.add_buffer(cr.num_bytes(), std::move(bytes));
-                        }
+                    cr.accept_anything_or_throw({}, *chain.tip, [&] {
+                        for (const auto &block: chain.blocks)
+                            cr.add_buffer(cr.num_bytes(), uint8_vector { block->blk.raw() });
                     });
                     expect(fatal(cr.chunks().size() == 6));
                     for (const auto &[offset, chunk]: cr.chunks()) {
@@ -869,6 +1185,11 @@ suite validator_suite = [] {
                         expect(!std::filesystem::exists(source));
                     }
                     cr.before_commit({});
+                    if (!interrupt_at) {
+                        cr.revalidate_epochs(0);
+                        expect_equal(cr.tip(), cardano::optional_point{ first_epoch_tip });
+                        expect_equal(cr.valid_end_offset(), first_epoch_tip.end_offset);
+                    }
                 }
                 if (interrupt_at) {
                     remover.remove();
@@ -883,50 +1204,37 @@ suite validator_suite = [] {
             }
         };
         "replay rediscovers Shelley before closing a fragmented epoch"_test = [] {
-            const auto chain = gen_chain({ .height=0 });
+            const auto &defaults = cardano::config::get();
+            const auto chain = gen_chain({ .slots={ 0, defaults.byron_epoch_length + 2, defaults.shelley_epoch_length + 2 } });
             const auto &cfg = chain.cardano_cfg;
             expect(!cfg.shelley_start_known());
-            const auto seed = crypto::blake2b::digest<crypto::ed25519::seed>(std::string_view { "1" });
-            for (const auto mode: { validator::validation_mode::full, validator::validation_mode::none }) {
-                const file::tmp_directory dir { "validator-replay-shelley-boundary" };
-                file_remover remover;
-                const chunk_registry_settings_t settings {
-                    .validate_vrf=false, .continuous=true, .ccfg=cfg, .fr=remover, .validation=mode
-                };
-                cardano::optional_point target;
-                {
-                    chunk_registry cr { dir.path(), settings };
-                    block_producer block { crypto::ed25519::create_sk_from_seed(seed), seed, vrf03_create_sk_from_seed(seed) };
-                    block.prev_hash = cfg.byron_genesis_hash;
-                    block.vrf_nonce = cfg.shelley_genesis_hash;
-                    cr.accept_anything_or_throw({}, progress_point { cfg.shelley_epoch_length + 2 }, [&] {
-                        for (const uint64_t slot: { uint64_t { 0 }, cfg.byron_epoch_length + 2, cfg.shelley_epoch_length + 2 }) {
-                            block.slot = slot;
-                            auto bytes = block.cbor();
-                            const parsed_block parsed { bytes, cfg };
-                            block.prev_hash = parsed.blk->hash();
-                            cr.add_buffer(cr.num_bytes(), std::move(bytes));
-                            ++block.height;
-                        }
-                    });
-                    expect_equal(cr.chunks().size(), 3);
-                    target = cr.tip();
-                    const auto first_epoch_tip = cr.find_block_by_slot(cfg.byron_epoch_length + 2).point();
-                    size_t commits = 0;
-                    cr.before_commit([&] {
-                        expect_equal(cr.tip(), ++commits == 1 ? cardano::optional_point { first_epoch_tip } : target);
-                    });
-                    cr.revalidate(target, std::chrono::seconds { 0 });
-                    cr.before_commit({});
-                    expect_equal(commits, 2);
-                    expect_equal(cr.tip(), target);
-                }
-                json::save_pretty(dir.path() + "/validate/state.json", json::array {});
-                chunk_registry recovered { dir.path(), settings };
-                expect_equal(recovered.tip(), target);
-                expect_equal(recovered.validator().state().end_offset(), target->end_offset);
-                expect_equal(recovered.valid_end_offset(), recovered.num_bytes());
+            const file::tmp_directory dir { "validator-replay-shelley-boundary" };
+            file_remover remover;
+            const chunk_registry_settings_t settings { .continuous=true, .ccfg=cfg, .fr=remover };
+            cardano::optional_point target;
+            {
+                chunk_registry cr { dir.path(), settings };
+                cr.accept_anything_or_throw({}, *chain.tip, [&] {
+                    for (const auto &block: chain.blocks)
+                        cr.add_buffer(cr.num_bytes(), uint8_vector { block->blk.raw() });
+                });
+                expect_equal(cr.chunks().size(), 3);
+                target = cr.tip();
+                const auto first_epoch_tip = cr.find_block_by_slot(cfg.byron_epoch_length + 2).point();
+                size_t commits = 0;
+                cr.before_commit([&] {
+                    expect_equal(cr.tip(), ++commits == 1 ? cardano::optional_point { first_epoch_tip } : target);
+                });
+                cr.revalidate(target, std::chrono::seconds { 0 });
+                cr.before_commit({});
+                expect_equal(commits, 2);
+                expect_equal(cr.tip(), target);
             }
+            json::save_pretty(dir.path() + "/validate/state.json", json::array {});
+            chunk_registry recovered { dir.path(), settings };
+            expect_equal(recovered.tip(), target);
+            expect_equal(recovered.validator().state().end_offset(), target->end_offset);
+            expect_equal(recovered.valid_end_offset(), recovered.num_bytes());
         };
         "revalidation selects a registered chunk boundary or genesis"_test = [] {
             const auto chain = gen_chain({ .height=3 });
@@ -955,7 +1263,7 @@ suite validator_suite = [] {
             settings.cfg.emplace("shelley-genesis", std::move(genesis));
             const auto chain = gen_chain(settings);
             const file::tmp_directory dir { "validator-forward-only" };
-            chunk_registry cr { dir.path(), chunk_registry_settings_t { .validate_vrf=false, .ccfg=chain.cardano_cfg } };
+            chunk_registry cr { dir.path(), chunk_registry_settings_t { .ccfg=chain.cardano_cfg } };
             progress_point target { *chain.tip };
             target.height = 100;
             cr.accept_anything_or_throw({}, target, [&] { cr.add_buffer(0, uint8_vector { chain.data }); });
@@ -1002,7 +1310,8 @@ suite validator_suite = [] {
             const auto older_baseline = prepare(baseline_dir.path() + "/older", false);
             for (const std::string_view damage: { "older snapshot", "missing ledger metadata",
                     "malformed ledger metadata", "invalid ledger entry", "missing latest snapshot",
-                    "corrupt latest snapshot", "corrupt undo", "wrong snapshot branch", "legacy snapshot metadata" }) {
+                    "corrupt latest snapshot", "corrupt undo", "wrong snapshot branch", "legacy snapshot metadata",
+                    "outdated version" }) {
                 const auto &source = damage == "older snapshot" ? older_baseline : saved_baseline;
                 const auto dir = test_directory("validator-case");
                 std::filesystem::copy(source, dir.path(), std::filesystem::copy_options::recursive);
@@ -1036,6 +1345,9 @@ suite validator_suite = [] {
                 } else if (damage == "wrong snapshot branch") {
                     ledger_state.back().as_object()["blockHash"] = fmt::format("{}", cardano::block_hash {});
                     json::save_pretty(ledger_path, ledger_state);
+                } else if (damage == "outdated version") {
+                    ledger_state.back().as_object()["formatVersion"] = validator::metadata_version - 1;
+                    json::save_pretty(ledger_path, ledger_state);
                 } else if (damage == "legacy snapshot metadata") {
                     for (auto &snap: ledger_state)
                         snap.as_object().erase("blockHash");
@@ -1050,6 +1362,9 @@ suite validator_suite = [] {
                     expect(fatal(!recovered.validator().snapshots().empty()));
                     recovered.validator().load_snapshot(saved, *recovered.validator().snapshots().rbegin());
                     expect(saved == expected_ledger) << damage;
+                    if (damage == "outdated version")
+                        expect_equal(json::value_to<uint64_t>(json::load(ledger_path).as_array().back().at("formatVersion")),
+                            validator::metadata_version);
                     if (damage == "wrong snapshot branch") {
                         const auto &latest = *recovered.validator().snapshots().rbegin();
                         expect(latest.block_hash == std::optional<cardano::block_hash> { chain.tip->hash });
@@ -1101,12 +1416,6 @@ suite validator_suite = [] {
         "snapshot provenance"_test = [] {
             const validator::snapshot original { 7, 1234, 567, true };
             expect_equal(original, validator::snapshot::from_json(original.to_json()));
-            auto fully_validated = original;
-            fully_validated.full_validation = true;
-            expect_equal(fully_validated, validator::snapshot::from_json(fully_validated.to_json()));
-            auto unclassified = fully_validated.to_json();
-            unclassified.erase("fullValidation");
-            expect(throws([&] { validator::snapshot::from_json(unclassified); }));
             auto identified = original;
             identified.block_hash = cardano::block_hash::from_hex(
                 "1111111111111111111111111111111111111111111111111111111111111111");

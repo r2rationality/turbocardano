@@ -19,6 +19,10 @@ namespace turbo::cardano::network {
         using error::error;
     };
 
+    struct request_stopped: error {
+        request_stopped(): error{ "network operation stopped" } {}
+    };
+
     struct version_config_t {
         uint64_t min=14;
         uint64_t max=999;

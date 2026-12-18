@@ -34,7 +34,7 @@ namespace turbo::cli::test_recreate_cr_state {
                 fixture.add_trusted(offset, raw, compressed);
                 offset += raw.size();
             }
-            fixture.save();
+            fixture.save_unvalidated();
         }
     };
     static auto instance = command::reg(std::make_shared<cmd>());

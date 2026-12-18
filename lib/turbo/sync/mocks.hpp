@@ -30,6 +30,7 @@ namespace turbo::sync {
         std::optional<uint64_t> failure_height = {};
         sync::failure_type failure_type = failure_type::prev_hash;
         configs_mock::map_type cfg {};
+        std::vector<uint64_t> slots {};
     };
 
      struct mock_chain {
